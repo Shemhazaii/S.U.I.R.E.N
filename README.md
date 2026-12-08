@@ -21,7 +21,7 @@ A self-hosted manga translation studio: detect → OCR → inpaint → LLM trans
 - **Page editor** — full-screen re-typeset view: edit any bubble's text, drag/resize placement boxes, change font/size/outline, "Save & render" redraws the page **without** re-running OCR/translation.
 - **Local translation by default** — Hy-MT3 7B (GGUF) on llama.cpp with OpenAI-compatible endpoint; in-app model downloader included; optional cloud BYOK per job.
 - **Exports** — ZIP *and* CBZ (`application/vnd.comicbook+zip`) of re-rendered pages.
-- **i18n** — full Indonesian + English UI (dropdowns included).
+- **i18n** — full Indonesian + English UI.
 - **Agent-ready** — plain REST; see [`AGENTS.md`](AGENTS.md) and [`skills/suiren/SKILL.md`](skills/suiren/SKILL.md).
 
 ## Architecture
