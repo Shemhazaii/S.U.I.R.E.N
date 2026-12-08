@@ -1,0 +1,22 @@
+.data/
+.env.local
+logs/
+engine-rust/files/
+
+# Laravel Rust service local env + build
+service-rust/.env
+service-rust/target/
+web/out/
+web/.next-desktop/
+desktop/node_modules/
+engine-rust/target/
+engine-rust/models/
+web/node_modules/
+node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/ort/
+*.AppImage
+*.deb
+engine-rust/imgs/
+engine-rust/ort-libs/

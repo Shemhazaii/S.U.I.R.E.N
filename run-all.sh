@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Start the whole manga-translation stack (idempotent: skips anything already up).
+#   1. llama-server (Hy-MT3 translator)  :8180
+#   2. Rust engine (Suiren WS)           :30790
+#   3. translation-service-rs (queue)    :8083
+#   4. Next.js frontend                  :3005
+set -u
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+LOGS="$ROOT/logs"; mkdir -p "$LOGS"
+LLAMA_BIN="$HOME/Projects/llama.cpp-cuda/build/bin/llama-server"
+LLAMA_MODEL="$HOME/Projects/suiren/models/translation/Hy-MT3-7B-Q4_K_M.gguf"
+# fall back to a model fetched through the app's model-download UI
+[ -f "$LLAMA_MODEL" ] || LLAMA_MODEL="$ROOT/engine-rust/files/models/Hy-MT3-7B-Q4_K_M.gguf"
+
+up() { (echo >/dev/tcp/127.0.0.1/"$1") 2>/dev/null; }
+start_pid() { printf '%s\n' "$1" > "$LOGS/$2.pid"; }
+
+# 1. translator ---------------------------------------------------------
+if up 8180; then echo "llama-server :8180 already up"
+else
+  echo "starting llama-server (Hy-MT3)…"
+  "$LLAMA_BIN" -m "$LLAMA_MODEL" -c 4096 -ngl 99 -fa on --fit on \
+    --host 127.0.0.1 --port 8180 > "$LOGS/llama.log" 2>&1 &
+  start_pid $! llama
+  for i in $(seq 1 60); do up 8180 && break; sleep 1; done
+  up 8180 && echo "  ok" || echo "  FAILED (see $LOGS/llama.log)"
+fi
+
+# 2. engine (Rust) ------------------------------------------------------
+if up 30790; then echo "rust engine :30790 already up"
+else
+  echo "starting simple-runtime ws (:30790)…"
+  ( cd "$ROOT/engine-rust" && ORT_DYLIB_PATH="$PWD/ort-dylib/libonnxruntime.so.1.32.0" \
+      LD_LIBRARY_PATH="$PWD/ort-dylib" ENGINE_ROOT="$PWD" ENGINE_EP=cpu \
+      CUSTOM_OPENAI_API_BASE=http://localhost:8180/v1 \
+      nohup ./target/release/simple-runtime ws --port 30790 >> "$LOGS/engine-rust.log" 2>&1 & \
+    start_pid $! engine-rust )
+  for i in $(seq 1 60); do up 30790 && break; sleep 1; done
+  if up 30790; then echo "  ok"
+    ss -ltnp | grep ':30790' | grep -oP 'pid=\K[0-9]+' | head -1 > "$LOGS/engine-rust.pid"
+  else echo "  FAILED (see $LOGS/engine-rust.log)"; fi
+fi
+WS_URL=ws://localhost:30790
+STORAGE="$ROOT/engine-rust/files"
+
+# 3. laravel-rust queue/API service -------------------------------------
+BIN="$ROOT/service-rust/target/release/translation-service-rs"
+if up 8083; then echo "translation-service-rs :8083 already up"
+else
+  if [ ! -x "$BIN" ]; then
+    echo "building translation-service-rs (first run)…"
+    ( cd "$ROOT/service-rust" && cargo build --release >> "$LOGS/service-rust-build.log" 2>&1 ) \
+      || echo "  BUILD FAILED (see $LOGS/service-rust-build.log)"
+  fi
+  if [ -x "$BIN" ]; then
+    echo "starting translation-service-rs (:8083)…"
+    TRANSLATION_STORAGE_ROOT="$STORAGE" \
+    SUIREN_WS_URL="$WS_URL" \
+    SUIREN_MODEL_SEARCH_DIRS="$HOME/Projects/suiren/models/translation" \
+    nohup "$BIN" > "$LOGS/service-rust.log" 2>&1 &
+    start_pid $! service-rust
+    for i in $(seq 1 30); do up 8083 && break; sleep 1; done
+    up 8083 && echo "  ok" || echo "  FAILED (see $LOGS/service-rust.log)"
+  fi
+fi
+
+# 4. web ----------------------------------------------------------------
+if up 3005; then echo "frontend :3005 already up"
+else
+  echo "starting frontend (:3005)…"
+  PORT=3005 nohup npm run start --prefix "$ROOT/web" > "$LOGS/web.log" 2>&1 &
+  start_pid $! web
+  for i in $(seq 1 30); do up 3005 && break; sleep 1; done
+  up 3005 && echo "  ok" || echo "  FAILED (see $LOGS/web.log)"
+fi
+
+echo
+echo "stack: web http://localhost:3005 · api http://localhost:8083 · engine $WS_URL · llama :8180"

@@ -1,0 +1,9 @@
+[package]
+name = "export"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+textline-merge.workspace = true
+image.workspace = true
+interface-image.workspace = true

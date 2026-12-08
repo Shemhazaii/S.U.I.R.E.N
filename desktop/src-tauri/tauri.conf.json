@@ -1,0 +1,59 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Suiren Translate",
+  "version": "0.1.0",
+  "identifier": "id.shemhazai.suiren-translate",
+  "build": {
+    "frontendDist": "../../web/out",
+    "devUrl": "http://localhost:3005",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../../web"
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build:desktop",
+      "cwd": "../../web"
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Suiren Translate",
+        "width": 1200,
+        "height": 820,
+        "minWidth": 800,
+        "minHeight": 600,
+        "dragDropEnabled": false
+        }
+    ],
+    "security": {
+            "csp": null,
+            "assetProtocol": {
+              "enable": true,
+              "scope": ["**"]
+            }
+          }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/translation-service-rs",
+      "binaries/simple-runtime"
+    ],
+    "resources": [
+      "ort/libonnxruntime.so.1.32.0",
+      "llama/*",
+      "fonts/*"
+    ]
+  }
+}

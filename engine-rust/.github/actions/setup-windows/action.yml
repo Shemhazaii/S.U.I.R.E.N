@@ -1,0 +1,46 @@
+name: Setup Windows
+
+inputs:
+  runs-on:
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install OpenCV (Windows)
+      shell: powershell
+      run: choco install opencv
+
+    # - name: Upgrade LLVM
+    #   shell: powershell
+    #   run: choco upgrade llvm
+    - name: Find OpenCV library and set environment variables
+      shell: pwsh
+      run: |
+        choco install visualstudio2019buildtools --package-parameters "--includeRecommended --includeOptional --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64" --no-progress
+
+        $vsPath = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC"
+        $latestVersion = (Get-ChildItem -Path $vsPath | Sort-Object Name -Descending | Select-Object -First 1).Name
+        $dumpbinPath = "$vsPath\$latestVersion\bin\Hostx64\x64"
+        echo $dumpbinPath >> $env:GITHUB_PATH
+        echo "DUMPBIN=$dumpbinPath\\dumpbin.exe" >> $env:GITHUB_ENV
+        $files = Get-ChildItem -Path "C:\tools\opencv" -Recurse -Filter "opencv_world*.lib" |
+          Where-Object { $_.Name -notmatch "d\.lib$" }
+
+        if ($files.Count -eq 0) {
+            Write-Error "No matching OpenCV release libraries found (excluding debug builds)."
+            exit 1
+        }
+
+        $libFile = $files | Sort-Object Name -Descending | Select-Object -First 1
+
+        $libName = [System.IO.Path]::GetFileNameWithoutExtension($libFile.Name)
+        $libPath = $libFile.DirectoryName
+        $includePath = "C:\tools\opencv\build\include"
+
+        echo "Found library: $libName in $libPath"
+        $modules = "core,imgproc,calib3d"
+        echo "OPENCV_LINK_LIBS=$libName" >> $env:GITHUB_ENV
+        echo "OPENCV_LINK_PATHS=$libPath" >> $env:GITHUB_ENV
+        echo "OPENCV_INCLUDE_PATHS=$includePath" >> $env:GITHUB_ENV
+        echo "OPENCV_MODULES=$modules" >> $env:GITHUB_ENV

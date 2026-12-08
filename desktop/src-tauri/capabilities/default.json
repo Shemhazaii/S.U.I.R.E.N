@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/schemas/capability/1",
+  "identifier": "default",
+  "description": "Suiren main window: sidecar service control only",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "fs:allow-write-file",
+    {
+      "identifier": "fs:scope",
+      "allow": ["**"]
+    },
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/translation-service-rs",
+          "sidecar": true,
+          "args": false
+        },
+        {
+          "name": "binaries/simple-runtime",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+[package]
+name = "interface-upscaler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+interface-image.workspace = true
+base-util.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true

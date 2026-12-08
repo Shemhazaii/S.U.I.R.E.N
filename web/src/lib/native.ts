@@ -1,0 +1,55 @@
+// Desktop-only helpers. All Tauri imports are dynamic so the browser build
+// never touches them at runtime (the chunks are simply never requested).
+
+/** Native OS file dialog (GTK on Linux) instead of the WebKit file input. */
+export async function pickNativeFile(): Promise<File | null> {
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const { convertFileSrc } = await import('@tauri-apps/api/core');
+  const path = await open({
+    multiple: false,
+    title: 'Pilih file manga',
+    filters: [
+      { name: 'Manga (zip/cbz/gambar)', extensions: ['zip', 'cbz', 'png', 'jpg', 'jpeg', 'webp', 'bmp'] },
+    ],
+  });
+  if (typeof path !== 'string') return null; // cancelled
+  // Read the picked file through the asset protocol; the server sniffs type
+  // from magic bytes so an opaque blob type is fine.
+  const blob = await fetch(convertFileSrc(path)).then((r) => r.blob());
+  const name = path.split(/[\\/]/).pop() || 'file';
+  return new File([blob], name, { type: blob.type });
+}
+
+/** Native save dialog + write bytes (Tauri webviews have no download manager). */
+export async function saveBinaryFile(url: string, suggestedName: string): Promise<boolean> {
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const { writeFile } = await import('@tauri-apps/plugin-fs');
+  const path = await save({
+    defaultPath: suggestedName,
+    filters: [{ name: 'Archive', extensions: ['zip', 'cbz'] }],
+  });
+  if (!path) return false; // cancelled
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+  const buf = await res.arrayBuffer();
+  await writeFile(path, new Uint8Array(buf));
+  return true;
+}
+
+/** Translator inference device: true = llama-server runs CPU-only. */
+export async function getLlamaCpu(): Promise<boolean> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<boolean>('get_llama_mode');
+}
+
+export async function setLlamaCpu(cpu: boolean): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_llama_mode', { cpu });
+}
+
+/** Fires when the native menu bar's File → Open… item is clicked. */
+export async function onNativeOpen(cb: () => void): Promise<() => void> {
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen('native:open-file', () => cb());
+  return unlisten;
+}

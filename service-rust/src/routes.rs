@@ -1,0 +1,83 @@
+use laravel::http::middleware::{HandleCors, LimitBody, LimitUploads};
+use laravel::prelude::*;
+
+use crate::handlers;
+use crate::models;
+
+pub fn routes(route: &mut Router) {
+    // CORS for the native desktop build (the Tauri webview calls this service
+    // directly instead of through the Next.js proxy). HandleCors defaults are
+    // paths=api/*, any origin/method/header — auth is off by design. The
+    // group wrapper is what makes the middleware actually attach to routes.
+    route.middleware(HandleCors::default()).group(|route| {
+        // registry-wide views (must come before the {jobId} param routes)
+        route.get("/v1/translations/jobs", handlers::list_jobs);
+        route.get("/v1/health", handlers::health);
+
+        // offline model catalog + resumable downloads
+        route.get("/v1/models", models::list_models);
+        route.post("/v1/models/{id}/download", models::download_model);
+        route.get("/v1/models/{id}/download", models::model_download_status);
+
+        // single-image translation
+        route
+            .post("/v1/translations", handlers::submit_single)
+            .middleware(LimitUploads::megabytes(50));
+        route.get("/v1/translations/{jobId}", handlers::get_single_status);
+        route.get(
+            "/v1/translations/{jobId}/result",
+            handlers::get_single_result,
+        );
+
+        // batch (ZIP/CBZ) translation
+        route
+            .post("/v1/translations/batch", handlers::submit_batch)
+            .middleware(LimitUploads::megabytes(500));
+        route.get("/v1/translations/batch/{jobId}", handlers::get_batch_status);
+        route.get(
+            "/v1/translations/batch/{jobId}/result",
+            handlers::get_batch_result,
+        );
+        route.get(
+            "/v1/translations/batch/{jobId}/result.cbz",
+            handlers::get_batch_result_cbz,
+        );
+        route.get("/v1/translations/batch/{jobId}/pages", handlers::list_pages);
+        route.get(
+            "/v1/translations/batch/{jobId}/pages/{*name}",
+            handlers::get_page_file,
+        );
+        route.get(
+            "/v1/translations/batch/{jobId}/originals",
+            handlers::list_originals,
+        );
+        route.get(
+            "/v1/translations/batch/{jobId}/originals/{*name}",
+            handlers::get_original_file,
+        );
+        route.get(
+            "/v1/translations/batch/{jobId}/blocks/{page}",
+            handlers::page_blocks,
+        );
+        route.get(
+            "/v1/translations/batch/{jobId}/background/{page}",
+            handlers::page_background,
+        );
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/render/{page}",
+                handlers::render_page,
+            )
+            .middleware(LimitBody::megabytes(8));
+        route.post(
+            "/v1/translations/batch/{jobId}/retry/{page}",
+            handlers::retry_page,
+        );
+        route
+            .put(
+                "/v1/translations/batch/{jobId}/translated/{page}",
+                handlers::save_translated,
+            )
+            .middleware(LimitBody::megabytes(32));
+    });
+}

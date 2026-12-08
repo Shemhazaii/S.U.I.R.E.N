@@ -1,0 +1,990 @@
+//! HTTP handlers — JSON contract mirrors the old Java service 1:1 so the
+//! Next.js web app is unchanged. Intentionally no auth: this service is a
+//! LAN-only component behind the web app.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::header;
+use laravel::http::{File, UploadedFile};
+use laravel::prelude::*;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tracing::warn;
+
+use crate::registry::{JobView, Registry, now_iso};
+use crate::services::suiren::Suiren;
+use crate::storage::Storage;
+
+// ---------------------------------------------------------------- responses
+
+fn json_response(status: StatusCode, value: Value) -> Response {
+    let mut resp = Json(value).into_response();
+    *resp.status_mut() = status;
+    resp
+}
+
+pub(crate) fn ok_json(value: Value) -> Response {
+    json_response(StatusCode::OK, value)
+}
+
+pub(crate) fn error(status: StatusCode, msg: impl Into<String>) -> Response {
+    json_response(status, json!({ "error": msg.into() }))
+}
+
+fn serve_file(path: &Path, cache: Option<&str>) -> Response {
+    if !path.is_file() {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let mut file = File::new(path);
+    if let Some(c) = cache {
+        file = file.with_header("cache-control", c);
+    }
+    file.into_response()
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn is_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn stem(name: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Resolve a user-supplied relative name strictly under `root`.
+fn safe_join(root: &Path, name: &Path) -> Option<PathBuf> {
+    let joined = root.join(name);
+    let name_str = name.to_string_lossy();
+    if name_str.contains("..") || name_str.contains('\0') || name.is_absolute() {
+        return None;
+    }
+    let resolved = joined.as_path();
+    if resolved.starts_with(root) {
+        Some(resolved.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn collect_images(root: &Path) -> Vec<(String, u64, i64)> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, i64)>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let seg = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    if seg == "backgrounds" || seg == "blocks" {
+                        continue;
+                    }
+                    walk(root, &path, out);
+                } else if let Some(name) = path.file_name().map(|v| v.to_string_lossy().into_owned()) {
+                    let lower = name.to_lowercase();
+                    if lower.ends_with(".png")
+                        || lower.ends_with(".webp")
+                        || lower.ends_with(".jpg")
+                        || lower.ends_with(".jpeg")
+                    {
+                        let meta = path.metadata().ok();
+                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let modified = meta
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let rel = path.strip_prefix(root).unwrap_or(&path);
+                        let rel = if rel.components().count() > 1 {
+                            rel.to_string_lossy().replace('\\', "/")
+                        } else {
+                            name.clone()
+                        };
+                        out.push((rel, size, modified));
+                    }
+                }
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn response_view(job: &JobView) -> Value {
+    serde_json::to_value(job).unwrap_or_else(|_| json!({"jobId": job.job_id}))
+}
+
+// ---------------------------------------------------------------- forms
+
+#[allow(non_snake_case)]
+#[laravel::input]
+#[validate(anyone)]
+pub struct BatchForm {
+    #[validate(required, extensions("zip", "cbz"))]
+    pub file: UploadedFile,
+    pub sourceLang: Option<String>,
+    pub targetLang: Option<String>,
+    pub translator: Option<String>,
+    pub fontFamily: Option<String>,
+    /// JSON string: {"apiBase","apiKey","model"} — BYOK cloud endpoint
+    pub customOpenAi: Option<String>,
+}
+
+#[allow(non_snake_case)]
+#[laravel::input]
+#[validate(anyone)]
+pub struct SingleForm {
+    #[validate(required, extensions("jpg", "jpeg", "png", "webp", "bmp"))]
+    pub file: UploadedFile,
+    pub sourceLang: Option<String>,
+    pub targetLang: Option<String>,
+    pub translator: Option<String>,
+    pub fontFamily: Option<String>,
+    pub customOpenAi: Option<String>,
+}
+
+/// Parse the BYOK form field (JSON string) into the engine cmd shape
+/// {api_base?, api_key?, model?}; None when nothing usable was given.
+fn byok(form_value: Option<String>) -> Option<serde_json::Value> {
+    let raw = form_value?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pick = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut obj = serde_json::Map::new();
+    if let Some(s) = pick("apiBase") {
+        obj.insert("api_base".into(), serde_json::Value::String(s));
+    }
+    if let Some(s) = pick("apiKey") {
+        obj.insert("api_key".into(), serde_json::Value::String(s));
+    }
+    if let Some(s) = pick("model") {
+        obj.insert("model".into(), serde_json::Value::String(s));
+    }
+    if obj.is_empty() {
+        return None;
+    }
+    Some(serde_json::Value::Object(obj))
+}
+
+fn lang(form_value: Option<String>, default: &str) -> String {
+    form_value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+// ---------------------------------------------------------------- single
+
+#[laravel::routing::debug_handler]
+pub async fn submit_single(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Valid(form): Valid<SingleForm>,
+) -> laravel::Result<Response> {
+    let client_name = form.file.client_name().to_string();
+    let ext = client_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .filter(|e| !e.is_empty() && Storage::is_supported_image(Path::new(&format!("x.{e}"))))
+        .unwrap_or_else(|| "png".to_string());
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let uploads = storage.uploads(&job_id);
+    std::fs::create_dir_all(&uploads)?;
+    let input = uploads.join(format!("input.{ext}"));
+    std::fs::copy(form.file.path(), &input)?;
+
+    let created = now_iso();
+    let job = JobView {
+        job_id: job_id.clone(),
+        kind: "single".into(),
+        original_filename: Some(client_name),
+        source_lang: lang(form.sourceLang, "ja"),
+        target_lang: lang(form.targetLang, "en"),
+        translator: lang(form.translator, "offline"),
+        font_family: form
+            .fontFamily
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        custom_openai: byok(form.customOpenAi),
+        status: "QUEUED".into(),
+        created_at: created.clone(),
+        updated_at: created,
+        total_images: 1,
+        completed_images: 0,
+        failed_images: 0,
+        current_image_index: 0,
+        current_image_path: None,
+        current_stage: None,
+        current_step: 0,
+        current_total_steps: 0,
+        progress_detail: None,
+        error_message: None,
+        status_url: format!("/api/v1/translations/{job_id}"),
+        result_url: format!("/api/v1/translations/{job_id}/result"),
+        output_path: None,
+        width: 0,
+        height: 0,
+    };
+    registry.insert(job.clone());
+
+    let Some(file_path) = storage.engine_rel(&input) else {
+        registry.fail(&job_id, "storage path is not mapped to the engine files root");
+        return Ok(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Storage path is not mapped to the engine files root",
+        ));
+    };
+
+    let mut cmd = json!({
+        "type": "translate_manga_image",
+        "job_id": job_id,
+        "file_path": file_path,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+        "save_step_outputs": false,
+        "persist_result": false,
+    });
+    if let Some(f) = &job.font_family {
+        cmd["options"] = json!({ "font_family": f });
+    }
+    if let Some(c) = &job.custom_openai {
+        cmd["custom_openai"] = c.clone();
+    }
+    match suiren.send(cmd) {
+        Ok(()) => {
+            registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+        }
+        Err(e) => {
+            registry.fail(&job_id, &e);
+            return Ok(json_response(
+                StatusCode::ACCEPTED,
+                response_view(&registry.get(&job_id).unwrap_or(job)),
+            ));
+        }
+    }
+
+    let job = registry.get(&job_id).unwrap_or(job);
+    Ok(with_location(StatusCode::ACCEPTED, response_view(&job), &job.status_url))
+}
+
+fn with_location(status: StatusCode, value: Value, location: &str) -> Response {
+    let mut resp = json_response(status, value);
+    resp.headers_mut()
+        .insert(header::LOCATION, location.parse().unwrap());
+    resp
+}
+
+pub async fn get_single_status(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    match registry.get(&job_id) {
+        Some(job) if job.kind == "single" => Ok(ok_json(response_view(&job))),
+        _ => Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    }
+}
+
+pub async fn get_single_result(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "single" => job,
+        _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if job.status == "FAILED" {
+        return Ok(json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "error": job.error_message.unwrap_or_else(|| "Translation failed".into()),
+            }),
+        ));
+    }
+    if job.status != "COMPLETED" {
+        return Ok(json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "message": "Translation is not complete yet",
+            }),
+        ));
+    }
+    let out = match job.output_path.as_ref().map(PathBuf::from) {
+        Some(out) if out.is_file() => out,
+        _ => {
+            return Ok(json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": "Translation result image is missing" }),
+            ));
+        }
+    };
+    let file = File::download(&out)
+        .name("translated.png")
+        .with_header("x-translation-job-id", job_id.as_str())
+        .with_header("x-image-width", &job.width.to_string())
+        .with_header("x-image-height", &job.height.to_string());
+    Ok(file.into_response())
+}
+
+// ---------------------------------------------------------------- batch submit
+
+pub async fn submit_batch(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Valid(form): Valid<BatchForm>,
+) -> laravel::Result<Response> {
+    let client_name = form.file.client_name().to_string();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let upload_dir = storage.uploads(&job_id);
+    let extracted = storage.extracted(&job_id);
+    let meta = storage.meta(&job_id);
+    let output = storage.translated(&job_id);
+    for dir in [&upload_dir, &extracted, &meta, &output] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let archive = upload_dir.join("input.zip");
+
+    let submit_result: Result<(), String> = (|| {
+        std::fs::copy(form.file.path(), &archive).map_err(|e| e.to_string())?;
+        storage
+            .extract_archive(&archive, &extracted, &meta)
+            .map_err(|e| e.to_string())?;
+        let mut images: Vec<(String, u64, i64)> = Vec::new();
+        collect_images_into(&extracted, &mut images);
+        if images.is_empty() {
+            return Err("ZIP archive does not contain supported images".to_string());
+        }
+        Ok(())
+    })();
+
+    if let Err(msg) = submit_result {
+        let _ = std::fs::remove_dir_all(&upload_dir);
+        let _ = std::fs::remove_dir_all(&storage.results(&job_id));
+        let msg = if msg.contains("ZIP") {
+            msg
+        } else {
+            "Failed to create batch translation job".to_string()
+        };
+        return Ok(error(StatusCode::BAD_REQUEST, msg));
+    }
+
+    let created = now_iso();
+    let job = JobView {
+        job_id: job_id.clone(),
+        kind: "batch".into(),
+        original_filename: Some(
+            Path::new(&client_name)
+                .file_name()
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or(client_name),
+        ),
+        source_lang: lang(form.sourceLang, "ja"),
+        target_lang: lang(form.targetLang, "en"),
+        translator: lang(form.translator, "offline"),
+        font_family: form
+            .fontFamily
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        custom_openai: byok(form.customOpenAi),
+        status: "QUEUED".into(),
+        created_at: created.clone(),
+        updated_at: created,
+        total_images: 0,
+        completed_images: 0,
+        failed_images: 0,
+        current_image_index: 0,
+        current_image_path: None,
+        current_stage: None,
+        current_step: 0,
+        current_total_steps: 0,
+        progress_detail: None,
+        error_message: None,
+        status_url: format!("/api/v1/translations/batch/{job_id}"),
+        result_url: format!("/api/v1/translations/batch/{job_id}/result"),
+        output_path: None,
+        width: 0,
+        height: 0,
+    };
+    registry.insert(job.clone());
+
+    let folder_path = storage.engine_rel(&extracted);
+    let output_folder = storage.engine_rel(&output);
+    let dispatch = match (folder_path, output_folder) {
+        (Some(folder_path), Some(output_folder)) => {
+            let mut cmd = json!({
+                "type": "translate_manga_folder",
+                "job_id": job_id,
+                "folder_path": folder_path,
+                "source_lang": job.source_lang,
+                "target_lang": job.target_lang,
+                "translator": job.translator,
+                "output_folder": output_folder,
+            });
+            if let Some(f) = &job.font_family {
+                cmd["options"] = json!({ "font_family": f });
+            }
+            if let Some(c) = &job.custom_openai {
+                cmd["custom_openai"] = c.clone();
+            }
+            suiren.send(cmd)
+        }
+        _ => Err("Storage path is not mapped to the engine files root".to_string()),
+    };
+
+    match dispatch {
+        Ok(()) => {
+            registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+        }
+        Err(e) => {
+            registry.fail(&job_id, &e);
+        }
+    }
+
+    let job = registry.get(&job_id).unwrap_or(job);
+    Ok(with_location(StatusCode::ACCEPTED, response_view(&job), &job.status_url))
+}
+
+fn collect_images_into(root: &Path, out: &mut Vec<(String, u64, i64)>) {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_images_into(&path, out);
+            } else if Storage::is_supported_image(&path) {
+                out.push((
+                    path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- batch status/result
+
+pub async fn get_batch_status(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" => Ok(ok_json(response_view(&job))),
+        _ => Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    }
+}
+
+pub async fn get_batch_result(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" => job,
+        _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if job.status == "FAILED" {
+        return Ok(json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "error": job.error_message.unwrap_or_else(|| "Batch translation failed".into()),
+            }),
+        ));
+    }
+    if job.status != "COMPLETED" {
+        return Ok(json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "message": "Batch translation is not complete yet",
+            }),
+        ));
+    }
+    let archive = storage_archive(&job_id);
+    if !archive.is_file() {
+        return Ok(json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": "Batch result archive is missing" }),
+        ));
+    }
+    Ok(File::download(&archive)
+        .name(format!("translated-{job_id}.zip"))
+        .into_response())
+}
+
+/// CBZ is byte-identical to the ZIP we already package (an archive of the
+/// translated pages) — only the file name/extension differs, which is what
+/// comic readers key on. No repackaging needed.
+pub async fn get_batch_result_cbz(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" => job,
+        _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if job.status == "FAILED" {
+        return Ok(json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "error": job.error_message.unwrap_or_else(|| "Batch translation failed".into()),
+            }),
+        ));
+    }
+    if job.status != "COMPLETED" {
+        return Ok(json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "jobId": job_id,
+                "status": job.status,
+                "message": "Batch translation is not complete yet",
+            }),
+        ));
+    }
+    let archive = storage_archive(&job_id);
+    if !archive.is_file() {
+        return Ok(json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": "Batch result archive is missing" }),
+        ));
+    }
+    Ok(File::download(&archive)
+        .name(format!("translated-{job_id}.cbz"))
+        .content_type("application/vnd.comicbook+zip")
+        .into_response())
+}
+
+fn storage_archive(job_id: &str) -> PathBuf {
+    PathBuf::from(
+        std::env::var("TRANSLATION_STORAGE_ROOT").unwrap_or_else(|_| "files".to_string()),
+    )
+    .join("results")
+    .join(job_id)
+    .join("translated.zip")
+}
+
+// ---------------------------------------------------------------- pages / originals
+
+pub async fn list_pages(
+    registry: Inject<Registry>,
+    storage: Inject<Storage>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let out_root = storage.results(&job_id);
+    let job = registry.get(&job_id);
+    if job.is_none() && !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let pages: Vec<Value> = collect_images(&out_root)
+        .into_iter()
+        .map(|(name, size, modified_at)| {
+            json!({ "name": name, "size": size, "modifiedAt": modified_at })
+        })
+        .collect();
+    Ok(ok_json(json!({
+        "jobId": job_id,
+        "status": job.map(|j| j.status).unwrap_or_else(|| "COMPLETED".into()),
+        "pages": pages,
+    })))
+}
+
+pub async fn get_page_file(
+    storage: Inject<Storage>,
+    Params((job_id, raw_name)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    let name = percent_decode(&raw_name);
+    let root = storage.results(&job_id);
+    let Some(file) = safe_join(&root, Path::new(&name)) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid page name"));
+    };
+    // re-renders overwrite the same path — never serve a stale cached copy
+    Ok(serve_file(&file, Some("no-store")))
+}
+
+pub async fn list_originals(
+    registry: Inject<Registry>,
+    storage: Inject<Storage>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if registry.get(&job_id).is_none() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let originals: Vec<Value> = collect_images(&storage.extracted(&job_id))
+        .into_iter()
+        .map(|(name, size, modified_at)| {
+            json!({ "name": name, "size": size, "modifiedAt": modified_at })
+        })
+        .collect();
+    Ok(ok_json(json!({ "jobId": job_id, "originals": originals })))
+}
+
+pub async fn get_original_file(
+    storage: Inject<Storage>,
+    Params((job_id, raw_name)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    let name = percent_decode(&raw_name);
+    let root = storage.extracted(&job_id);
+    let Some(file) = safe_join(&root, Path::new(&name)) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid page name"));
+    };
+    Ok(serve_file(&file, None))
+}
+
+pub async fn page_blocks(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid page name"));
+    }
+    let out_root = storage.results(&job_id);
+    let mut file = out_root.join("translated").join("blocks").join(format!("{page}.json"));
+    if !file.is_file() {
+        file = out_root.join("blocks").join(format!("{page}.json"));
+    }
+    if !file.is_file() {
+        return Ok(ok_json(json!([])));
+    }
+    Ok(File::new(&file).into_response())
+}
+
+pub async fn page_background(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let out_root = storage.results(&job_id);
+    let candidates = [
+        out_root.join("translated").join("backgrounds").join(format!("{page}.png")),
+        out_root.join("backgrounds").join(format!("{page}.png")),
+        out_root.join("translated").join(format!("{page}.png")),
+    ];
+    for file in candidates {
+        if file.is_file() {
+            return Ok(serve_file(&file, Some("no-store")));
+        }
+    }
+    Ok(error(StatusCode::NOT_FOUND, "Not Found"))
+}
+
+// ---------------------------------------------------------------- render / retry / editor save
+
+fn parse_render_body(
+    bytes: &Bytes,
+) -> Result<(Option<Value>, Option<Value>), (StatusCode, String)> {
+    if bytes.is_empty() {
+        return Ok((None, None));
+    }
+    let body: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "body must be a blocks array or a {blocks, options} object".to_string(),
+            ));
+        }
+    };
+    if body.is_array() {
+        Ok((Some(body), None))
+    } else if body.is_object() {
+        let blocks = body.get("blocks").filter(|v| !v.is_null()).cloned();
+        let options = body.get("options").filter(|v| !v.is_null()).cloned();
+        Ok((blocks, options))
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "body must be a blocks array or a {blocks, options} object".to_string(),
+        ))
+    }
+}
+
+pub async fn render_page(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let (blocks, options) = match parse_render_body(&body) {
+        Ok(v) => v,
+        Err((status, msg)) => return Ok(error(status, msg)),
+    };
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+
+    let rx = suiren.begin_render(&job_id, &page);
+    let mut cmd = json!({ "type": "render_manga_page", "job_id": job_id, "page": page });
+    if let Some(blocks) = blocks {
+        cmd["blocks"] = blocks;
+    }
+    if let Some(options) = options {
+        cmd["options"] = options;
+    }
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        warn!("render dispatch failed: {e}");
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch render: {e}"),
+        ));
+    }
+
+    match timeout(Duration::from_secs(180), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            if let Some(job) = registry.get(&job_id) {
+                if let Err(e) = storage.package_batch(&job_id) {
+                    warn!("re-packaging after render failed for {job_id}: {e}");
+                }
+                let _ = job;
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "outputPath": result.get("output_path"),
+                "width": result.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
+                "height": result.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
+                "renderedRects": result.get("rendered_rects"),
+            })))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "Engine render timed out"))
+        }
+    }
+}
+
+pub async fn retry_page(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" => job,
+        Some(_) => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+        None => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if job.status != "COMPLETED" && job.status != "FAILED" {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "Cannot retry while the batch job is running",
+        ));
+    }
+
+    let in_root = storage.extracted(&job_id);
+    let mut found: Option<PathBuf> = None;
+    if in_root.is_dir() {
+        let mut stack = vec![in_root.clone()];
+        while let Some(dir) = stack.pop() {
+            if found.is_some() {
+                break;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    if stem(&name) == page && Storage::is_supported_image(&path) {
+                        found = Some(path);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some(original) = found else {
+        return Ok(error(
+            StatusCode::NOT_FOUND,
+            format!("Original image for page {page} is no longer available"),
+        ));
+    };
+    let Some(engine_path) = storage.engine_rel(&original) else {
+        return Ok(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Storage path is not mapped to the engine files root",
+        ));
+    };
+
+    let rx = suiren.begin_retry(&job_id);
+    let mut cmd = json!({
+        "type": "translate_manga_image",
+        "job_id": job_id,
+        "file_path": engine_path,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+        "save_step_outputs": false,
+        "persist_result": false,
+        "output_folder": format!("files/results/{job_id}/translated"),
+        "retry_page": page,
+    });
+    if let Some(f) = &job.font_family {
+        cmd["options"] = json!({ "font_family": f });
+    }
+    if let Some(c) = &job.custom_openai {
+        cmd["custom_openai"] = c.clone();
+    }
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_retry(&job_id);
+        warn!("retry dispatch failed: {e}");
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch retry: {e}"),
+        ));
+    }
+
+    match timeout(Duration::from_secs(600), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                suiren.abandon_retry(&job_id);
+                warn!("engine page retry failed: {job_id} {page}: {err}");
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            if registry.get(&job_id).is_some() {
+                if let Err(e) = storage.package_batch(&job_id) {
+                    warn!("re-packaging after retry failed for {job_id}: {e}");
+                }
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "ok": true,
+                "outputPath": result.get("output_path"),
+            })))
+        }
+        Ok(Err(_)) => {
+            suiren.abandon_retry(&job_id);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted"))
+        }
+        Err(_) => {
+            suiren.abandon_retry(&job_id);
+            Ok(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Engine page retry timed out",
+            ))
+        }
+    }
+}
+
+pub async fn save_translated(
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params((job_id, page)): Params<(String, String)>,
+    image: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    if image.is_empty() || image.len() > 25 * 1024 * 1024 {
+        return Ok(error(StatusCode::BAD_REQUEST, "image body missing or too large"));
+    }
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let file = out_root.join("translated").join(format!("{page}.png"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&file, &image)?;
+    if registry.get(&job_id).is_some() {
+        if let Err(e) = storage.package_batch(&job_id) {
+            warn!("re-packaging after browser render failed for {job_id}: {e}");
+        }
+    }
+    Ok(ok_json(json!({
+        "jobId": job_id,
+        "page": page,
+        "bytes": image.len(),
+    })))
+}
+
+// ------------------------------------------------- registry-wide views
+
+pub async fn list_jobs(registry: Inject<Registry>) -> laravel::Result<Response> {
+    let mut jobs: Vec<Value> = registry.all().iter().map(response_view).collect();
+    jobs.sort_by(|a, b| {
+        b.get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(a.get("createdAt").and_then(Value::as_str).unwrap_or(""))
+    });
+    Ok(ok_json(json!({ "jobs": jobs })))
+}
+
+pub async fn health(
+    registry: Inject<Registry>,
+    suiren: Inject<Suiren>,
+) -> laravel::Result<Response> {
+    Ok(ok_json(json!({
+        "api": true,
+        "engine": suiren.connected(),
+        "translator": suiren.translator_ready(),
+        "jobs": registry.all().len(),
+    })))
+}

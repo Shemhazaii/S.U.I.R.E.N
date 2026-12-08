@@ -1,0 +1,12 @@
+[2m2026-12-04T09:52:41.886827Z[0m [33m WARN[0m [2msimple_runtime[0m[2m:[0m CUDA is not available
+[2m2026-12-04T09:52:41.895197Z[0m [34mDEBUG[0m [2mreqwest::connect[0m[2m:[0m starting new connection: https://api.github.com/
+[2m2026-12-04T09:52:41.898804Z[0m [34mDEBUG[0m [2mhyper_util::client::legacy::connect::http[0m[2m:[0m connecting to 20.205.243.168:443
+[2m2026-12-04T09:52:41.937999Z[0m [34mDEBUG[0m [2mhyper_util::client::legacy::connect::http[0m[2m:[0m connected to 20.205.243.168:443
+[2m2026-12-04T09:52:42.015859Z[0m [34mDEBUG[0m [2mhyper_util::client::legacy::pool[0m[2m:[0m pooling idle connection for ("https", api.github.com)
+[2m2026-12-04T09:52:42.021314Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m BAIDU_APP_ID not set
+[2m2026-12-04T09:52:42.021337Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m BAIDU_SECRET_KEY not set
+[2m2026-12-04T09:52:42.021342Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m CAIYUN_TOKEN not set
+[2m2026-12-04T09:52:42.021346Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m DEEPL_AUTH_KEY not set
+[2m2026-12-04T09:52:42.021350Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m GOOGLE_API_KEY not set
+[2m2026-12-04T09:52:42.028219Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m YOUDAO_APP_KEY not set
+[2m2026-12-04T09:52:42.028230Z[0m [33m WARN[0m [2msimple_runtime::setup::translator[0m[2m:[0m YOUDAO_SECRET_KEY not set

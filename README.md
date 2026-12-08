@@ -1,0 +1,96 @@
+# S.U.I.R.E.N.
+
+**S**hemhazai's **U**nusual **I**dea **R**egarding **E**very **N**onsense
+
+A self-hosted manga translation studio: detect → OCR → inpaint → LLM translate → re-typeset lettering, in one click. Local-first (Hy-MT3 via llama.cpp), native desktop app, REST API for agents.
+
+> *Bahasa Indonesia di UI — tapi API-nya mana-mana.* 😌
+
+| Home | Job detail |
+|---|---|
+| ![home](docs/screenshots/home.png) | ![detail](docs/screenshots/job-detail.png) |
+
+| Full-screen page editor (placement boxes + live preview) |
+|---|
+| ![editor](docs/screenshots/editor.png) |
+
+## What it does
+
+- **Batch pipeline** — drop a ZIP/CBZ (or one image): detection (ComicTextDetector/CRAFT), OCR, inpainting, translation, lettering re-render — per-page progress, live in the UI.
+- **Native desktop app (Tauri v2)** — no browser, no server install: the app spawns its own engine + API + llama.cpp sidecars, self-heals GPU→CPU fallback, tray-free single window with app-shell layout.
+- **Page editor** — full-screen re-typeset view: edit any bubble's text, drag/resize placement boxes, change font/size/outline, "Save & render" redraws the page **without** re-running OCR/translation.
+- **Local translation by default** — Hy-MT3 7B (GGUF) on llama.cpp with OpenAI-compatible endpoint; in-app model downloader included; optional cloud BYOK per job.
+- **Exports** — ZIP *and* CBZ (`application/vnd.comicbook+zip`) of re-rendered pages.
+- **i18n** — full Indonesian + English UI (dropdowns included).
+- **Agent-ready** — plain REST; see [`AGENTS.md`](AGENTS.md) and [`skills/suiren/SKILL.md`](skills/suiren/SKILL.md).
+
+## Architecture
+
+```
+                ┌────────────────────────────────────────────┐
+   Tauri UI ───►│ service-rust (:8083)  queue + REST + editor│
+                └─────▲──────────────────────▲───────────────┘
+                      │ WS (job protocol)    │ OpenAI-compat
+                ┌─────┴───────────┐   ┌──────┴───────────────┐
+                │ engine-rust     │   │ llama-server (:8180) │
+                │ (:30790)        │──►│ Hy-MT3-7B GGUF       │
+                │ detect/OCR/     │   │ (GPU, auto CPU       │
+                │ inpaint/render  │   │  fallback)           │
+                └─────────────────┘   └──────────────────────┘
+```
+
+Repo layout:
+
+```
+desktop/       Tauri v2 app (spawns the two Rust sidecars + llama)
+service-rust/  queue + REST API + per-page editor backend
+engine-rust/   detection / OCR / inpaint / rendering (WS :30790)
+web/           Next.js static UI (same UI the desktop webview loads)
+skills/suiren/ drop-in skill for coding agents
+```
+
+## Quick start
+
+1. Grab the **AppImage** from the [latest release](../../releases) (also ships a `.deb`):
+   `chmod +x Suiren\ Translate_0.1.0_amd64.AppImage && ./Suiren\ Translate_0.1.0_amd64.AppImage`
+2. First run downloads nothing except optional models — the pipeline starts with the bundled defaults. Use the in-app **Unduh model** buttons to fetch Hy-MT3 (~4.4 GB GGUF).
+3. Drop a CBZ. Done. Download the translated CBZ.
+
+Headless / dev box instead:
+
+```bash
+./run-all.sh    # llama :8180 → engine-rust :30790 → service-rust :8083 → web :3005
+```
+
+## API in three calls
+
+```bash
+JOB=$(curl -s -F file@pages.zip -F sourceLang=ja -F targetLang=en \
+      -F translator=custom_openai http://127.0.0.1:8083/api/v1/translations/batch \
+      | jq -r .jobId)
+
+curl -s http://127.0.0.1:8083/api/v1/translations/batch/$JOB   # poll status
+
+curl -OJ "http://127.0.0.1:8083/api/v1/translations/batch/$JOB/result.cbz"
+```
+
+## Build from source
+
+```bash
+# engine + service (needs ONNX Runtime dylib in engine-rust/ort-dylib)
+cd engine-rust  && cargo build --release -p simple-runtime
+cd service-rust && cargo build --release
+
+# desktop app (bundles the sidecars automatically)
+cd desktop && npm install && npm run prepare-sidecar && npx tauri build
+```
+
+Models (detectors/OCR weights) are fetched on first run into `engine-rust/files/models`; the Hy-MT3 GGUF lives wherever you point the downloader.
+
+## Credits & license
+
+This project builds on the open manga-translation ecosystem: the detection/OCR/inpaint engine lineage derives from [manga-image-translator](https://github.com/zyddnys/manga-image-translator) (GPL-3.0) and its Rust engine work; lettering fonts from the OCRFeeder/Comic-Shanns families; models: Tencent Hy-MT2/Hy-MT3; runtime: llama.cpp, ONNX Runtime, Tauri, Next.js.
+
+The whole stack is licensed **GPL-3.0** (see `LICENSE`) to stay consistent with that lineage. Free to run, modify, and share — keep the license text along.
+
+*Repo named after the acronym. No manga content is shipped in this repo; all samples used in screenshots are SFW.*

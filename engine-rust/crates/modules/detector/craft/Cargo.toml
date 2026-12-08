@@ -1,0 +1,6 @@
+[package]
+name = "craft"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

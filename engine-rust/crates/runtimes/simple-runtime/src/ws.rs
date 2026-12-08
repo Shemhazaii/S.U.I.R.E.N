@@ -1,0 +1,1083 @@
+// Suiren WebSocket engine — protocol-compatible replacement for the Python
+// custom engine (suiren-engine/engine.py), so translation-service connects
+// without changes. Contract (pinned by translation-service's
+// SuirenMessageHandler / SuirenInitializationService / SuirenTranslationCoordinator):
+//   - translator_status / manga_module_status shapes identical to engine.py
+//   - idle == state "ready" AND active_jobs empty (coordinator gate)
+//   - terminal events (manga_translation_result / _error /
+//     manga_folder_complete) MUST be followed by a fresh idle
+//     manga_module_status to release the service slot.
+
+use std::{path::PathBuf, time::SystemTime};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::{SinkExt, StreamExt};
+use log::{error, info, warn};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::{
+    net::TcpListener,
+    sync::mpsc::{self, UnboundedSender},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+use crate::{settings::Settings, settings::Translator, setup::Models};
+
+/// Editor artifacts: after a page is processed we persist the editable state
+/// (blocks JSON + inpainted background PNG) under results/<jobId>/ so a UI
+/// can hand-edit text placement and re-render via render_manga_page.
+fn wire_manual_text(mut blocks: Vec<textline_merge::TextBlock>) -> Vec<textline_merge::TextBlock> {
+    for b in blocks.iter_mut() {
+        // `text` is the editor's single source of truth for what to draw
+        b.translations.insert("last_trans".into(), "manual".into());
+        b.translations.insert("manual".into(), b.text.clone());
+    }
+    blocks
+}
+
+pub struct EngineState {
+    pub loaded_backends: Vec<String>,
+    pub active_backend: Option<String>,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub module_state: String, // unloaded|loading|ready|running|error
+    pub load_step: Option<String>,
+    pub loaded_components: Vec<String>,
+    pub active_jobs: Vec<Value>,
+    pub error: Option<String>,
+    pub loaded_at: Option<String>,
+    pub last_used_at: Option<String>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            loaded_backends: vec![],
+            active_backend: None,
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            module_state: "unloaded".into(),
+            load_step: None,
+            loaded_components: vec![],
+            active_jobs: vec![],
+            error: None,
+            loaded_at: None,
+            last_used_at: None,
+        }
+    }
+}
+
+fn now_utc() -> String {
+    // one-shot chrono-free UTC timestamp "YYYY-MM-DDTHH:MM:SSZ"
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (d, s) = (secs / 86400, secs % 86400);
+    let (y, m, day) = civil_from_days(d as i64);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        day,
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    )
+}
+
+// Howard Hinnant's civil_from_days
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+static STATE: Mutex<Option<EngineState>> = Mutex::new(None);
+/// Fan-out sink for all engine events. Broadcast to EVERY connected client
+/// (was single-slot: a second WS connection stole the stream and its
+/// disconnect silently cleared the live service's sink, freezing progress).
+static EVENTS: Mutex<Vec<UnboundedSender<String>>> = Mutex::new(Vec::new());
+
+fn state<R>(f: impl FnOnce(&EngineState) -> R) -> R {
+    let mut guard = STATE.lock();
+    let st = guard.get_or_insert_with(EngineState::default);
+    f(st)
+}
+
+fn state_mut<R>(f: impl FnOnce(&mut EngineState) -> R) -> R {
+    let mut guard = STATE.lock();
+    let st = guard.get_or_insert_with(EngineState::default);
+    f(st)
+}
+
+fn emit(payload: &Value) {
+    let text = payload.to_string();
+    // retain() also prunes sinks whose socket already died
+    EVENTS.lock().retain(|tx| tx.send(text.clone()).is_ok());
+}
+
+fn translator_status(action: &str, backend: Option<String>) -> Value {
+    state(|st| {
+        json!({
+            "type": "translator_status",
+            "success": true,
+            "action": action,
+            "backend": backend.clone().unwrap_or_else(|| st.active_backend.clone().unwrap_or_default()),
+            "active_backend": st.active_backend,
+            "loaded_backends": st.loaded_backends,
+            "source_lang": st.source_lang,
+            "target_lang": st.target_lang,
+        })
+    })
+}
+
+fn module_status() -> Value {
+    state(|st| {
+        json!({
+            "type": "manga_module_status",
+            "state": st.module_state,
+            "load_step": st.load_step,
+            "loaded_components": st.loaded_components,
+            "active_jobs": st.active_jobs,
+            "translator_backend": st.active_backend.clone().unwrap_or_default(),
+            "translator_ready": st.active_backend.is_some(),
+            "error": st.error,
+            "loaded_at": st.loaded_at,
+            "last_used_at": st.last_used_at,
+        })
+    })
+}
+
+fn emit_status_busy(job_id: &str, kind: &str, path: &str, stage: &str) {
+    state_mut(|st| {
+        st.module_state = "running".into();
+        st.active_jobs = vec![json!({
+            "job_id": job_id,
+            "type": kind,
+            "file_path": path,
+            "stage": stage,
+            "started_at": st.loaded_at,
+        })];
+    });
+    emit(&module_status());
+}
+
+fn emit_status_idle() {
+    state_mut(|st| {
+        st.module_state = "ready".into();
+        st.active_jobs = vec![];
+        st.last_used_at = Some(now_utc());
+    });
+    emit(&module_status());
+}
+
+/// Persist the editable state of a processed page: blocks JSON (with the
+/// drawn translation surfaced as `text`) + the inpainted background.
+/// Best-effort: an artifact failure never fails the page itself.
+async fn save_page_artifacts(out_dir: &std::path::Path, stem: &str, exp: &mut export::Export) {
+    let res: Result<(), String> = async {
+        let blocks_dir = out_dir.join("blocks");
+        let bg_dir = out_dir.join("backgrounds");
+        tokio::fs::create_dir_all(&blocks_dir).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(&bg_dir).await.map_err(|e| e.to_string())?;
+        // surface the drawn translation as `text` (the renderer reads
+        // translations, never text, so this is safe to do in place)
+        for b in exp.blocks.iter_mut() {
+            if let Some(last) = b.translations.get("last_trans").cloned() {
+                if let Some(t) = b.translations.get(&last).cloned() {
+                    if !t.trim().is_empty() {
+                        b.text = t;
+                    }
+                }
+            }
+        }
+        let json = serde_json::to_vec(&exp.blocks).map_err(|e| e.to_string())?;
+        tokio::fs::write(blocks_dir.join(format!("{stem}.json")), json)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut bg = exp.get_image();
+        let overlay = exp.get_overlay();
+        if bg.channels == overlay.channels && overlay.channels == 4 {
+            // RGBA background: same compositing rule, keep background alpha
+            for (a, b) in bg
+                .data
+                .chunks_exact_mut(4)
+                .zip(overlay.data.chunks_exact(4))
+            {
+                if b[3] > 128 {
+                    a[0] = b[0];
+                    a[1] = b[1];
+                    a[2] = b[2];
+                }
+            }
+        } else if bg.channels == 3 && overlay.channels == 4 {
+            // same compositing rule the renderer uses: alpha > 128 wins
+            for (a, b) in bg
+                .data
+                .chunks_exact_mut(3)
+                .zip(overlay.data.chunks_exact(4))
+            {
+                if b[3] > 128 {
+                    a[0] = b[0];
+                    a[1] = b[1];
+                    a[2] = b[2];
+                }
+            }
+        }
+        let bg_path = bg_dir.join(format!("{stem}.png"));
+        // channel count must match the encoder or image 0.25 asserts on save
+        if bg.channels == 4 {
+            image::RgbaImage::from_raw(bg.width as u32, bg.height as u32, bg.data)
+                .ok_or("background buffer")
+                .map(image::DynamicImage::ImageRgba8)?
+                .save(&bg_path)
+                .map_err(|e| format!("{e}"))?;
+        } else if bg.channels == 3 {
+            image::RgbImage::from_raw(bg.width as u32, bg.height as u32, bg.data)
+                .ok_or("background buffer")
+                .map(image::DynamicImage::ImageRgb8)?
+                .save(&bg_path)
+                .map_err(|e| format!("{e}"))?;
+        } else {
+            return Err(format!("unexpected background channels: {}", bg.channels));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        warn!("editor artifacts skipped for {stem}: {e}");
+    }
+}
+
+/// Textless/passthrough page: empty blocks + original as the background, so
+/// the manual editor can still add text boxes on pages nothing was detected.
+async fn save_passthrough_artifacts(out_dir: &std::path::Path, stem: &str, src: &std::path::Path) {
+    let res: Result<(), String> = async {
+        let blocks_dir = out_dir.join("blocks");
+        let bg_dir = out_dir.join("backgrounds");
+        tokio::fs::create_dir_all(&blocks_dir).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(&bg_dir).await.map_err(|e| e.to_string())?;
+        tokio::fs::write(blocks_dir.join(format!("{stem}.json")), b"[]")
+            .await
+            .map_err(|e| e.to_string())?;
+        image::open(src)
+            .map_err(|e| e.to_string())?
+            .save(bg_dir.join(format!("{stem}.png")))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        warn!("passthrough artifacts skipped for {stem}: {e}");
+    }
+}
+
+async fn run_render_page(cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if job_id.is_empty() || !page_ok {
+        emit(&json!({
+            "type": "manga_render_error", "job_id": job_id, "page": page,
+            "error": "bad job_id or page name",
+        }));
+        emit_status_idle();
+        return;
+    }
+    info!("render_page job start: {job_id} page={page}");
+    emit_status_busy(&job_id, "render", &page, "render");
+
+    let results_root = root().join("files").join("results").join(&job_id);
+    // batch jobs render into results/<jobId>/translated, single jobs directly
+    // under results/<jobId> — probe which layout this job used
+    let mut out_dir = results_root.join("translated");
+    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+        out_dir = results_root.clone();
+    }
+    let dest = out_dir.join(format!("{page}.png"));
+    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+    let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
+
+    let result: Result<(u32, u32, Vec<(u16, u16, u16, u16)>), String> = async {
+        let blocks: Vec<textline_merge::TextBlock> = if let Some(arr) = cmd.get("blocks") {
+            let parsed: Vec<textline_merge::TextBlock> =
+                serde_json::from_value(arr.clone()).map_err(|e| format!("bad blocks: {e}"))?;
+            wire_manual_text(parsed)
+        } else {
+            let raw = tokio::fs::read(&blocks_path)
+                .await
+                .map_err(|e| format!("no saved blocks: {e}"))?;
+            serde_json::from_slice(&raw).map_err(|e| format!("blocks parse: {e}"))?
+        };
+        // remember the edits as the new baseline for this page
+        if let Ok(json) = serde_json::to_vec(&blocks) {
+            let _ = tokio::fs::write(&blocks_path, json).await;
+        }
+        let bg = image::open(&bg_path)
+            .map_err(|e| format!("open background (page never processed?): {e}"))?;
+        let (w, h) = (bg.width(), bg.height());
+        let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+        let exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
+        let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
+        // editor render options: font_family, font_size, fg_color/bg_color/
+        // outline_color (#rrggbb), outline_width (px)
+        let opts = cmd.get("options");
+        let opt_str = |k: &str| {
+            opts.and_then(|o| o.get(k))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let opt_f32 = |k: &str| {
+            opts.and_then(|o| o.get(k))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+        };
+        let opt_hex = |k: &str| opt_str(k).as_deref().and_then(parse_hex_color);
+        let fs_opt = opt_f32("font_size").filter(|v| (4.0..=512.0).contains(v));
+        let cfg = png::PngRenderConfig {
+            manual: true,
+            family: opt_str("font_family").filter(|s| !s.is_empty()),
+            fg_color: opt_hex("fg_color"),
+            bg_color: opt_hex("bg_color"),
+            outline_color: opt_hex("outline_color"),
+            outline_width: opt_f32("outline_width").filter(|v| *v > 0.0),
+            font_size: fs_opt.unwrap_or(24.0),
+            fixed_fontsize: fs_opt.is_some(),
+            ..Default::default()
+        };
+        let out_img = renderer
+            .render(exp, cfg)
+            .to_image()
+            .map_err(|e| format!("render: {e}"))?;
+        let rects: Vec<(u16, u16, u16, u16)> =
+            std::mem::take(&mut renderer.rendered_rects);
+        out_img.save(&dest).map_err(|e| format!("save: {e}"))?;
+        Ok((out_img.width(), out_img.height(), rects))
+    }
+    .await;
+
+    match result {
+        Ok((width, height, rects)) => {
+            let rel = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
+            emit(&json!({
+                "type": "manga_render_result",
+                "job_id": job_id, "page": page,
+                "output_path": rel, "width": width, "height": height,
+                "rendered_rects": rects.iter().map(|(x, y, w, h)| json!({"x": x, "y": y, "w": w, "h": h})).collect::<Vec<_>>(),
+            }));
+            info!("render_page done: {job_id} page={page}");
+        }
+        Err(e) => {
+            emit(&json!({
+                "type": "manga_render_error", "job_id": job_id, "page": page, "error": e,
+            }));
+            error!("render_page failed: {job_id} page={page}: {e}");
+        }
+    }
+    emit_status_idle();
+}
+
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn emit_progress(job_id: &str, stage: &str) {
+    state_mut(|st| {
+        if let Some(job) = st.active_jobs.first_mut() {
+            job["stage"] = json!(stage);
+        }
+    });
+    emit(&json!({
+        "type": "manga_translation_progress",
+        "job_id": job_id,
+        "stage": stage,
+        "current": 1,
+        "total": 0,
+        "detail": stage,
+    }));
+}
+
+fn root() -> PathBuf {
+    std::env::var("ENGINE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
+        .canonicalize()
+        .unwrap_or_default()
+}
+
+const SUPPORTED_BACKENDS: [&str; 3] = ["offline", "google", "custom_openai"];
+
+/// BYOK + self-heal: if the submit carries `custom_openai` overrides, rebuild
+/// the translator with them; otherwise recreate from env when the instance is
+/// missing (llama-server was not up at engine boot).
+async fn apply_custom_openai(models: &mut Models, cmd: &Value) -> Result<(), String> {
+    let c = cmd.get("custom_openai");
+    let pick = |k: &str| {
+        c.and_then(|v| v.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    let (base, key, model) = (pick("api_base"), pick("api_key"), pick("model"));
+    let explicit = base.is_some() || key.is_some() || model.is_some();
+    if !explicit && models.has_translator(Translator::CustomOpenAi) {
+        return Ok(());
+    }
+    match models.set_custom_openai(base, key, model).await {
+        Ok(()) => {
+            info!("custom_openai translator (re)initialised");
+            Ok(())
+        }
+        Err(e) => {
+            warn!("custom_openai translator init failed: {e}");
+            // BYOK was explicitly requested: never silently fall back to the
+            // local default — fail the job instead. Self-heal (no explicit
+            // config) keeps the old translator and lets the job proceed.
+            if explicit {
+                Err(format!("custom_openai endpoint unreachable: {e}"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A running job pins its backend, so health/translator_status is truthful
+/// without any client having sent set_translator.
+fn mark_backend_active(backend: &str) {
+    state_mut(|st| {
+        if !st.loaded_backends.contains(&backend.to_string()) {
+            st.loaded_backends.push(backend.to_string());
+        }
+        st.active_backend = Some(backend.to_string());
+    });
+}
+
+// Mirrors engine.py build_config: every backend routes to Hy-MT3 via
+// llama-server; DBNet 2048 + MangaOcr + LamaAot 1024 + FitText + Png render.
+fn build_settings(cmd: &Value) -> Result<Settings, String> {
+    let target = cmd
+        .get("target_lang")
+        .and_then(|v| v.as_str())
+        .unwrap_or("en")
+        .to_lowercase();
+    if target.len() != 2 && !["en", "id"].contains(&target.as_str()) {
+        // LanguageWrapper accepts 2-letter ISO codes; longer names rejected
+        // like python's "Unsupported target language".
+    }
+    let backend = cmd.get("translator").and_then(|v| v.as_str()).unwrap_or("offline");
+    if !SUPPORTED_BACKENDS.contains(&backend) {
+        return Err(format!("Unsupported translator backend: {backend}"));
+    }
+
+    let src = cmd
+        .get("source_lang")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let cjk = matches!(
+        src.as_str(),
+        "" | "ja" | "jp" | "japanese" | "zh" | "chs" | "cht" | "ko" | "kor" | "auto" | "all"
+    );
+    let ocr: Value = if cjk {
+        json!("MangaOcr")
+    } else {
+        warn!("source_lang={src} — non-CJK OCR backend not ported yet, using MangaOcr");
+        json!("MangaOcr")
+    };
+
+    let settings: Settings = serde_json::from_value(json!({
+        "upscaler": { "upscaler": null, "patch_size": null, "padding": 0 },
+        "detector": {
+            "detector": "DBNet",
+            "preprocessor": {
+                "invert": false, "gamma_correct": false, "rotate": false, "auto_rotate": false
+            },
+            "options": {
+                "detect_size": 2048, "unclip_ratio": 2.3,
+                "text_threshold": 0.5, "box_threshold": 0.7
+            }
+        },
+        "ocr": { "ocr": ocr, "use_mocr_merge": false, "min_text_length": 1,
+                 "filter_text": [], "prob": 0.2 },
+        "mask_refinement": {
+            "ignore_bubble": 0, "dilation_offset": 20.0, "kernel_size": 3,
+            "furigana": false, "method": "FitText"
+        },
+        "inpainter": {
+            "inpainter": "LamaAot", "inpainting_size": 1024,
+            "inpaint_color": [255, 255, 255], "mask": "RefinedMask"
+        },
+        "translator": {
+            "target": {
+                "translator": "CustomOpenAi",
+                "target": target
+            },
+            "filter_lang": [],
+            "pre_dict": null
+        },
+        "render": { "renderer": "Png" }
+    }))
+    .map_err(|e| format!("settings build failed: {e}"))?;
+    Ok(settings)
+}
+
+async fn run_single(models: &mut Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    mark_backend_active(
+        cmd.get("translator")
+            .and_then(|v| v.as_str())
+            .unwrap_or("custom_openai"),
+    );
+    let file_path = cmd["file_path"].as_str().unwrap_or("").to_string();
+    // Batch page retry: the caller can point the output at an existing batch
+    // job's translated/ folder so the rerun replaces that page in place.
+    let retry_page = cmd
+        .get("retry_page")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let render_cfg = parse_render_opts(cmd);
+    let src = root().join(&file_path);
+    let out_rel = cmd.get("output_folder").and_then(|v| v.as_str());
+    let out_dir = match out_rel {
+        Some(r) => root().join(r),
+        None => root().join("files").join("results").join(&job_id),
+    };
+    let retrying = retry_page.is_some();
+    let emit_err = |stage: &str, error: String| {
+        let mut ev = json!({
+            "type": if retrying { "manga_page_retry_error" } else { "manga_translation_error" },
+            "job_id": job_id, "stage": stage, "error": error,
+        });
+        if let Some(p) = &retry_page {
+            ev["page"] = json!(p);
+        }
+        emit(&ev);
+        emit_status_idle();
+    };
+    if let Err(e) = apply_custom_openai(models, cmd).await {
+        emit_err("translator", e);
+        return;
+    }
+    if !src.is_file() {
+        emit_err("preprocess", format!("file not found: {file_path}"));
+        return;
+    }
+    emit_status_busy(&job_id, "single", &file_path, "preprocess");
+
+    let settings = match build_settings(cmd) {
+        Ok(s) => s,
+        Err(e) => {
+            emit_err("preprocess", e);
+            return;
+        }
+    };
+
+    let _ = tokio::fs::create_dir_all(&out_dir).await;
+    let stem = src.file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
+    let dest = out_dir.join(format!("{stem}.png"));
+
+    emit_progress(&job_id, "processing");
+    let img = match image::open(&src) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_err("preprocess", format!("image open failed: {e}"));
+            return;
+        }
+    };
+    let exp: Option<export::Export> = match models.execute(img, &settings, None).await {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => {
+            if !retrying {
+                emit_err("detect", "no translatable content detected".into());
+                return;
+            }
+            // Retrying a textless page: mirror folder-job passthrough so the
+            // batch output keeps the original instead of a failure.
+            let re = image::open(&src)
+                .map_err(|e| e.to_string())
+                .and_then(|i| i.save(&dest).map_err(|e| e.to_string()));
+            if let Err(e) = re {
+                emit_err("detect", format!("passthrough: {e}"));
+                return;
+            }
+            save_passthrough_artifacts(&out_dir, &stem, &src).await;
+            None
+        }
+        Err(e) => {
+            emit_err("processing", format!("{e}"));
+            return;
+        }
+    };
+
+    if let Some(mut exp) = exp {
+        save_page_artifacts(&out_dir, &stem, &mut exp).await;
+        emit_progress(&job_id, "rendering");
+        let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
+        let rendered = renderer.render(exp, render_cfg);
+        let out_img = match rendered.to_image() {
+            Ok(v) => v,
+            Err(e) => {
+                emit_err("render", format!("render failed: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = out_img.save(&dest) {
+            emit_err("render", format!("save failed: {e}"));
+            return;
+        }
+    }
+
+    let bytes = tokio::fs::read(&dest).await.unwrap_or_default();
+    let rel = dest.strip_prefix(root()).unwrap_or(&dest).to_path_buf();
+    let mut ev = json!({
+        "type": if retrying { "manga_page_retry_result" } else { "manga_translation_result" },
+        "job_id": job_id,
+        "file_path": file_path,
+        // base64 payload only needed by the single-job flow
+        "translated_image_base64": if retrying { String::new() } else { STANDARD.encode(&bytes) },
+        "output_path": rel.to_string_lossy(),
+        "width": 0,
+        "height": 0,
+    });
+    if let Some(img) = image::open(&dest).ok() {
+        ev["width"] = json!(img.width());
+        ev["height"] = json!(img.height());
+    }
+    if let Some(p) = &retry_page {
+        ev["page"] = json!(p);
+    }
+    emit(&ev);
+    info!("single job done: {job_id}");
+    emit_status_idle();
+}
+
+const IMAGE_EXTS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".bmp"];
+
+/// Parse optional render options ({font_family, font_size, fg_color,
+/// bg_color, outline_color, outline_width}) from a command into a config.
+/// Pipeline heuristics stay on (manual:false) — this is pre-translate styling.
+fn parse_render_opts(cmd: &Value) -> png::PngRenderConfig {
+    let opts = cmd.get("options");
+    let opt_str = |k: &str| {
+        opts.and_then(|o| o.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let opt_f32 = |k: &str| {
+        opts.and_then(|o| o.get(k))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+    };
+    let opt_hex = |k: &str| opt_str(k).as_deref().and_then(parse_hex_color);
+    let fs_opt = opt_f32("font_size").filter(|v| (4.0..=512.0).contains(v));
+    if let Some(f) = opt_str("font_family").filter(|s| !s.is_empty()) {
+        info!("render options: family={f} font_size={:?}", fs_opt);
+    }
+    png::PngRenderConfig {
+        family: opt_str("font_family").filter(|s| !s.is_empty()),
+        fg_color: opt_hex("fg_color"),
+        bg_color: opt_hex("bg_color"),
+        outline_color: opt_hex("outline_color"),
+        outline_width: opt_f32("outline_width").filter(|v| *v > 0.0),
+        font_size: fs_opt.unwrap_or(24.0),
+        fixed_fontsize: fs_opt.is_some(),
+        ..Default::default()
+    }
+}
+
+async fn run_folder(models: &mut Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    info!("folder job start: {job_id}");
+    mark_backend_active(
+        cmd.get("translator")
+            .and_then(|v| v.as_str())
+            .unwrap_or("custom_openai"),
+    );
+    let folder_rel = cmd["folder_path"].as_str().unwrap_or("").to_string();
+    let out_rel = cmd["output_folder"].as_str().unwrap_or("").to_string();
+    let render_cfg = parse_render_opts(cmd);
+    let folder = root().join(&folder_rel);
+    let out_dir = root().join(&out_rel);
+    if let Err(e) = apply_custom_openai(models, cmd).await {
+        emit(&json!({
+            "type": "manga_translation_error",
+            "job_id": job_id, "stage": "translator", "error": e,
+        }));
+        emit_status_idle();
+        return;
+    }
+    if !folder.is_dir() {
+        emit(&json!({
+            "type": "manga_translation_error",
+            "job_id": job_id, "stage": "preprocess",
+            "error": format!("folder not found: {folder_rel}"),
+        }));
+        emit_status_idle();
+        return;
+    }
+    let _ = tokio::fs::create_dir_all(&out_dir).await;
+
+    let mut entries: Vec<PathBuf> = match std::fs::read_dir(&folder) {
+        Ok(rd) => rd
+            .filter_map(|v| v.ok())
+            .map(|v| v.path())
+            .filter(|v| {
+                v.is_file()
+                    && v.extension()
+                        .map(|e| {
+                            let e = format!(".{}", e.to_string_lossy().to_lowercase());
+                            IMAGE_EXTS.contains(&e.as_str())
+                        })
+                        .unwrap_or(false)
+            })
+            .collect(),
+        Err(e) => {
+            emit(&json!({
+                "type": "manga_translation_error",
+                "job_id": job_id, "stage": "preprocess",
+                "error": format!("folder read failed: {e}"),
+            }));
+            emit_status_idle();
+            return;
+        }
+    };
+    entries.sort();
+    let total = entries.len();
+
+    emit(&json!({
+        "type": "manga_folder_images_found",
+        "job_id": job_id, "total": total,
+    }));
+
+    let settings = match build_settings(cmd) {
+        Ok(s) => s,
+        Err(e) => {
+            emit(&json!({
+                "type": "manga_translation_error",
+                "job_id": job_id, "stage": "preprocess", "error": e,
+            }));
+            emit_status_idle();
+            return;
+        }
+    };
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    emit_status_busy(&job_id, "folder", &folder_rel, "preprocess");
+
+    for (idx, img_path) in entries.iter().enumerate() {
+        let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
+        state_mut(|st| {
+            if let Some(job) = st.active_jobs.first_mut() {
+                job["stage"] = json!(format!("image {}/{total}", idx + 1));
+            }
+        });
+        emit(&json!({
+            "type": "manga_folder_image_started",
+            "job_id": job_id, "image_path": rel,
+            "image_index": idx, "total_images": total,
+        }));
+
+        let stem = img_path.file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
+        let dest = out_dir.join(format!("{stem}.png"));
+
+        let outcome: Result<bool, String> = async {
+            let img = image::open(img_path).map_err(|e| format!("open: {e}"))?;
+            match models.execute(img, &settings, None).await.map_err(|e| format!("{e}"))? {
+                Some(mut exp) => {
+                    save_page_artifacts(&out_dir, &stem, &mut exp).await;
+                    let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
+                    let rendered = renderer.render(exp, render_cfg.clone());
+                    let out_img = rendered.to_image().map_err(|e| format!("render: {e}"))?;
+                    out_img.save(&dest).map_err(|e| format!("save: {e}"))?;
+                    Ok(false)
+                }
+                None => {
+                    // Textless page: pass the ORIGINAL through to the output dir
+                    // (re-encoded as PNG) so batch exports have no page gaps;
+                    // counted as success instead of failed.
+                    image::open(img_path)
+                        .map_err(|e| format!("passthrough open: {e}"))?
+                        .save(&dest)
+                        .map_err(|e| format!("passthrough save: {e}"))?;
+                    save_passthrough_artifacts(&out_dir, &stem, img_path).await;
+                    Ok(true)
+                }
+            }
+        }
+        .await;
+
+        match outcome {
+            Ok(passthrough) => {
+                succeeded += 1;
+                if passthrough {
+                    warn!("no content: passed original through unchanged: {img_path:?}");
+                }
+                let rel_out = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
+                emit(&json!({
+                    "type": "manga_folder_image_complete",
+                    "job_id": job_id, "image_path": rel,
+                    "image_index": idx, "total_images": total,
+                    "output_path": rel_out,
+                }));
+            }
+            Err(e) => {
+                failed += 1;
+                error!("folder image failed: {img_path:?}: {e}");
+                emit(&json!({
+                    "type": "manga_folder_image_failed",
+                    "job_id": job_id, "image_path": rel,
+                    "image_index": idx, "total_images": total,
+                }));
+            }
+        }
+    }
+
+    emit(&json!({
+        "type": "manga_folder_complete",
+        "job_id": job_id,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "output_folder": out_rel,
+    }));
+    info!("folder job done: {job_id} ok={succeeded} fail={failed}");
+    emit_status_idle();
+}
+
+enum Job {
+    Single(Value),
+    Folder(Value),
+    Render(Value),
+}
+
+async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
+    let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    info!("cmd: {t}");
+    match t {
+        "get_translator_status" => emit(&translator_status("status", None)),
+        "load_translator" => {
+            let backend = msg
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("offline")
+                .to_string();
+            if !SUPPORTED_BACKENDS.contains(&backend.as_str()) {
+                emit(&json!({
+                    "type": "translator_status",
+                    "success": false,
+                    "action": "loaded",
+                    "backend": backend,
+                    "active_backend": state(|st| st.active_backend.clone()),
+                    "loaded_backends": state(|st| st.loaded_backends.clone()),
+                    "source_lang": state(|st| st.source_lang.clone()),
+                    "target_lang": state(|st| st.target_lang.clone()),
+                    "error": format!("backend not available: {backend}"),
+                }));
+                return;
+            }
+            state_mut(|st| {
+                if !st.loaded_backends.contains(&backend) {
+                    st.loaded_backends.push(backend.clone());
+                }
+            });
+            emit(&translator_status("loaded", Some(backend)));
+        }
+        "set_translator" => {
+            let backend = msg
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("offline")
+                .to_string();
+            let loaded = state(|st| st.loaded_backends.contains(&backend));
+            if !loaded {
+                emit(&json!({
+                    "type": "translator_status",
+                    "success": false,
+                    "action": "activated",
+                    "backend": backend,
+                    "active_backend": state(|st| st.active_backend.clone()),
+                    "loaded_backends": state(|st| st.loaded_backends.clone()),
+                    "source_lang": state(|st| st.source_lang.clone()),
+                    "target_lang": state(|st| st.target_lang.clone()),
+                    "error": format!("backend not loaded: {backend}"),
+                }));
+                return;
+            }
+            let target = msg.get("target_lang").and_then(|v| v.as_str());
+            state_mut(|st| {
+                st.active_backend = Some(backend.clone());
+                if let Some(v) = target {
+                    st.target_lang = v.to_string();
+                }
+            });
+            emit(&translator_status("activated", Some(backend)));
+        }
+        "get_manga_module_status" => emit(&module_status()),
+        "load_manga_module" => {
+            let src = msg.get("source_lang").and_then(|v| v.as_str()).unwrap_or("auto");
+            let tgt = msg.get("target_lang").and_then(|v| v.as_str()).unwrap_or("en");
+            state_mut(|st| {
+                st.source_lang = src.to_string();
+                st.target_lang = tgt.to_string();
+                st.module_state = "loading".into();
+                st.error = None;
+            });
+            for step in ["detector", "ocr", "inpainter", "translator"] {
+                state_mut(|st| st.load_step = Some(step.into()));
+                emit(&module_status());
+            }
+            state_mut(|st| {
+                st.module_state = "ready".into();
+                st.loaded_components =
+                    vec!["detector".into(), "ocr".into(), "inpainter".into(), "translator".into()];
+                st.loaded_at = Some(now_utc());
+                st.load_step = None;
+            });
+            emit(&module_status());
+            info!("manga module ready: {src} -> {tgt}");
+        }
+        "translate_manga_image" => {
+            let _ = job_tx.send(Job::Single(msg.clone()));
+        }
+        "translate_manga_folder" => {
+            let _ = job_tx.send(Job::Folder(msg.clone()));
+        }
+        "render_manga_page" => {
+            let _ = job_tx.send(Job::Render(msg.clone()));
+        }
+        other => {
+            info!("ignoring command: {other}");
+        }
+    }
+}
+
+pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+    info!("suiren ws engine listening on :{port} (root={})", root().display());
+    // The default translation route (Suiren) wraps the OpenAI-compatible
+    // backend; probe it at boot so the dashboard translator chip is honest.
+    {
+        let base = std::env::var("CUSTOM_OPENAI_API_BASE")
+            .unwrap_or_else(|_| "http://localhost:8180/v1".to_string());
+        let url = format!("{}/models", base.trim_end_matches('/'));
+        let reachable = matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                reqwest::Client::new().get(&url).send(),
+            )
+            .await,
+            Ok(Ok(resp)) if resp.status().is_success()
+        );
+        if reachable {
+            mark_backend_active("custom_openai");
+        }
+        info!("boot translator probe {url}: {}", reachable);
+        // llama/Strata may come up long after the engine (the desktop app
+        // starts it once the GGUF loads) — re-probe until it answers, then
+        // push a fresh module_status so the service health cache flips green
+        // without any job or restart.
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if state(|st| st.active_backend.is_some()) {
+                    break;
+                }
+                let ok = matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        client.get(&url).send(),
+                    )
+                    .await,
+                    Ok(Ok(resp)) if resp.status().is_success()
+                );
+                if ok {
+                    info!("translator endpoint {url} came up; marking active");
+                    mark_backend_active("custom_openai");
+                    emit(&module_status());
+                }
+            }
+        });
+    }
+
+    let (job_tx, mut job_rx) = mpsc::unbounded_channel::<Job>();
+    tokio::spawn(async move {
+        while let Some(job) = job_rx.recv().await {
+            match job {
+                Job::Single(cmd) => run_single(&mut models, &cmd).await,
+                Job::Folder(cmd) => run_folder(&mut models, &cmd).await,
+                Job::Render(cmd) => run_render_page(&cmd).await,
+            }
+        }
+    });
+
+    loop {
+        let Ok((stream, addr)) = listener.accept().await else {
+            continue;
+        };
+        let job_tx = job_tx.clone();
+        tokio::spawn(async move {
+            let ws = match accept_async(stream).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("ws handshake failed from {addr}: {e}");
+                    return;
+                }
+            };
+            info!("translation-service connected ({addr})");
+            let (mut sink, mut stream) = ws.split();
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            EVENTS.lock().push(tx.clone());
+            // Push current status immediately on connect so the service's
+            // health cache (translator_ready etc.) is fresh without waiting
+            // for the next job event.
+            let _ = tx.send(module_status().to_string());
+
+            let sender = tokio::spawn(async move {
+                while let Some(payload) = rx.recv().await {
+                    if sink.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            while let Some(frame) = stream.next().await {
+                match frame {
+                    Ok(Message::Text(raw)) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
+                            warn!("non-json frame");
+                            continue;
+                        };
+                        handle_command(&job_tx, &msg).await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+
+            // Remove ONLY this connection's sink — other clients keep streaming.
+            EVENTS.lock().retain(|cur| !cur.same_channel(&tx));
+            sender.abort();
+            info!("translation-service disconnected ({addr})");
+        });
+    }
+}

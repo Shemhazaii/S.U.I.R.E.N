@@ -1,0 +1,21 @@
+[package]
+name = "esrgan"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ort = { workspace = true, features = ["half"] }
+base-util.workspace = true
+interface-image.workspace = true
+interface-model.workspace = true
+interface-upscaler.workspace = true
+maplit.workspace = true
+half.workspace = true
+ndarray.workspace = true
+anyhow.workspace = true
+ort-parallel.workspace = true
+async-trait.workspace = true
+util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

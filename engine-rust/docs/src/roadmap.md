@@ -1,0 +1,87 @@
+# Roadmap
+
+- [x] detectors
+  - [x] dbnet
+  - [x] ctd
+  - [x] [paddle](https://github.com/mg-chao/paddle-ocr-rs)
+  - [x] dbnet_convnext
+  - [ ] yolo5,
+  - [ ] ysg
+  - [ ] ~~craft~~
+- [ ] ocr
+  - [x] [windows](https://lib.rs/crates/uni-ocr)
+  - [x] [macos](https://lib.rs/crates/uni-ocr)
+  - [x] [tesseract](https://lib.rs/crates/uni-ocr)
+  - [ ] ~~[oneocr](https://crates.io/crates/oneocr-rs)~~
+  - [ ] [paddle](https://github.com/mg-chao/paddle-ocr-rs)
+  - [ ] 32px
+  - [x] 48px
+  - [x] 48px_ctc
+  - [ ] lens_proto
+  - [ ] mocr
+    - [x] greedy
+    - [ ] beam
+- [x] inpainter
+  - [x] color
+  - [x] lama_aot
+  - [x] lama_large
+  - [x] lama_mpe
+  - [ ] sd
+  - [ ] patchmatch
+- [ ] colorizer
+  - [ ] none
+  - [ ] mc2
+- [ ] renderer
+  - [x] struct
+  - [ ] gimp
+  - [ ] [pdf](https://crates.io/crates/oxidize-pdf)
+  - [ ] [psd](https://crates.io/crates/psd)
+  - [ ] html
+  - [~] png/jpeg/qoi
+- [x] upscaler
+  - [x] anime4k
+  - [x] waifu2x
+  - [x] esrgan
+- [x] translator
+  - [x] baidu
+  - [x] caiyun
+  - [x] google
+  - [x] m2m100
+  - [x] mbart
+  - [x] nllb
+  - [x] none
+  - [x] original
+  - [x] papgo
+  - [x] suiren
+  - [x] jparacrawl
+  - [x] youdao
+  - [x] deepl
+  - [ ] qwen2
+  - [ ] chatgpt
+  - [ ] groq
+  - [ ] deepseek
+  - [ ] gemini
+  - [ ] sakrua
+- [ ] cleanup code
+- [ ] more tests(100% test coverage)
+- [ ] more benchmarks
+- [ ] optimize code
+- [~] error handling
+- [ ] replace clipper2
+- [ ] ~~replace opencv~~
+- [x] ci
+  - [x] cargo build
+  - [x] gh publish
+  - [x] cargo test
+  - [x] cargo fmt
+  - [ ] cargo clippy
+  - [ ] cargo doc
+  - [ ] cargo tarpaulin
+  - [x] pyo3 publish
+    - [x] macos arm64
+    - [x] macos x86_64
+    - [x] linux x86_64
+    - [x] linux arm64
+    - [x] windows x86_64
+    - [ ] windows arm64(no prebuild clang)
+    - [ ] ~~windows x86~~

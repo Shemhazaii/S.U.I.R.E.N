@@ -1,0 +1,17 @@
+/target
+venv
+.venv
+__pycache__
+.DS_Store
+*.onnx
+hashes
+*.png
+*.py
+models/
+dist
+*.mit.bin
+!python-render.py
+crates/runtimes/simple-runtime/debug
+debug/
+nvidia-cu12/
+ort-dylib/

@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+/* editor preview fonts — same files the engine registers, so the textarea
+   preview matches the rendered lettering (engine reads OS/2 weight 300
+   for Anime Ace; declare it verbatim to avoid browser faux-bold) */
+@font-face {
+  font-family: "Anime Ace v05";
+  src: url("/fonts/anime_ace.ttf") format("truetype");
+  font-weight: 300;
+  font-style: normal;
+}
+@font-face {
+  font-family: "Comic Shanns";
+  src: url("/fonts/comic_shanns.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.375rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+}
+
+.dark {
+  /* manga-ink theme: deep sumi ground, screentone dots, vermilion accent */
+  --background: oklch(0.17 0.018 262);
+  --foreground: oklch(0.97 0.005 95);
+  --card: oklch(0.215 0.02 262);
+  --card-foreground: oklch(0.97 0.005 95);
+  --popover: oklch(0.215 0.02 262);
+  --popover-foreground: oklch(0.97 0.005 95);
+  --primary: oklch(0.67 0.21 27);
+  --primary-foreground: oklch(0.98 0.01 95);
+  --secondary: oklch(0.27 0.022 262);
+  --secondary-foreground: oklch(0.97 0.005 95);
+  --muted: oklch(0.27 0.022 262);
+  --muted-foreground: oklch(0.77 0.02 262);
+  --accent: oklch(0.62 0.2 27);
+  --accent-foreground: oklch(0.98 0.01 95);
+  --destructive: oklch(0.66 0.21 25);
+  --border: oklch(0.47 0.035 262);
+  --input: oklch(0.32 0.025 262);
+  --ring: oklch(0.62 0.2 27);
+}
+
+/* manga panels: crisp ink border + hard offset shadow
+   (unlayered so it beats shadcn's shadow-sm/rounded-xl utilities) */
+[data-slot="card"] {
+  border: 1.5px solid var(--border);
+  border-radius: 0.35rem;
+  box-shadow: 7px 7px 0 oklch(0.67 0.21 27 / 20%);
+}
+
+html {
+  scrollbar-color: oklch(0.35 0.03 262) oklch(0.15 0.02 262);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    /* halftone screentone: dots + faint diagonal speedlines */
+    background-image:
+      radial-gradient(circle, oklch(1 0 0 / 5%) 1px, transparent 1.5px),
+      repeating-linear-gradient(
+        -45deg,
+        oklch(1 0 0 / 1.2%) 0 1px,
+        transparent 1px 22px
+      );
+    background-size: 14px 14px, auto;
+    background-attachment: fixed;
+  }
+}

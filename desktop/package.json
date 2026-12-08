@@ -1,0 +1,16 @@
+{
+  "name": "desktop",
+  "version": "1.0.0",
+  "description": "Native desktop app (Windows + Linux) for the Suiren manga-translation stack.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "prepare-sidecar": "sh scripts/prepare-sidecar.sh",
+    "tauri": "tauri"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

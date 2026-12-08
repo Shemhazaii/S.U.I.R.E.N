@@ -1,0 +1,79 @@
+mod detector;
+mod inpainter;
+mod ocr;
+mod translator;
+mod upscaler;
+pub use detector::DetectorType;
+pub use detector::Detectors;
+use interface_translator::LangIdDetector;
+pub use upscaler::UpscalerType;
+pub use upscaler::Upscalers;
+
+use crate::settings::Detector;
+use crate::settings::Inpainter;
+use crate::settings::Translator;
+use crate::settings::Upscaler;
+use crate::settings::OCR;
+use crate::setup::inpainter::InpainterType;
+use crate::setup::inpainter::Inpainters;
+use crate::setup::ocr::OCRs;
+use crate::setup::ocr::OcrType;
+use crate::setup::translator::TranslatorType;
+use crate::setup::translator::Translators;
+
+pub struct Models {
+    upscalers: Upscalers,
+    detectors: Detectors,
+    ocrs: OCRs,
+    translators: Translators,
+    inpainters: Inpainters,
+    pub lang_detector: LangIdDetector,
+}
+
+impl Models {
+    pub fn get_upscaler(&self, upscaler: Upscaler) -> &UpscalerType {
+        self.upscalers.get(upscaler)
+    }
+    pub fn get_detector(&self, detector: Detector) -> &DetectorType {
+        self.detectors.get(detector)
+    }
+    pub fn get_ocr(&self, ocr: OCR) -> &OcrType {
+        self.ocrs.get(ocr)
+    }
+    pub fn get_translator(&mut self, translator: Translator) -> &mut TranslatorType {
+        self.translators.get(translator)
+    }
+    pub fn get_translator_opt(&mut self, translator: Translator) -> Option<&mut TranslatorType> {
+        self.translators.try_get(translator)
+    }
+    pub fn has_translator(&self, translator: Translator) -> bool {
+        self.translators.has(translator)
+    }
+    pub async fn set_custom_openai(
+        &mut self,
+        base: Option<String>,
+        key: Option<String>,
+        model: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.translators.set_custom_openai(base, key, model).await
+    }
+    pub fn get_inpainter(&self, inpainter: Inpainter) -> &InpainterType {
+        self.inpainters.get(inpainter)
+    }
+    pub async fn new(
+        max_batch_size_upscaler: usize,
+        max_batch_size_ocr: usize,
+        fast: bool,
+        cuda: bool,
+    ) -> Self {
+        //TODO: providers based on input
+        Models {
+            lang_detector: LangIdDetector::new().unwrap(),
+            detectors: Detectors::new(),
+            upscalers: Upscalers::new(max_batch_size_upscaler, fast),
+            inpainters: Inpainters::new(),
+            ocrs: OCRs::new(max_batch_size_ocr),
+            translators: Translators::new(cuda).await,
+        }
+    }
+}

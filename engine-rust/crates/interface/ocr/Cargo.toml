@@ -1,0 +1,12 @@
+[package]
+name = "interface-ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+interface-image.workspace = true
+interface-detector.workspace = true
+async-trait.workspace = true
+parking_lot = { workspace = true, features = ["serde"] }
+serde.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "png"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cosmic-text.workspace = true
+ordered-float.workspace = true
+interface-image.workspace = true
+opencv = { workspace = true, features = ["imgproc"] }
+env_logger.workspace = true
+export.workspace = true
+anyhow.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+ttf-parser = "0.20"
