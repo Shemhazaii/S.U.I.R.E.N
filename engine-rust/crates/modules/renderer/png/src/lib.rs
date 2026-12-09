@@ -8,6 +8,9 @@ use cosmic_text::{
 
 use export::Export;
 use interface_image::{DimType, Mask, RawImage};
+
+mod balance;
+use balance::{Tok, TokKind};
 use opencv::{
     core::{Mat, MatTraitConst, Point, Size, BORDER_CONSTANT},
     imgproc::{self, dilate, morphology_default_border_value},
@@ -17,6 +20,9 @@ use ordered_float::OrderedFloat;
 pub struct PngRenderer {
     font_system: FontSystem,
     cache: SwashCache,
+    /// Mirrors `PngRenderConfig::balanced_wrap` for the current render pass;
+    /// `create_buffer` (also called from the font-size fit loop) reads it.
+    balanced_wrap: bool,
     /// (x, y, w, h) of each text patch actually pasted during the last
     /// `render()` — lets callers draw the true rendered area in a UI.
     pub rendered_rects: Vec<(u16, u16, u16, u16)>,
@@ -45,6 +51,10 @@ pub struct PngRenderConfig {
     /// notice-board skip, small-font skip, band-splitting) and draw each
     /// block at its own box — explicit user intent overrides the detector.
     pub manual: bool,
+    /// Koharu-style pre-wrap: rebalance the greedy line breaks so lines have
+    /// similar widths (min-raggedness DP over measured word widths, same line
+    /// count as greedy). Idea borrowed from Koharu (Apache-2.0).
+    pub balanced_wrap: bool,
 }
 #[derive(Clone)]
 pub enum MyAlign {
@@ -56,6 +66,7 @@ pub enum MyAlign {
 impl PngRenderer {
     pub fn render(&mut self, exp: Export, config: PngRenderConfig) -> RawImage {
         self.rendered_rects.clear();
+        self.balanced_wrap = config.balanced_wrap;
         let mut img = exp.get_image();
         // The inpainted pixels arrive as an RGBA overlay (alpha > 128 wins);
         // get_image() alone is still the untouched scan.
@@ -530,6 +541,7 @@ impl Default for PngRenderConfig {
             outline_width: None,
             fixed_fontsize: false,
             manual: false,
+            balanced_wrap: true,
         }
     }
 }
@@ -570,6 +582,7 @@ impl PngRenderer {
         Self {
             font_system,
             cache: SwashCache::new(),
+            balanced_wrap: true,
             rendered_rects: Vec::new(),
         }
     }
@@ -579,6 +592,24 @@ impl Default for PngRenderer {
     fn default() -> Self {
         Self::with_fonts(None)
     }
+}
+
+/// CJK ideographs/kana/hangul/fullwidth forms: breakable per character
+/// (matches where cosmic-text's line breaker puts opportunities too).
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31C0..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FA1F)
 }
 
 fn to_metrics(input: &RenderTextBlock) -> Metrics {
@@ -692,6 +723,28 @@ impl PngRenderer {
                 _ => None,
             })
             .collect();
+        let attrs = Attrs::new();
+        let span_attrs: Vec<Attrs> = text
+            .texts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut a = v.to_attr(color_map);
+                if let Some(Some(w)) = fam_weights.get(i) {
+                    a = a.weight(*w);
+                }
+                a
+            })
+            .collect();
+        // Koharu-style balanced pre-wrap (idea borrowed from Koharu,
+        // Apache-2.0): insert explicit newlines so lines share width. The DP
+        // keeps the greedy line COUNT, so font-size fitting stays consistent.
+        let final_texts: Vec<String> =
+            if self.balanced_wrap && !text.vertical && text.size.0 > 0 {
+                self.balance_spans(&text.texts, &span_attrs, metrics, text.size.0 as f32)
+            } else {
+                text.texts.iter().map(|v| v.text.clone()).collect()
+            };
         let mut buffer_ = Buffer::new(&mut self.font_system, metrics);
         let mut buffer = buffer_.borrow_with(&mut self.font_system);
         if text.vertical {
@@ -707,18 +760,10 @@ impl PngRenderer {
             buffer.set_size(Some(text.size.0 as f32), None);
             buffer.set_wrap(Wrap::Word);
         }
-        let attrs = Attrs::new();
-        let spans = text
-            .texts
+        let spans = final_texts
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let mut attrs = v.to_attr(color_map);
-                if let Some(Some(w)) = fam_weights.get(i) {
-                    attrs = attrs.weight(*w);
-                }
-                (v.text.as_str(), attrs)
-            })
+            .zip(span_attrs.iter())
+            .map(|(s, a)| (s.as_str(), a.clone()))
             .collect::<Vec<_>>();
         buffer.set_rich_text(
             spans.iter().map(|(text, attrs)| (*text, attrs.clone())),
@@ -728,6 +773,127 @@ impl PngRenderer {
         );
         buffer.shape_until_scroll(true);
         buffer_
+    }
+
+    /// Re-wrap styled spans with balanced line breaks: tokenize every span
+    /// into Word/Space/HardBreak tokens (CJK chars are single breakable
+    /// words), measure each token with its own attrs, run the min-raggedness
+    /// DP, then emit span strings with explicit '\n' at the chosen breaks.
+    fn balance_spans(
+        &mut self,
+        texts: &[Text],
+        span_attrs: &[Attrs],
+        metrics: Metrics,
+        wrap_w: f32,
+    ) -> Vec<String> {
+        let mut toks: Vec<Tok> = Vec::new();
+        for (si, t) in texts.iter().enumerate() {
+            let s = t.text.as_str();
+            let mut i = 0usize;
+            while i < s.len() {
+                let c = s[i..].chars().next().unwrap();
+                if c == '\n' {
+                    toks.push(Tok {
+                        kind: TokKind::HardBreak,
+                        span: si,
+                        start: i,
+                        len: c.len_utf8(),
+                        w: 0.0,
+                    });
+                    i += c.len_utf8();
+                } else if c.is_whitespace() {
+                    let st = i;
+                    while i < s.len() {
+                        match s[i..].chars().next() {
+                            Some(cc) if cc.is_whitespace() => i += cc.len_utf8(),
+                            _ => break,
+                        }
+                    }
+                    toks.push(Tok {
+                        kind: TokKind::Space,
+                        span: si,
+                        start: st,
+                        len: i - st,
+                        w: 0.0,
+                    });
+                } else if is_cjk(c) {
+                    toks.push(Tok {
+                        kind: TokKind::Word,
+                        span: si,
+                        start: i,
+                        len: c.len_utf8(),
+                        w: 0.0,
+                    });
+                    i += c.len_utf8();
+                } else {
+                    let st = i;
+                    while i < s.len() {
+                        match s[i..].chars().next() {
+                            Some(cc) if !cc.is_whitespace() && cc != '\n' && !is_cjk(cc) => {
+                                i += cc.len_utf8()
+                            }
+                            _ => break,
+                        }
+                    }
+                    toks.push(Tok {
+                        kind: TokKind::Word,
+                        span: si,
+                        start: st,
+                        len: i - st,
+                        w: 0.0,
+                    });
+                }
+            }
+        }
+        if toks.len() < 3 || toks.len() > 600 {
+            return texts.iter().map(|t| t.text.clone()).collect();
+        }
+        for tk in toks.iter_mut() {
+            if tk.kind == TokKind::HardBreak {
+                continue;
+            }
+            let frag = &texts[tk.span].text[tk.start..tk.start + tk.len];
+            tk.w = self.measure_width(metrics, frag, &span_attrs[tk.span]);
+        }
+        let breaks = balance::min_raggedness_breaks(&toks, wrap_w);
+        if !breaks.iter().any(|b| *b) {
+            return texts.iter().map(|t| t.text.clone()).collect();
+        }
+        let mut out: Vec<String> = texts.iter().map(|_| String::new()).collect();
+        for (ti, tk) in toks.iter().enumerate() {
+            let frag = &texts[tk.span].text[tk.start..tk.start + tk.len];
+            match tk.kind {
+                TokKind::HardBreak => out[tk.span].push_str(frag),
+                TokKind::Space => {
+                    if breaks[ti] {
+                        // break lands here: drop the space, end the line
+                        out[tk.span].push('\n');
+                    } else {
+                        out[tk.span].push_str(frag);
+                    }
+                }
+                TokKind::Word => {
+                    if breaks[ti] {
+                        out[tk.span].push('\n');
+                    }
+                    out[tk.span].push_str(frag);
+                }
+            }
+        }
+        out
+    }
+
+    /// Advance width of `s` shaped on its own with the given metrics/attrs.
+    fn measure_width(&mut self, metrics: Metrics, s: &str, attrs: &Attrs) -> f32 {
+        let mut b = Buffer::new(&mut self.font_system, metrics);
+        {
+            let mut bm = b.borrow_with(&mut self.font_system);
+            bm.set_size(None, None);
+            bm.set_wrap(Wrap::None);
+            bm.set_text(s, attrs, Shaping::Advanced);
+            bm.shape_until_scroll(true);
+        }
+        b.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max)
     }
 
     pub fn render_block(&mut self, text: RenderTextBlock) -> RawImage {
