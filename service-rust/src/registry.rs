@@ -32,6 +32,9 @@ pub struct JobView {
     /// api_key, model}); persisted so page retries reuse them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_openai: Option<serde_json::Value>,
+    /// Post-translation proofreading pass (LLM fixes OCR/mistranslations).
+    #[serde(default)]
+    pub proofread: bool,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

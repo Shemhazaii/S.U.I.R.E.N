@@ -158,6 +158,8 @@ pub struct BatchForm {
     pub fontFamily: Option<String>,
     /// JSON string: {"apiBase","apiKey","model"} — BYOK cloud endpoint
     pub customOpenAi: Option<String>,
+    /// "true"/"1"/"on": run the LLM proofreading pass after translation
+    pub proofread: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -171,6 +173,7 @@ pub struct SingleForm {
     pub translator: Option<String>,
     pub fontFamily: Option<String>,
     pub customOpenAi: Option<String>,
+    pub proofread: Option<String>,
 }
 
 /// Parse the BYOK form field (JSON string) into the engine cmd shape
@@ -210,6 +213,14 @@ fn lang(form_value: Option<String>, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Multipart checkboxes arrive as strings ("true"/"1"/"on").
+fn truthy(form_value: Option<String>) -> bool {
+    matches!(
+        form_value.as_deref().map(str::trim),
+        Some("true") | Some("1") | Some("on")
+    )
+}
+
 // ---------------------------------------------------------------- single
 
 #[laravel::routing::debug_handler]
@@ -245,6 +256,7 @@ pub async fn submit_single(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
         custom_openai: byok(form.customOpenAi),
+        proofread: truthy(form.proofread),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -290,6 +302,7 @@ pub async fn submit_single(
     if let Some(c) = &job.custom_openai {
         cmd["custom_openai"] = c.clone();
     }
+    cmd["proofread"] = json!(job.proofread);
     match suiren.send(cmd) {
         Ok(()) => {
             registry.update(&job_id, |j| j.status = "SUBMITTED".into());
@@ -431,6 +444,7 @@ pub async fn submit_batch(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
         custom_openai: byok(form.customOpenAi),
+        proofread: truthy(form.proofread),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -471,6 +485,7 @@ pub async fn submit_batch(
             if let Some(c) = &job.custom_openai {
                 cmd["custom_openai"] = c.clone();
             }
+            cmd["proofread"] = json!(job.proofread);
             suiren.send(cmd)
         }
         _ => Err("Storage path is not mapped to the engine files root".to_string()),
@@ -889,6 +904,7 @@ pub async fn retry_page(
     if let Some(c) = &job.custom_openai {
         cmd["custom_openai"] = c.clone();
     }
+    cmd["proofread"] = json!(job.proofread);
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);
         warn!("retry dispatch failed: {e}");

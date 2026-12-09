@@ -47,6 +47,12 @@ pub struct TranslatorSettings {
     /// (CustomOpenAi); local ONNX translators ignore it.
     #[serde(default = "page_context_default")]
     pub page_context: bool,
+    /// Optional post-translation pass: the LLM re-reads each (source,
+    /// translation) pair against the page text and fixes OCR slips and
+    /// mistranslations. Off by default — it costs one extra LLM call per
+    /// batch and only the prompt-capable backend (CustomOpenAi) runs it.
+    #[serde(default)]
+    pub proofread: bool,
 }
 
 fn page_context_default() -> bool {
@@ -64,6 +70,7 @@ impl Default for TranslatorSettings {
             pre_dict: None,
             post_dict: None,
             page_context: true,
+            proofread: false,
         }
     }
 }

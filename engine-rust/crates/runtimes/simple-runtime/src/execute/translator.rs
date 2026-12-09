@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use interface_translator::Detector;
 use interface_translator::TranslationListOutput;
-use log::info;
+use log::{info, warn};
 use textline_merge::TextBlock;
 
 use crate::{
@@ -17,8 +17,13 @@ impl Models {
     ) -> anyhow::Result<Vec<TextBlock>> {
         match &config.target {
             Target::Single(items) => {
-                self.run_translator_list(textblocks, items.as_slice(), config.page_context)
-                    .await
+                self.run_translator_list(
+                    textblocks,
+                    items.as_slice(),
+                    config.page_context,
+                    config.proofread,
+                )
+                .await
             }
             Target::Selective(hash_map) => todo!("selective not implemented yet"),
         }
@@ -29,6 +34,7 @@ impl Models {
         mut textblocks: Vec<TextBlock>,
         translators: &[Translation],
         page_context: bool,
+        proofread: bool,
     ) -> anyhow::Result<Vec<TextBlock>> {
         assert!(!textblocks.is_empty());
         let mut textblocks_use = textblocks
@@ -60,6 +66,70 @@ impl Models {
                     .insert(lang_str.to_owned(), item.to_owned());
             }
             texts = out;
+        }
+
+        // Optional proofreading pass: the LLM re-reads each pair and fixes
+        // OCR slips / mistranslations. The corrected pairs flow into the
+        // render and the cross-page history below.
+        if proofread && !textblocks_use.is_empty() {
+            let pairs: Vec<(String, String)> = textblocks_use
+                .iter()
+                .zip(texts.text.iter())
+                .map(|(tb, t)| (tb.text.clone(), t.clone()))
+                .collect();
+            match custom_openai::CustomOpenAiTranslator::with_config(
+                self.custom_openai_cfg.clone(),
+            )
+            .await
+            {
+                Ok(co) => match co.proofread_pairs(&pairs).await {
+                    Ok(fixed) => {
+                        let out_lang: String = texts
+                            .lang
+                            .map(|l| l.to_name().unwrap_or(""))
+                            .unwrap_or_default()
+                            .to_owned();
+                        let mut src_fixed = 0usize;
+                        let mut trg_fixed = 0usize;
+                        for (i, (src, trg)) in fixed.into_iter().enumerate() {
+                            let old_src = textblocks_use[i].text.clone();
+                            let old_trg = texts.text.get(i).cloned().unwrap_or_default();
+                            if src != old_src {
+                                // keep the pre-proofread pair so the editor
+                                // can offer "restore original"
+                                textblocks_use[i]
+                                    .translations
+                                    .insert("src_original".to_owned(), old_src);
+                                textblocks_use[i].text = src;
+                                src_fixed += 1;
+                            }
+                            if i < texts.text.len() && trg != old_trg {
+                                if !out_lang.is_empty() {
+                                    textblocks_use[i].translations.insert(
+                                        format!("{out_lang}_original"),
+                                        old_trg,
+                                    );
+                                }
+                                texts.text[i] = trg.clone();
+                                trg_fixed += 1;
+                            }
+                            if !out_lang.is_empty() {
+                                textblocks_use[i]
+                                    .translations
+                                    .insert(out_lang.clone(), trg);
+                            }
+                        }
+                        info!(
+                            "Proofread: {} pair(s) checked, {} source / {} translation line(s) corrected",
+                            pairs.len(),
+                            src_fixed,
+                            trg_fixed
+                        );
+                    }
+                    Err(e) => warn!("proofread pass failed, keeping originals: {e}"),
+                },
+                Err(e) => warn!("proofread skipped, translator endpoint unavailable: {e}"),
+            }
         }
         let lang_str = texts
             .lang

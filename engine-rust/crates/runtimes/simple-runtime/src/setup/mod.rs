@@ -31,6 +31,9 @@ pub struct Models {
     /// (source, translation) pairs from pages translated so far in the
     /// current job — the cross-page terminology reference.
     pub translation_history: Vec<(String, String)>,
+    /// Last BYOK overrides used for the CustomOpenAi translator, so
+    /// post-passes (proofread) can build a translator with the same config.
+    pub(crate) custom_openai_cfg: custom_openai::CustomOpenAiConfig,
 }
 
 impl Models {
@@ -63,6 +66,11 @@ impl Models {
         key: Option<String>,
         model: Option<String>,
     ) -> anyhow::Result<()> {
+        self.custom_openai_cfg = custom_openai::CustomOpenAiConfig {
+            base_url: base.clone(),
+            api_key: key.clone(),
+            model: model.clone(),
+        };
         self.translators.set_custom_openai(base, key, model).await
     }
     pub fn get_inpainter(&self, inpainter: Inpainter) -> &InpainterType {
@@ -83,6 +91,7 @@ impl Models {
             ocrs: OCRs::new(max_batch_size_ocr),
             translators: Translators::new(cuda).await,
             translation_history: Vec::new(),
+            custom_openai_cfg: Default::default(),
         }
     }
 }
