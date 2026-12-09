@@ -1,0 +1,405 @@
+// Tiered cleanup, borrowed from Koharu's cleanup design
+// (https://github.com/koharu-rs/koharu, Apache-2.0): most manga lettering sits on
+// plain paper or a smooth gradient, which can be rebuilt exactly without an
+// inpainting model. For each connected component of the inpaint mask we sample a
+// ring of unmasked pixels just outside it; the first tier that can rebuild the
+// ring fills the component directly, and only what remains goes to the model.
+
+use interface_image::{Mask, RawImage};
+
+/// How far past the mask the sampled ring reaches.
+const RING_DILATION: i64 = 5;
+/// Flat tier: every ring sample within this many levels of the ring median.
+const FLAT_MAX_DEV: i64 = 16;
+/// Flat tier (lenient arm): mean ring deviation at most this...
+const FLAT_MEAN_DEV: f64 = 4.0;
+/// ...with no ring sample further than this from the median.
+const FLAT_HARD_MAX: i64 = 32;
+/// Gradient tier: residual RMS after a plane fit to the ring.
+const PLANE_RMS: f64 = 8.0;
+/// Gradient tier: no ring sample may deviate more than this from the plane.
+const PLANE_MAX: i64 = 32;
+/// Components larger than this are left to the model outright.
+const MAX_COMPONENT_PX: usize = 250_000;
+/// Cap ring samples so huge boxes stay cheap.
+const MAX_RING_SAMPLES: usize = 20_000;
+
+pub struct TieredPlan {
+    /// Original image with the flat/gradient components already filled.
+    pub base: RawImage,
+    /// Components that still need the inpainting model (full-page sized mask).
+    pub hard: Mask,
+    /// Components resolved without the model.
+    pub easy: usize,
+    /// Components left for the model.
+    pub hard_count: usize,
+}
+
+/// Split `mask` into components and resolve the easy ones without a model.
+pub fn plan_cleanup(img: &RawImage, mask: &Mask) -> TieredPlan {
+    let w = img.width as i64;
+    let h = img.height as i64;
+    let n = (w * h) as usize;
+    let binary = mask.data.iter().map(|&v| v > 127).collect::<Vec<bool>>();
+
+    // Label 8-connected components (letters of one block are usually separate
+    // components already; that is fine, each is judged on its own ring).
+    let mut labels = vec![-1i32; n];
+    let mut comps: Vec<(i64, i64, i64, i64, usize)> = Vec::new(); // x0 y0 x1 y1 size
+    let mut stack: Vec<u32> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) as usize;
+            if !binary[p] || labels[p] != -1 {
+                continue;
+            }
+            let id = comps.len() as i32;
+            let (mut x0, mut y0, mut x1, mut y1, mut size) = (x, y, x, y, 0usize);
+            stack.push(p as u32);
+            labels[p] = id;
+            while let Some(cur) = stack.pop() {
+                let cur = cur as i64;
+                let (cx, cy) = (cur % w, cur / w);
+                x0 = x0.min(cx);
+                y0 = y0.min(cy);
+                x1 = x1.max(cx);
+                y1 = y1.max(cy);
+                size += 1;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (cx + dx, cy + dy);
+                        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                            continue;
+                        }
+                        let np = (ny * w + nx) as usize;
+                        if binary[np] && labels[np] == -1 {
+                            labels[np] = id;
+                            stack.push(np as u32);
+                        }
+                    }
+                }
+            }
+            comps.push((x0, y0, x1, y1, size));
+        }
+    }
+
+    let mut base = img.clone();
+    let mut hard = vec![0u8; n];
+    let mut easy = 0usize;
+    let mut hard_count = 0usize;
+
+    for (id, (x0, y0, x1, y1, size)) in comps.iter().enumerate() {
+        let decided = if *size > MAX_COMPONENT_PX {
+            false
+        } else {
+            fill_component(img, &mut base, &mask.data, binary.as_slice(), &labels, id as i32, (*x0, *y0, *x1, *y1))
+        };
+        if decided {
+            easy += 1;
+        } else {
+            hard_count += 1;
+            for y in *y0..=*y1 {
+                for x in *x0..=*x1 {
+                    let p = (y * w + x) as usize;
+                    if labels[p] == id as i32 {
+                        hard[p] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    TieredPlan {
+        base,
+        hard: Mask {
+            width: mask.width,
+            height: mask.height,
+            data: hard,
+        },
+        easy,
+        hard_count,
+    }
+}
+
+/// Fill one component into `base` if the ring around it is flat or a plane.
+/// Returns true when the component was resolved without the model.
+fn fill_component(
+    img: &RawImage,
+    base: &mut RawImage,
+    mask_data: &[u8],
+    _binary: &[bool],
+    labels: &[i32],
+    id: i32,
+    (x0, y0, x1, y1): (i64, i64, i64, i64),
+) -> bool {
+    let w = img.width as i64;
+    let h = img.height as i64;
+
+    // Ring: unmasked pixels within RING_DILATION of the component bbox.
+    let rx0 = (x0 - RING_DILATION).max(0);
+    let ry0 = (y0 - RING_DILATION).max(0);
+    let rx1 = (x1 + RING_DILATION).min(w - 1);
+    let ry1 = (y1 + RING_DILATION).min(h - 1);
+    let rw = rx1 - rx0 + 1;
+    let rh = ry1 - ry0 + 1;
+    let ring_len = (rw * rh) as usize;
+    if ring_len == 0 {
+        return false;
+    }
+    let stride = ((ring_len as f64 / MAX_RING_SAMPLES as f64).sqrt() as usize).max(1);
+
+    let mut ring: Vec<(i64, i64)> = Vec::new();
+    let mut idx = 0usize;
+    for y in ry0..=ry1 {
+        for x in rx0..=rx1 {
+            idx += 1;
+            if idx % stride != 0 {
+                continue;
+            }
+            let p = (y * w + x) as usize;
+            if mask_data[p] <= 127 {
+                ring.push((x, y));
+            }
+        }
+    }
+    if ring.len() < 16 {
+        return false;
+    }
+
+    // Tier 1: one colour. Median per channel over the ring.
+    let mut medians = [0u8; 3];
+    {
+        let mut flat = true;
+        for c in 0..3 {
+            let mut vals: Vec<i64> = ring.iter().map(|&(x, y)| img.data[(y * w + x) as usize * 3 + c] as i64).collect();
+            vals.sort_unstable();
+            let med = vals[vals.len() / 2];
+            medians[c] = med as u8;
+            let mut sum_dev = 0f64;
+            let mut max_dev = 0i64;
+            for v in &vals {
+                let d = (*v - med).abs();
+                sum_dev += d as f64;
+                max_dev = max_dev.max(d);
+            }
+            if max_dev > FLAT_MAX_DEV
+                && !(sum_dev / vals.len() as f64 <= FLAT_MEAN_DEV && max_dev <= FLAT_HARD_MAX)
+            {
+                flat = false;
+            }
+        }
+        if flat {
+            paint_component(base, labels, id, (x0, y0, x1, y1), |_, _, c| medians[c] as f64);
+            return true;
+        }
+    }
+
+    // Tier 2: smooth gradient. Least-squares plane per channel fitted to the
+    // ring; fill by iterating neighbours (harmonic continuation of the ring).
+    let mut coeffs = [[0f64; 4]; 3];
+    let mut plane_ok = true;
+    for c in 0..3 {
+        // Normal equations for [sum x^2, sum xy, sum x, sum y; ...] a x + b y + d = v
+        let mut ata = [[0f64; 3]; 3];
+        let mut atv = [0f64; 3];
+        for &(x, y) in ring.iter() {
+            let v = img.data[(y * w + x) as usize * 3 + c] as f64;
+            let u = [x as f64, y as f64, 1.0];
+            for i in 0..3 {
+                atv[i] += u[i] * v;
+                for j in 0..3 {
+                    ata[i][j] += u[i] * u[j];
+                }
+            }
+        }
+        let Some(sol) = solve3(ata, atv) else {
+            plane_ok = false;
+            break;
+        };
+        let (mut sum2, mut max_abs) = (0f64, 0i64);
+        for &(x, y) in ring.iter() {
+            let v = img.data[(y * w + x) as usize * 3 + c] as f64;
+            let pred = sol[0] * x as f64 + sol[1] * y as f64 + sol[2];
+            let d = v - pred;
+            sum2 += d * d;
+            max_abs = max_abs.max(d.abs() as i64);
+        }
+        if (sum2 / ring.len() as f64).sqrt() > PLANE_RMS || max_abs > PLANE_MAX {
+            plane_ok = false;
+            break;
+        }
+        coeffs[c] = [sol[0], sol[1], sol[2], 0.0];
+    }
+    if plane_ok {
+        paint_component(base, labels, id, (x0, y0, x1, y1), |x, y, c| {
+            coeffs[c][0] * x as f64 + coeffs[c][1] * y as f64 + coeffs[c][2]
+        });
+        return true;
+    }
+
+    false
+}
+
+fn paint_component(
+    base: &mut RawImage,
+    labels: &[i32],
+    id: i32,
+    (x0, y0, x1, y1): (i64, i64, i64, i64),
+    value: impl Fn(i64, i64, usize) -> f64,
+) {
+    let w = base.width as i64;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = (y * w + x) as usize;
+            if labels[p] == id {
+                let o = p * 3;
+                for c in 0..3 {
+                    base.data[o + c] = value(x, y, c).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Solve a 3x3 linear system (Gaussian elimination with partial pivoting).
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        for r in col + 1..3 {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for r in col + 1..3 {
+            let f = a[r][col] / a[col][col];
+            for c in col..3 {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = [0f64; 3];
+    for r in (0..3).rev() {
+        let mut s = b[r];
+        for c in r + 1..3 {
+            s -= a[r][c] * x[c];
+        }
+        x[r] = s / a[r][r];
+    }
+    Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_img() -> RawImage {
+        // White page with a grey noise "lettering" block in a white balloon.
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![250u8; (w as usize) * (h as usize) * 3];
+        for y in 40..60 {
+            for x in 40..90 {
+                let o = (y * w as usize + x) * 3;
+                data[o] = 30;
+                data[o + 1] = 30;
+                data[o + 2] = 30;
+            }
+        }
+        RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        }
+    }
+
+    fn mask_rect(w: u16, h: u16, x0: u32, y0: u32, x1: u32, y1: u32) -> Mask {
+        let mut data = vec![0u8; (w as usize) * (h as usize)];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                data[(y as usize * w as usize) + x as usize] = 255;
+            }
+        }
+        Mask {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    #[test]
+    fn flat_region_is_filled_without_model() {
+        let img = flat_img();
+        let mask = mask_rect(128, 128, 40, 40, 90, 60);
+        let plan = plan_cleanup(&img, &mask);
+        assert_eq!(plan.hard_count, 0, "flat ring should not need the model");
+        assert_eq!(plan.easy, 1);
+        assert!(!plan.hard.data.iter().any(|&v| v > 0));
+        // The filled pixels are back to the paper colour.
+        let o = (50 * 128 + 60) * 3;
+        assert!(plan.base.data[o] > 240);
+    }
+
+    #[test]
+    fn textured_region_goes_to_model() {
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let v = if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 };
+                let o = (y * w as usize + x) * 3;
+                data[o] = v;
+                data[o + 1] = v;
+                data[o + 2] = v;
+            }
+        }
+        let img = RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        };
+        let mask = mask_rect(128, 128, 40, 40, 90, 60);
+        let plan = plan_cleanup(&img, &mask);
+        assert_eq!(plan.hard_count, 1, "checkerboard ring needs the model");
+        assert_eq!(plan.easy, 0);
+        assert!(plan.hard.data.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn gradient_region_is_filled_without_model() {
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let v = (x + y).min(250) as u8;
+                let o = (y * w as usize + x) * 3;
+                data[o] = v;
+                data[o + 1] = v;
+                data[o + 2] = v;
+            }
+        }
+        let img = RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        };
+        let mask = mask_rect(128, 128, 40, 40, 90, 60);
+        let plan = plan_cleanup(&img, &mask);
+        assert_eq!(plan.hard_count, 0, "smooth gradient ring should not need the model");
+        // Interior should be close to the gradient value at that pixel.
+        let (px, py) = (60usize, 50usize);
+        let o = (py * 128 + px) * 3;
+        let want = (px + py).min(250) as i32;
+        assert!((plan.base.data[o] as i32 - want).abs() <= 12);
+    }
+}

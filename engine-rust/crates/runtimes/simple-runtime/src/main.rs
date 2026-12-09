@@ -92,15 +92,13 @@ async fn main() {
             for v in &input_list {
                 info!("  input: {v:?}");
             }
-            let mut settings = Config::builder();
-            if let Some(config) = config {
-                if !config.exists() {
-                    panic!("Config file does not exist")
+            let settings = match &config {
+                Some(cfg_path) => {
+                    let f = File::open(cfg_path).expect("Failed to open config file");
+                    serde_json::from_reader(f).expect("Failed to parse settings JSON")
                 }
-                settings = settings.add_source(config::File::from(config));
-            }
-            let settings = settings.build().expect("Failed to build settings");
-            let settings = settings.try_deserialize::<Settings>().unwrap_or_default();
+                None => Settings::default(),
+            };
             let out_ext = settings.render.renderer.extension();
             if !overwrite {
                 input_list = input_list

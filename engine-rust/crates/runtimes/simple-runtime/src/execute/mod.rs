@@ -4,6 +4,7 @@ mod inpainter;
 mod mask_refinement;
 mod ocr;
 mod textline_merge;
+mod tiered_fill;
 mod translator;
 mod upscaler;
 
