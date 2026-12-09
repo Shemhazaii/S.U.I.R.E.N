@@ -1,0 +1,3 @@
+[submodule "engine-rust/crates/densecrf/cpp/pydensecrf"]
+	path = engine-rust/crates/densecrf/cpp/pydensecrf
+	url = https://github.com/lucasb-eyer/pydensecrf

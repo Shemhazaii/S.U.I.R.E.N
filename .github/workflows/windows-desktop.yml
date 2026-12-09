@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Init densecrf C++ submodule
-        run: git submodule update --init --depth 1 engine-rust/crates/densecrf/cpp/pydensecrf
+        run: git submodule update --init engine-rust/crates/densecrf/cpp/pydensecrf
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
