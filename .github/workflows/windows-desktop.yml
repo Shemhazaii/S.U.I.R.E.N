@@ -94,30 +94,37 @@ jobs:
 
       # Runtime DLL deps of simple-runtime.exe (opencv_world, ctranslate2,
       # MSVC redist, ...) → bundled resource dir `bin/`, which the app puts
-      # on the engine's PATH (see lib.rs start_engine). Same dependency scan
-      # upstream CI does with dumpbin (dir is on PATH via GITHUB_PATH; the
-      # $DUMPBIN env value is an MSVC-style backslash path that git-bash
-      # cannot exec).
+      # on the engine's PATH (see lib.rs start_engine). dumpbin is on PATH
+      # via GITHUB_PATH. Note: `hit=$(find …)` must be `|| true`-guarded —
+      # git-bash find exits non-zero on permission errors, and Actions runs
+      # bash with -e. Windows system DLLs are never bundled; the System32
+      # lookup is only for the MSVC redist set.
       - name: Collect engine runtime DLLs
         shell: bash
         run: |
           mkdir -p desktop/src-tauri/bin
           dumpbin //DEPENDENTS engine-rust/target/release/simple-runtime.exe > deps.txt
-          sed -n '/following dependencies/,/^$/p' deps.txt
-          tr -d '\r' < deps.txt | grep -iE '\.dll$' > deps.list || true
+          tr -d '\r' < deps.txt | grep -iE '\.dll$' | sort -u > deps.list || true
+          cat deps.list
           while read -r dll; do
-            found=""
-            for dir in engine-rust/target/release engine-rust/target/release/deps \
-                       opencv-extract ort-extract llama-extract /c/Windows/System32; do
-              hit=$(find "$dir" -iname "$dll" -print -quit 2>/dev/null)
-              if [ -n "$hit" ]; then found="$hit"; break; fi
-            done
+            case "$(echo "$dll" | tr 'A-Z' 'a-z')" in kernel32.dll|ntdll.dll|ucrtbase.dll|msvcrt.dll|ole32.dll|oleaut32.dll|shell32.dll|advapi32.dll|user32.dll|gdi32.dll|ws2_32.dll|bcrypt.dll|crypt32.dll|sechost.dll|win32u.dll|comdlg32.dll|setupapi.dll|cfgmgr32.dll|iphlpapi.dll|dbghelp.dll|powrprof.dll|userenv.dll|psapi.dll|version.dll|winmm.dll|shlwapi.dll|wtsapi32.dll)
+                echo "system (skipped): $dll"; continue;;
+            esac
+            found=$(find engine-rust/target/release opencv-extract ort-extract \
+                      llama-extract -iname "$dll" -print -quit 2>/dev/null || true)
+            if [ -z "$found" ]; then
+              case "$(echo "$dll" | tr 'A-Z' 'a-z')" in
+                msvcp140*|vcruntime140*|concrt140*|vccorlib140*)
+                  found=$(find /c/Windows/System32 -iname "$dll" -print -quit 2>/dev/null || true);;
+              esac
+            fi
             if [ -n "$found" ]; then
-              cp -uL "$found" desktop/src-tauri/bin/ && echo "bundled: $dll"
+              cp -uL "$found" desktop/src-tauri/bin/ && echo "bundled: $dll (from $found)"
             else
               echo "not found (assumed system): $dll"
             fi
           done < deps.list
+          echo '--- bin/:'; ls -la desktop/src-tauri/bin/
 
       - name: Stage sidecars + runtimes for Tauri
         shell: pwsh
