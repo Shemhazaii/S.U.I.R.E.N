@@ -40,6 +40,17 @@ pub struct TranslatorSettings {
     pub filter_lang: Vec<LanguageWrapper>,
     pub pre_dict: Option<String>,
     pub post_dict: Option<String>,
+    /// Feed the translator the source+translation pairs of the pages
+    /// processed earlier in this job, so terms and names stay consistent.
+    /// Idea borrowed from koharu-rs/koharu (Apache-2.0): each page reads
+    /// the ones before it. Only prompt-capable translators consume it
+    /// (CustomOpenAi); local ONNX translators ignore it.
+    #[serde(default = "page_context_default")]
+    pub page_context: bool,
+}
+
+fn page_context_default() -> bool {
+    true
 }
 
 impl Default for TranslatorSettings {
@@ -52,6 +63,7 @@ impl Default for TranslatorSettings {
             filter_lang: vec![],
             pre_dict: None,
             post_dict: None,
+            page_context: true,
         }
     }
 }

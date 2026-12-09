@@ -28,9 +28,17 @@ pub struct Models {
     translators: Translators,
     inpainters: Inpainters,
     pub lang_detector: LangIdDetector,
+    /// (source, translation) pairs from pages translated so far in the
+    /// current job — the cross-page terminology reference.
+    pub translation_history: Vec<(String, String)>,
 }
 
 impl Models {
+    /// Start the cross-page context fresh (per page-editor rerun, and at the
+    /// start of every folder job).
+    pub fn reset_translation_history(&mut self) {
+        self.translation_history.clear();
+    }
     pub fn get_upscaler(&self, upscaler: Upscaler) -> &UpscalerType {
         self.upscalers.get(upscaler)
     }
@@ -74,6 +82,7 @@ impl Models {
             inpainters: Inpainters::new(),
             ocrs: OCRs::new(max_batch_size_ocr),
             translators: Translators::new(cuda).await,
+            translation_history: Vec::new(),
         }
     }
 }
