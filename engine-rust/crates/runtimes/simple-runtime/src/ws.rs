@@ -182,12 +182,23 @@ fn emit_status_idle() {
 /// Persist the editable state of a processed page: blocks JSON (with the
 /// drawn translation surfaced as `text`) + the inpainted background.
 /// Best-effort: an artifact failure never fails the page itself.
-async fn save_page_artifacts(out_dir: &std::path::Path, stem: &str, exp: &mut export::Export) {
+async fn save_page_artifacts(
+    out_dir: &std::path::Path,
+    stem: &str,
+    exp: &mut export::Export,
+    original: &std::path::Path,
+) {
     let res: Result<(), String> = async {
         let blocks_dir = out_dir.join("blocks");
         let bg_dir = out_dir.join("backgrounds");
         tokio::fs::create_dir_all(&blocks_dir).await.map_err(|e| e.to_string())?;
         tokio::fs::create_dir_all(&bg_dir).await.map_err(|e| e.to_string())?;
+        // keep the untouched scan so the editor can toggle "show original"
+        let orig_dir = out_dir.join("originals");
+        tokio::fs::create_dir_all(&orig_dir).await.map_err(|e| e.to_string())?;
+        if let Ok(bytes) = tokio::fs::read(original).await {
+            let _ = tokio::fs::write(orig_dir.join(format!("{stem}.png")), bytes).await;
+        }
         // surface the drawn translation as `text` (the renderer reads
         // translations, never text, so this is safe to do in place)
         for b in exp.blocks.iter_mut() {
@@ -268,6 +279,13 @@ async fn save_passthrough_artifacts(out_dir: &std::path::Path, stem: &str, src: 
         tokio::fs::write(blocks_dir.join(format!("{stem}.json")), b"[]")
             .await
             .map_err(|e| e.to_string())?;
+        // same originals/ layout as processed pages, so the editor toggle
+        // works on textless pages too
+        let orig_dir = out_dir.join("originals");
+        tokio::fs::create_dir_all(&orig_dir).await.map_err(|e| e.to_string())?;
+        if let Ok(bytes) = tokio::fs::read(src).await {
+            let _ = tokio::fs::write(orig_dir.join(format!("{stem}.png")), bytes).await;
+        }
         image::open(src)
             .map_err(|e| e.to_string())?
             .save(bg_dir.join(format!("{stem}.png")))
@@ -383,6 +401,104 @@ async fn run_render_page(cmd: &Value) {
                 "type": "manga_render_error", "job_id": job_id, "page": page, "error": e,
             }));
             error!("render_page failed: {job_id} page={page}: {e}");
+        }
+    }
+    emit_status_idle();
+}
+
+/// Manual brush inpainting (editor): the client paints a mask over the
+/// inpainted background; the model repaints just those pixels and the
+/// background artifact is replaced in place (after Koharu's canvas cleanup).
+async fn run_inpaint_region(models: &Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if job_id.is_empty() || !page_ok {
+        emit(&json!({
+            "type": "inpaint_region_error", "job_id": job_id, "page": page,
+            "error": "bad job_id or page name",
+        }));
+        emit_status_idle();
+        return;
+    }
+    info!("inpaint_region job start: {job_id} page={page}");
+    emit_status_busy(&job_id, "inpaint", &page, "inpaint");
+
+    let results_root = root().join("files").join("results").join(&job_id);
+    let mut out_dir = results_root.join("translated");
+    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+        out_dir = results_root.clone();
+    }
+    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+
+    let result: Result<(), String> = async {
+        let b64 = cmd["mask"].as_str().ok_or("missing mask")?;
+        let b64 = b64.split_once(',').map(|v| v.1).unwrap_or(b64);
+        let bytes = STANDARD.decode(b64).map_err(|e| format!("mask base64: {e}"))?;
+        let bg_img = image::open(&bg_path).map_err(|e| format!("open background: {e}"))?;
+        let (w, h) = (bg_img.width(), bg_img.height());
+        let mask_img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("mask decode: {e}"))?
+            .resize_exact(w, h, image::imageops::FilterType::Triangle);
+        let gray = mask_img.to_luma8();
+        let mut mdata: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize));
+        for px in gray.pixels() {
+            mdata.push(if px.0[0] > 127 { 255 } else { 0 });
+        }
+        if mdata.iter().all(|v| *v == 0) {
+            return Err("mask is empty".into());
+        }
+        let mask = interface_image::Mask {
+            width: w as u16,
+            height: h as u16,
+            data: mdata,
+        };
+        let rgb = bg_img.to_rgb8();
+        let raw = interface_image::RawImage {
+            data: rgb.into_raw(),
+            width: w as u16,
+            height: h as u16,
+            channels: 3,
+        };
+        // same model & windowed pipeline as the pipeline pass, at page scale
+        let cfg = crate::settings::InpainterSettings {
+            inpainting_size: 1024,
+            ..Default::default()
+        };
+        let ip: crate::execute::ImageProcessor =
+            std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+        let (out, _) = models
+            .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+            .await
+            .map_err(|e| format!("inpaint: {e}"))?;
+        let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+            .ok_or("output buffer")?;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| format!("encode: {e}"))?;
+        tokio::fs::write(&bg_path, buf.into_inner())
+            .await
+            .map_err(|e| format!("save background: {e}"))?;
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            info!("inpaint_region done: {job_id} page={page}");
+            emit(&json!({
+                "type": "inpaint_region_done", "job_id": job_id, "page": page,
+            }));
+        }
+        Err(e) => {
+            warn!("inpaint_region failed: {job_id} page={page}: {e}");
+            emit(&json!({
+                "type": "inpaint_region_error", "job_id": job_id, "page": page, "error": e,
+            }));
         }
     }
     emit_status_idle();
@@ -634,7 +750,7 @@ async fn run_single(models: &mut Models, cmd: &Value) {
     };
 
     if let Some(mut exp) = exp {
-        save_page_artifacts(&out_dir, &stem, &mut exp).await;
+        save_page_artifacts(&out_dir, &stem, &mut exp, &src).await;
         emit_progress(&job_id, "rendering");
         let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
         let rendered = renderer.render(exp, render_cfg);
@@ -812,7 +928,7 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             let img = image::open(img_path).map_err(|e| format!("open: {e}"))?;
             match models.execute(img, &settings, None).await.map_err(|e| format!("{e}"))? {
                 Some(mut exp) => {
-                    save_page_artifacts(&out_dir, &stem, &mut exp).await;
+                    save_page_artifacts(&out_dir, &stem, &mut exp, img_path).await;
                     let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
                     let rendered = renderer.render(exp, render_cfg.clone());
                     let out_img = rendered.to_image().map_err(|e| format!("render: {e}"))?;
@@ -876,6 +992,7 @@ enum Job {
     Single(Value),
     Folder(Value),
     Render(Value),
+    InpaintRegion(Value),
 }
 
 async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
@@ -973,6 +1090,9 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         "render_manga_page" => {
             let _ = job_tx.send(Job::Render(msg.clone()));
         }
+        "inpaint_region" => {
+            let _ = job_tx.send(Job::InpaintRegion(msg.clone()));
+        }
         other => {
             info!("ignoring command: {other}");
         }
@@ -1035,6 +1155,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::Single(cmd) => run_single(&mut models, &cmd).await,
                 Job::Folder(cmd) => run_folder(&mut models, &cmd).await,
                 Job::Render(cmd) => run_render_page(&cmd).await,
+                Job::InpaintRegion(cmd) => run_inpaint_region(&models, &cmd).await,
             }
         }
     });

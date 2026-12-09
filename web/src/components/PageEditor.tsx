@@ -162,6 +162,17 @@ export default function PageEditor({
   // preview-card offset from its bracket, in image px — pure UI state,
   // never saved, never affects render geometry
   const [previewOff, setPreviewOff] = useState<Record<number, { dx: number; dy: number }>>({});
+  // canvas tools (Koharu-style): brush re-inpaint, marquee box, original toggle, undo
+  const [mode, setMode] = useState<'edit' | 'brush' | 'marquee'>('edit');
+  const [showOrig, setShowOrig] = useState(false);
+  const [origName, setOrigName] = useState<string | null>(null);
+  const [brushDirty, setBrushDirty] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const undoStack = useRef<Block[][]>([]);
+  const [undoN, setUndoN] = useState(0);
+  const brushCanvasRef = useRef<HTMLCanvasElement>(null);
+  const maskCanvasRef = useRef<HTMLCanvasElement>(null);
+  const dragPt = useRef<{ x: number; y: number } | null>(null);
   const [opts, setOpts] = useState<Opts>({
     font: '', // '' = default; values are exact families registered by the engine
     size: 0, // 0 = auto-fit ke kotak
@@ -190,6 +201,8 @@ export default function PageEditor({
 
   const load = useCallback(async () => {
     setError('');
+    undoStack.current = [];
+    setUndoN(0);
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
     if (!res.ok) {
       setError('Gagal memuat blocks: ' + res.status);
@@ -206,6 +219,25 @@ export default function PageEditor({
   useEffect(() => {
     load();
   }, [load]);
+
+  // resolve the untouched scan for this page (stem match, ext may differ)
+  useEffect(() => {
+    let alive = true;
+    setOrigName(null);
+    fetch(`${apiUrl}/originals`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive) return;
+        const list: { name: string }[] = d?.originals ?? [];
+        const stem = page.replace(/\.[^.]+$/, '');
+        const hit = list.find((o) => o.name.replace(/\.[^.]+$/, '') === stem);
+        if (hit) setOrigName(hit.name);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [apiUrl, page]);
 
   // keep overlay aligned with the rendered image
   useEffect(() => {
@@ -245,6 +277,107 @@ export default function PageEditor({
       },
     ]);
     setDirty(true);
+  }
+
+  function pushUndo() {
+    undoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
+    if (undoStack.current.length > 30) undoStack.current.shift();
+    setUndoN(undoStack.current.length);
+  }
+
+  function undo() {
+    const prev = undoStack.current.pop();
+    setUndoN(undoStack.current.length);
+    if (!prev) return;
+    setBlocks(prev);
+    setDirty(true);
+    setRendered([]);
+  }
+
+  // paint one stroke segment on the visible brush layer AND the export mask
+  function strokeTo(x: number, y: number) {
+    const from = dragPt.current ?? { x, y };
+    for (const [cv, style, alpha] of [
+      [brushCanvasRef.current, '#ff3c3c', 0.45],
+      [maskCanvasRef.current, '#ffffff', 1],
+    ] as [HTMLCanvasElement | null, string, number][]) {
+      if (!cv) continue;
+      const ctx = cv.getContext('2d');
+      if (!ctx) continue;
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = style;
+      ctx.lineWidth = 28;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    }
+    dragPt.current = { x, y };
+    setBrushDirty(true);
+  }
+
+  function clearBrush() {
+    for (const cv of [brushCanvasRef.current, maskCanvasRef.current]) {
+      if (!cv) continue;
+      cv.getContext('2d')?.clearRect(0, 0, cv.width, cv.height);
+    }
+    dragPt.current = null;
+    setBrushDirty(false);
+  }
+
+  async function applyBrush() {
+    const mask = maskCanvasRef.current;
+    if (!mask || !brushDirty) return;
+    setBusy(true);
+    setError('');
+    try {
+      const data = mask.toDataURL('image/png');
+      const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mask: data }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError('Inpaint gagal: ' + (body?.error || res.status));
+        return;
+      }
+      clearBrush();
+      setImgV(Date.now());
+      // repaint text over the freshly inpainted background
+      await save();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function finishMarquee(x: number, y: number) {
+    const start = dragPt.current;
+    dragPt.current = null;
+    setMarqueeRect(null);
+    if (!start) return;
+    const bx = Math.min(start.x, x), by = Math.min(start.y, y);
+    const bw = Math.abs(x - start.x), bh = Math.abs(y - start.y);
+    if (bw < 20 || bh < 15) return;
+    pushUndo();
+    setBlocks((bs) => [
+      ...bs,
+      {
+        lines: [[
+          { x: bx, y: by }, { x: bx + bw, y: by },
+          { x: bx + bw, y: by + bh }, { x: bx, y: by + bh },
+        ]],
+        text: 'teks baru',
+        font_size: 20,
+      },
+    ]);
+    setDirty(true);
+  }
+
+  function overlayPos(e: React.PointerEvent): { x: number; y: number } {
+    const rect = (e.target as HTMLElement).getBoundingClientRect();
+    return { x: (e.clientX - rect.left) / scale, y: (e.clientY - rect.top) / scale };
   }
 
   async function save() {
@@ -487,10 +620,61 @@ export default function PageEditor({
           </div>
         </details>
 
+        <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
+          <button
+            type="button"
+            onClick={() => setShowOrig((v) => !v)}
+            disabled={!origName}
+            className="px-2 py-1 border rounded disabled:opacity-40"
+            title="bandingkan dengan scan asli (tanpa inpaint/teks)"
+          >
+            {showOrig ? 'Tampilkan hasil' : 'Lihat scan asli'}
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
+            className={`px-2 py-1 border rounded ${mode === 'brush' ? 'bg-rose-600 text-white border-rose-600' : ''}`}
+            title="lukis area yang mau di-repaint oleh model inpaint"
+          >
+            🖌 Rapikan area
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
+            className={`px-2 py-1 border rounded ${mode === 'marquee' ? 'bg-sky-600 text-white border-sky-600' : ''}`}
+            title="tarik kotak di gambar untuk membuat kotak teks baru (balon yang terlewat OCR)"
+          >
+            ▭ Kotak teks
+          </button>
+          <button
+            type="button"
+            onClick={undo}
+            disabled={undoN === 0}
+            className="px-2 py-1 border rounded disabled:opacity-40"
+          >
+            ↩ Undo
+          </button>
+          {mode === 'brush' && (
+            <>
+              <button type="button" onClick={applyBrush} disabled={!brushDirty || busy}
+                className="px-2 py-1 border rounded bg-emerald-600 text-white border-emerald-600 disabled:opacity-40">
+                {busy ? 'Memproses…' : '✓ Terapkan inpaint'}
+              </button>
+              <button type="button" onClick={clearBrush} disabled={!brushDirty}
+                className="px-2 py-1 border rounded disabled:opacity-40">
+                ✕ Bersihkan
+              </button>
+              <span className="text-neutral-500">lukis coreng yang mau dihapus, lalu Terapkan</span>
+            </>
+          )}
+        </div>
+
         <div ref={imgWrapRef} data-fontv={fontV} className="relative select-none touch-none">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src={`${apiUrl}/pages/${encodeURI(resultPath)}?v=${imgV}`}
+            src={showOrig && origName
+              ? `${apiUrl}/originals/${encodeURI(origName)}?v=${imgV}`
+              : `${apiUrl}/pages/${encodeURI(resultPath)}?v=${imgV}`}
             alt={page}
             className="w-full rounded border"
             draggable={false}
@@ -501,6 +685,60 @@ export default function PageEditor({
               })
             }
           />
+          {natural && (
+            <canvas
+              ref={brushCanvasRef}
+              width={natural.w}
+              height={natural.h}
+              className="absolute inset-0 w-full h-full"
+              style={{
+                zIndex: 40,
+                pointerEvents: mode === 'edit' ? 'none' : 'auto',
+                cursor: 'crosshair',
+                touchAction: 'none',
+              }}
+              onPointerDown={(e) => {
+                const pt = overlayPos(e);
+                dragPt.current = pt;
+                (e.target as HTMLElement).setPointerCapture(e.pointerId);
+                if (mode === 'brush') strokeTo(pt.x, pt.y);
+                else if (mode === 'marquee') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+              }}
+              onPointerMove={(e) => {
+                if (!dragPt.current) return;
+                const pt = overlayPos(e);
+                if (mode === 'brush') strokeTo(pt.x, pt.y);
+                else if (mode === 'marquee') {
+                  const s = dragPt.current;
+                  setMarqueeRect({
+                    x: Math.min(s.x, pt.x), y: Math.min(s.y, pt.y),
+                    w: Math.abs(pt.x - s.x), h: Math.abs(pt.y - s.y),
+                  });
+                }
+              }}
+              onPointerUp={(e) => {
+                const pt = overlayPos(e);
+                if (mode === 'brush') dragPt.current = null;
+                else if (mode === 'marquee') finishMarquee(pt.x, pt.y);
+              }}
+            />
+          )}
+          <canvas
+            ref={maskCanvasRef}
+            width={natural?.w ?? 0}
+            height={natural?.h ?? 0}
+            className="hidden"
+          />
+          {marqueeRect && scale > 0 && (
+            <div
+              className="absolute border-2 border-dashed border-sky-500 bg-sky-400/20 pointer-events-none"
+              style={{
+                left: marqueeRect.x * scale, top: marqueeRect.y * scale,
+                width: marqueeRect.w * scale, height: marqueeRect.h * scale,
+                zIndex: 45,
+              }}
+            />
+          )}
           {scale > 0 &&
             blocks.map((b, i) => (
               <BlockBox
@@ -513,6 +751,7 @@ export default function PageEditor({
                 onChange={(next) => patch(i, next)}
                 onOff={(o) => setPreviewOff((p) => ({ ...p, [i]: o }))}
                 onDelete={() => {
+                  pushUndo();
                   setBlocks((bs) => bs.filter((_, j) => j !== i));
                   setDirty(true);
                   setRendered([]);

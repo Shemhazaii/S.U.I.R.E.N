@@ -827,6 +827,60 @@ pub async fn render_page(
     }
 }
 
+/// Brush re-inpaint: body {mask: "data:image/png;base64,..."} painted over the
+/// inpainted background; the engine repaints just those pixels, then the
+/// client re-renders the page.
+pub async fn inpaint_page(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let mask: String = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) => v
+            .get("mask")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    if mask.is_empty() {
+        return Ok(error(StatusCode::BAD_REQUEST, "body must be {mask: <png base64>}"));
+    }
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let rx = suiren.begin_render(&job_id, &page);
+    let cmd = json!({
+        "type": "inpaint_region", "job_id": job_id, "page": page, "mask": mask,
+    });
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        warn!("inpaint dispatch failed: {e}");
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch inpaint: {e}"),
+        ));
+    }
+    match timeout(Duration::from_secs(300), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            Ok(ok_json(json!({"jobId": job_id, "page": page, "inpainted": true})))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "Engine inpaint timed out"))
+        }
+    }
+}
+
 pub async fn retry_page(
     suiren: Inject<Suiren>,
     storage: Inject<Storage>,
