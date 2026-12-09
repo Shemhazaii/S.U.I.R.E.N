@@ -329,6 +329,13 @@ export default function JobDetailClient() {
           jobId={id}
           page={editing.key}
           resultPath={editing.result.name}
+          pageList={pages
+            .filter((p) => p.result)
+            .map((p) => ({ key: p.key, name: p.result!.name }))}
+          onSwitch={(item) => {
+            const pg = pages.find((p) => p.key === item.key);
+            if (pg) setEditing(pg);
+          }}
           onClose={() => setEditing(null)}
           onSaved={() => {
             load();
