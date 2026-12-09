@@ -23,6 +23,16 @@ pub struct InpainterSettings {
     pub inpaint_color: [u8; 3],
     /// this is not the mask that is given to the inpainter, but what part of the inpainted image should be extracted(overlayed on the orignal image)
     pub mask: Mask,
+    /// Fill lettering on flat paper or smooth gradients without the inpainting
+    /// model (tiered cleanup, after Koharu). Only regions whose surroundings
+    /// are busy still go to the model; a page whose every region is easy skips
+    /// the model entirely.
+    #[serde(default = "tiered_cleanup_default")]
+    pub tiered_cleanup: bool,
+}
+
+fn tiered_cleanup_default() -> bool {
+    true
 }
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 pub enum Mask {
@@ -42,6 +52,7 @@ impl Default for InpainterSettings {
             inpainting_size: 2048,
             inpaint_color: [255; 3],
             mask: Default::default(),
+            tiered_cleanup: true,
         }
     }
 }
