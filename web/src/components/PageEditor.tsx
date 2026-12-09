@@ -476,10 +476,54 @@ export default function PageEditor({
     return { x: (e.clientX - rect.left) / scale, y: (e.clientY - rect.top) / scale };
   }
 
+  // re-translate THIS page end-to-end by the engine (OCR + inpaint + translate
+  // + render). Dispatch is queued; we poll the page file's mtime until the
+  // engine rewrites it, then refresh base images + blocks.
+  const [retrying, setRetrying] = useState(false);
+  async function pageMtime(): Promise<number> {
+    try {
+      const res = await fetch(`${apiUrl}/pages`);
+      const d = await res.json().catch(() => null);
+      const e = (d?.pages || []).find((p: { name: string }) => p.name === resultPath);
+      return e?.modifiedAt ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  async function retryPage() {
+    setRetrying(true);
+    setError('');
+    try {
+      const before = await pageMtime();
+      const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, { method: 'POST' });
+      // The framework's 30s HTTP timeout can return 503 while the engine retry
+      // keeps running server-side, so non-2xx is NOT proof of failure. Only 4xx
+      // (bad job/page, job still running) is a real rejection; anything else is
+      // treated as "still working" and judged by whether the file changes.
+      if (res.status === 400 || res.status === 404 || res.status === 409) {
+        const data = await res.json().catch(() => null);
+        setError('Retry gagal: ' + (data?.error || res.status));
+        return;
+      }
+      for (let i = 0; i < 100; i++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const now = await pageMtime();
+        if (now > before) {
+          await loadBases();
+          await load();
+          onSaved();
+          return;
+        }
+      }
+      setError('Retry tidak selesai — pastikan engine & translator hidup.');
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   // engine-quality render (cosmic-text shaping, balanced wrap): secondary path
   async function saveEngine() {
     setBusy(true);
-    setError('');
     const options: Record<string, unknown> = {};
     if (opts.font) options.font_family = opts.font;
     if (opts.size > 0) options.font_size = opts.size;
@@ -771,6 +815,10 @@ export default function PageEditor({
           <div className="ml-auto flex gap-1.5">
             <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
             <Button size="sm" variant="outline" onClick={load}>Reset</Button>
+            <Button size="sm" variant="outline" onClick={retryPage} disabled={busy || retrying}
+              title="terjemahkan ulang halaman ini dari asli (OCR + inpaint + translate + render oleh engine)">
+              {retrying ? '↻ menunggu engine…' : '↻ Ulangi'}
+            </Button>
             <Button size="sm" variant="outline" onClick={exportPsd} disabled={busy}
               title="unduh PSD berlapis: background + 1 layer per teks + composite">
               ⬇ PSD

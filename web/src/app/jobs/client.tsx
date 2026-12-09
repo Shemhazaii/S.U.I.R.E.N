@@ -5,9 +5,8 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import PageEditor from '@/components/PageEditor';
-import { Badge } from '@/components/ui/badge';
 import { useI18n } from '@/lib/i18n';
-import { ArrowLeft, Download, Pencil, Eye, RotateCw, X } from 'lucide-react';
+import { ArrowLeft, Download, Pencil } from 'lucide-react';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { saveBinaryFile } from '@/lib/native';
 import { listJobs } from '@/lib/jobs';
@@ -43,14 +42,12 @@ export default function JobDetailClient() {
   const [status, setStatus] = useState<Status | null>(null);
   const [pages, setPages] = useState<Page[]>([]);
   const [singleResult, setSingleResult] = useState<string | null>(null);
-  const [busyPage, setBusyPage] = useState<string | null>(null);
   const [editing, setEditing] = useState<Page | null>(null);
+  // once the user closes the editor we stop auto-reopening it and show the
+  // summary card instead
+  const [editorDismissed, setEditorDismissed] = useState(false);
   const [name, setName] = useState('');
-  const [preview, setPreview] = useState<string | null>(null);
   const [toast, setToast] = useState('');
-  // cache-buster bumped whenever a page is re-rendered, otherwise the webview
-  // keeps showing the old (cached) image at the same URL
-  const [rev, setRev] = useState(() => Date.now());
 
   const download = async (path: string, fileName: string) => {
     const url = apiUrl(path);
@@ -91,7 +88,15 @@ export default function JobDetailClient() {
       const origByStem = new Map<string, PageEntry>();
       for (const o of odata.originals || []) origByStem.set(stem(baseName(o.name)), o);
       const resultByStem = new Map<string, PageEntry>();
-      for (const p of pdata.pages || []) resultByStem.set(stem(baseName(p.name)), p);
+      for (const p of pdata.pages || []) {
+        // ONLY direct translated/<stem>.png entries — the pages listing also
+        // contains translated/backgrounds/, translated/blocks/ and
+        // translated/originals/, which must never masquerade as the result
+        // image (that used to make the UI show the untranslated original).
+        const parts = p.name.split('/');
+        if (parts.length !== 2 || parts[0] !== 'translated') continue;
+        resultByStem.set(stem(parts[1]), p);
+      }
 
       const stems = new Set<string>([...origByStem.keys(), ...resultByStem.keys()]);
 
@@ -119,27 +124,16 @@ export default function JobDetailClient() {
     return () => clearInterval(timer);
   }, [load]);
 
-  async function retry(page: Page) {
-    if (!page.original) {
-      setToast(t('page.retryNoOrig'));
-      return;
-    }
-    setBusyPage(page.key);
-    const res = await fetch(
-      apiUrl(`/translations/batch/${id}/retry/${encodeURIComponent(page.key)}`),
-      { method: 'POST' }
-    );
-    const data = await res.json().catch(() => null);
-    setBusyPage(null);
-    if (data?.ok) {
-      await load();
-      setToast(t('page.retried'));
-    } else {
-      setToast(t('page.retryFail') + ': ' + (data?.error || res.status));
-    }
-  }
-
   const running = status && !['COMPLETED', 'FAILED'].includes(status.status);
+
+  // batch flow has no page grid anymore: when the job is done, go straight
+  // into the editor (all per-page actions — edit, retry, compare original —
+  // live inside it). Closing the editor lands on the summary card.
+  useEffect(() => {
+    if (kind !== 'batch' || editorDismissed || editing || running) return;
+    const first = pages.find((p) => p.result);
+    if (first) setEditing(first);
+  }, [kind, pages, editing, editorDismissed, running]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -147,14 +141,6 @@ export default function JobDetailClient() {
     const id = setTimeout(() => setToast(''), 6000);
     return () => clearTimeout(id);
   }, [toast]);
-
-  // Esc closes the in-app image preview (Tauri blocks _blank links)
-  useEffect(() => {
-    if (!preview) return;
-    const h = (e: KeyboardEvent) => e.key === 'Escape' && setPreview(null);
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [preview]);
 
   const pct = status
     ? status.status === 'COMPLETED'
@@ -227,68 +213,34 @@ export default function JobDetailClient() {
       )}
 
         {kind === 'batch' && (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-3">
-          {pages.map((p) => (
-            <div key={p.key} className="grid gap-2">
-                {p.result ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPreview(`${apiUrl(`/translations/batch/${id}/pages/${encodeURI(p.result!.name)}`)}?v=${rev}`)
+          <div className="h-full grid place-items-center">
+            {editorDismissed ? (
+              <div className="grid gap-3 justify-items-center text-center max-w-md">
+                <p className="text-sm text-muted-foreground">
+                  {pages.filter((p) => p.result).length}/{pages.length} {t('detail.pages')} ·{' '}
+                  {status?.status === 'COMPLETED' ? 'selesai' : status?.status}
+                </p>
+                <Button
+                  onClick={() => {
+                    const first = pages.find((p) => p.result);
+                    if (first) {
+                      setEditorDismissed(false);
+                      setEditing(first);
                     }
-                    className="block w-full"
-                    aria-label={t('page.preview')}
-                  >
-                    <img
-                      src={`${apiUrl(`/translations/batch/${id}/pages/${encodeURI(p.result.name)}`)}?v=${rev}`}
-                      alt={p.key}
-                      className="w-full h-56 object-contain bg-neutral-100 dark:bg-neutral-900 rounded"
-                    />
-                  </button>
-                ) : (
-                  <div className="w-full h-56 flex items-center justify-center text-sm text-muted-foreground bg-neutral-100 dark:bg-neutral-900 rounded">
-                    {running ? 'memproses…' : p.original ? 'belum ada hasil' : 'tidak diproses'}
-                  </div>
-                )}
-                <div className="flex items-center justify-between gap-2">
-                  <Badge variant="secondary" className="tabular-nums shrink-0">
-                    {p.key.match(/\d+/)?.[0] ?? p.key}
-                  </Badge>
-                  <div className="flex items-center gap-1">
-                    {p.original && (
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        title={t('page.original')}
-                        aria-label={t('page.original')}
-                        onClick={() =>
-                          setPreview(apiUrl(`/translations/batch/${id}/originals/${encodeURI(p.original!.name)}`))
-                        }
-                      >
-                        <Eye className="size-4" />
-                      </Button>
-                    )}
-                    {p.original && (
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={busyPage === p.key}
-                        onClick={() => retry(p)}
-                        title={t('page.retry')}
-                        aria-label={t('page.retry')}
-                      >
-                        <RotateCw className={`size-4 ${busyPage === p.key ? 'animate-spin' : ''}`} />
-                      </Button>
-                    )}
-                    {p.result && (
-                      <Button size="sm" onClick={() => setEditing(p)} title={t('page.edit')}>
-                        <Pencil className="size-3.5" /> {t('page.editShort')}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-            </div>
-          ))}
+                  }}
+                  disabled={!pages.some((p) => p.result)}
+                >
+                  <Pencil className="size-3.5 mr-1.5" /> {t('page.edit')}
+                </Button>
+                <p className="text-xs text-muted-foreground">
+                  ZIP / CBZ ada di toolbar atas; di dalam editor ada ↻ terjemahkan ulang halaman dan 👁 lihat halaman asli.
+                </p>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                {running ? t('detail.loading') : 'menyiapkan editor…'}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -300,30 +252,6 @@ export default function JobDetailClient() {
         <span className="ml-auto tabular-nums">{id.slice(0, 8)}</span>
       </footer>
 
-      {preview && (
-        <div
-          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center cursor-zoom-out"
-          onClick={() => setPreview(null)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <img
-            src={preview}
-            alt=""
-            className="max-h-[92vh] max-w-[92vw] object-contain"
-            onClick={(e) => e.stopPropagation()}
-          />
-          <Button
-            className="absolute top-3 right-3"
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t('detail.close')}
-            onClick={() => setPreview(null)}
-          >
-            <X className="size-4" />
-          </Button>
-        </div>
-      )}
       {editing?.result && (
         <PageEditor
           jobId={id}
@@ -336,10 +264,12 @@ export default function JobDetailClient() {
             const pg = pages.find((p) => p.key === item.key);
             if (pg) setEditing(pg);
           }}
-          onClose={() => setEditing(null)}
+          onClose={() => {
+            setEditing(null);
+            setEditorDismissed(true);
+          }}
           onSaved={() => {
             load();
-            setRev(Date.now()); // force webview to refetch the re-rendered image
           }}
         />
       )}
