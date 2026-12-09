@@ -22,6 +22,10 @@ renameSync(apiDir, stash);
 try {
   const r = spawnSync('npx', ['next', 'build'], {
     stdio: 'inherit',
+    // Windows: `npx` is an npx.cmd batch file — CreateProcess needs a shell
+    // to resolve it, otherwise spawnSync ENOENTs and this script fails
+    // instantly with no output.
+    shell: process.platform === 'win32',
     env: {
       ...process.env,
       NEXT_PUBLIC_SERVICE_URL:
