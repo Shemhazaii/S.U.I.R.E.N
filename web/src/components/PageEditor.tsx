@@ -163,9 +163,6 @@ export default function PageEditor({
   const [dirty, setDirty] = useState(false);
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
-  // preview-card offset from its bracket, in image px — pure UI state,
-  // never saved, never affects render geometry
-  const [previewOff, setPreviewOff] = useState<Record<number, { dx: number; dy: number }>>({});
   // canvas tools (Koharu-style): brush re-inpaint, marquee box, original toggle, undo
   const [mode, setMode] = useState<'edit' | 'brush' | 'marquee'>('edit');
   const [showOrig, setShowOrig] = useState(false);
@@ -241,7 +238,6 @@ export default function PageEditor({
     }
     const data = await res.json();
     setBlocks(Array.isArray(data) ? data : []);
-    setPreviewOff({});
     setRendered([]);
     setDirty(false);
   }, [apiUrl, page]);
@@ -555,9 +551,9 @@ export default function PageEditor({
     });
   }
 
-  function paintBlocks(ctx: CanvasRenderingContext2D) {
+  function paintBlocks(ctx: CanvasRenderingContext2D, skip = -1) {
     for (const [bi, b] of blocks.entries()) {
-      if (hidden.has(bi)) continue;
+      if (hidden.has(bi) || bi === skip) continue;
       paintBlock(ctx, b, 0, 0);
     }
   }
@@ -616,7 +612,7 @@ export default function PageEditor({
     }
   }
 
-  function paintComposite() {
+  function paintComposite(skip = -1) {
     const cv = compositeRef.current;
     if (!cv) return;
     const orig = showOrig ? origBmp.current : null;
@@ -631,12 +627,14 @@ export default function PageEditor({
     if (!ctx) return;
     ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.drawImage(base, 0, 0);
-    if (!orig) paintBlocks(ctx); // original-scan view shows raw art only
+    if (!orig) paintBlocks(ctx, skip); // original-scan view shows raw art only
   }
 
-  // debounced repaint after any edit (no deps array: every render re-arms it)
+  // debounced repaint after any edit (no deps array: every render re-arms it).
+  // The selected block is skipped on the DISPLAY canvas only — its text is
+  // edited directly in a textarea sitting on the bracket (inline WYSIWYG edit).
   useEffect(() => {
-    const t = setTimeout(paintComposite, 120);
+    const t = setTimeout(() => paintComposite(selected ?? -1), 120);
     return () => clearTimeout(t);
   });
 
@@ -919,13 +917,11 @@ export default function PageEditor({
                   key={i}
                   block={b}
                   box={boxes[i]}
-                  off={previewOff[i]}
                   scale={scale}
                   opts={opts}
                   selected={selected === i}
                   onSelect={() => setSelected(i)}
                   onChange={(next) => patch(i, next)}
-                  onOff={(o) => setPreviewOff((p) => ({ ...p, [i]: o }))}
                   onDelete={() => {
                     pushUndo();
                     setBlocks((bs) => bs.filter((_, j) => j !== i));
@@ -1166,9 +1162,9 @@ export default function PageEditor({
             <details className="text-[11px] text-neutral-500">
               <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
               <p className="mt-1">
-                Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Kartu Preview =
-                editor teks melayang — posisinya tidak memengaruhi hasil render. Ctrl+scroll =
-                zoom, drag tombol tengah = geser kanvas.
+                Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Klik kurung →
+                teks bisa langsung diedit di tempatnya. Ctrl+scroll = zoom, drag tombol tengah =
+                geser kanvas.
               </p>
             </details>
           </div>
@@ -1182,26 +1178,20 @@ export default function PageEditor({
 function BlockBox({
   block,
   box,
-  off,
   scale,
   opts,
   selected,
   onSelect,
   onChange,
-  onOff,
   onDelete,
 }: {
   block: Block;
   box: Box;
-  // preview-card offset relative to the bracket, in image px — UI-only,
-  // never persisted, never affects rendering
-  off: { dx: number; dy: number } | undefined;
   scale: number;
   opts: Opts;
   selected: boolean;
   onSelect: () => void;
   onChange: (b: Block) => void;
-  onOff: (o: { dx: number; dy: number }) => void;
   onDelete: () => void;
 }) {
   const left = box.x * scale;
@@ -1211,9 +1201,9 @@ function BlockBox({
 
   const [active, setActive] = useState(false);
 
-  // preview mirrors the engine exactly: same auto-fit / pinned size, inner
-  // box padding, line-height and font — so the card's text looks identical
-  // to the final render; only its POSITION is free-floating
+  // inline editor mirrors the engine + composite canvas exactly: same
+  // auto-fit / pinned size, inner box padding, line-height and font —
+  // the textarea simply REPLACES the canvas-painted text for this block
   const fsImg = engineFsForBlock(block, opts, box);
   const fontPx = Math.max(6, fsImg * scale);
   const insetPx = insetOf(box) * scale;
@@ -1223,16 +1213,7 @@ function BlockBox({
     `${fontPx}px ${fontCss}`,
     Math.max(10, width - 2 * insetPx),
   );
-  const stripH = 20;
-  const previewH = Math.max(52, stripH + (metrics ? metrics.lines : 1) * fontPx * 1.2 + 8);
-
-  // default: float the card just above the bracket, flipping below when
-  // there is no room at the top edge of the image
-  const dyDef = -(previewH / scale) - 12;
-  const dx = off?.dx ?? 0;
-  const dy = off?.dy ?? (box.y + dyDef >= 0 ? dyDef : box.h + 12 / scale);
-  const px = left + dx * scale;
-  const py = top + dy * scale;
+  const linesH = (metrics ? metrics.lines : 1) * fontPx * 1.2;
 
   const drag = useRef<{
     mode: string;
@@ -1240,7 +1221,6 @@ function BlockBox({
     y: number;
     box: Box;
     block: Block;
-    off: { dx: number; dy: number };
   } | null>(null);
 
   const onPointerDown = (mode: string) => (e: React.PointerEvent) => {
@@ -1249,7 +1229,7 @@ function BlockBox({
     (e.target as Element).setPointerCapture(e.pointerId);
     setActive(true);
     onSelect();
-    drag.current = { mode, x: e.clientX, y: e.clientY, box, block, off: { dx, dy } };
+    drag.current = { mode, x: e.clientX, y: e.clientY, box, block };
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -1259,11 +1239,6 @@ function BlockBox({
     const mvy = (e.clientY - d.y) / scale;
     // always map from the snapshot taken at pointerdown — the `block` prop
     // is already moved by earlier moves and would cancel them out
-    if (d.mode === 'move') {
-      // preview card floats freely; placement geometry is untouched
-      onOff({ dx: d.off.dx + mvx, dy: d.off.dy + mvy });
-      return;
-    }
     if (d.mode === 'movebr') {
       onChange(withBox(d.block, { x: d.box.x + mvx, y: d.box.y + mvy, w: d.box.w, h: d.box.h }));
       return;
@@ -1287,32 +1262,28 @@ function BlockBox({
     drag.current = null;
   };
 
-  const previewStyle: React.CSSProperties = {
+  // the inline textarea's style mirrors how the block is painted on the
+  // composite canvas (font, padding, centering, outline via text-shadow)
+  const editStyle: React.CSSProperties = {
     fontSize: fontPx,
     textAlign: 'center',
     lineHeight: 1.2,
     paddingLeft: insetPx,
     paddingRight: insetPx,
+    paddingTop: Math.max(0, (height - linesH) / 2),
+    caretColor: '#0ea5e9',
   };
-  if (opts.font) previewStyle.fontFamily = fontCss;
-  if (opts.fgOn) previewStyle.color = opts.fg;
+  if (opts.font) editStyle.fontFamily = fontCss;
+  editStyle.color = opts.fgOn ? opts.fg : '#111111';
   if (opts.outOn) {
     const o = Math.max(1, (opts.outW || 2) * scale);
-    previewStyle.textShadow = [
+    editStyle.textShadow = [
       `${o}px 0 ${opts.out}`,
       `-${o}px 0 ${opts.out}`,
       `0 ${o}px ${opts.out}`,
       `0 -${o}px ${opts.out}`,
     ].join(', ');
   }
-
-  // dashed connector: preview card bottom-center -> bracket top-center
-  const ax = left + width / 2;
-  const ay = top;
-  const bx = px + width / 2;
-  const by = py + previewH;
-  const connLen = Math.hypot(bx - ax, by - ay);
-  const connDeg = (Math.atan2(by - ay, bx - ax) * 180) / Math.PI;
 
   return (
     <>
@@ -1335,12 +1306,28 @@ function BlockBox({
           onPointerUp={onPointerUp}
           title="geser area penempatan teks"
         />
-        {/* safe text band (engine inset padding) */}
+        {/* safe text band (engine inset padding); click to select+edit inline */}
         <div
-          className="absolute border border-dashed border-sky-400/70"
+          className={
+            'absolute border border-dashed border-sky-400/70 ' +
+            (selected ? '' : 'pointer-events-auto cursor-text')
+          }
           style={{ left: insetPx, top: insetPx, right: insetPx, bottom: insetPx }}
-          title="area teks aman (inset engine) — teks otomatis di-center di sini"
+          title="area teks aman (inset engine) — klik untuk edit langsung di tempat"
+          onPointerDown={selected ? undefined : () => onSelect()}
         />
+        {/* inline text editor — sits exactly on the bracket and REPLACES the
+            canvas-painted text for the selected block (skip in paintComposite) */}
+        {selected && (
+          <textarea
+            autoFocus
+            value={block.text ?? ''}
+            onChange={(e) => onChange({ ...block, text: e.target.value })}
+            className="absolute inset-0 w-full h-full bg-transparent border-0 outline-none resize-none"
+            style={{ ...editStyle, pointerEvents: 'auto', zIndex: 3 }}
+            title="edit teks langsung — canvas WYSIWYG ikut ter-update"
+          />
+        )}
         {active && (
           <span className="absolute -bottom-5 left-0 text-[9px] leading-none px-1 py-0.5 rounded bg-sky-600/90 text-white whitespace-nowrap">
             area penempatan teks
@@ -1377,68 +1364,35 @@ function BlockBox({
             onPointerUp={onPointerUp}
           />
         ))}
-      </div>
-
-      {/* dashed visual guide: card -> bracket */}
-      {connLen > 6 && (
-        <div
-          className="absolute pointer-events-none border-t border-dashed border-sky-400/80"
-          style={{
-            left: ax,
-            top: ay,
-            width: connLen,
-            transform: `rotate(${connDeg}deg)`,
-            transformOrigin: '0 50%',
-          }}
-        />
-      )}
-
-      {/* floating preview card — text editor; NOT a placement boundary */}
-      <div
-        className="absolute rounded-md border border-sky-500/80 bg-white/95 shadow-md"
-        style={{ left: px, top: py, width, height: previewH, zIndex: 4 }}
-        onPointerDown={() => setActive(true)}
-      >
-        <div
-          className="h-5 cursor-move bg-sky-500/70 flex items-center justify-between gap-1 px-1 rounded-t"
-          onPointerDown={onPointerDown('move')}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          title="geser kartu preview — posisi ini TIDAK memengaruhi penempatan teks"
-        >
-          <span className="text-white text-[10px] font-medium leading-none pointer-events-none">
-            Preview
-          </span>
-          <span className="flex items-center gap-1">
+        {/* per-block controls: pinned font size + delete */}
+        {selected && (
+          <div
+            className="absolute left-0 flex items-center gap-1"
+            style={{ top: '100%', marginTop: 8, zIndex: 4 }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             <input
               type="number"
               min={0}
               max={200}
               placeholder="auto"
-              className="w-11 h-4 text-[10px] rounded bg-white/80 text-neutral-900 px-0.5 cursor-auto"
+              className="w-12 h-5 text-[10px] rounded bg-white/95 border border-sky-500/70 text-neutral-900 px-0.5"
               value={block.fixed_size ?? ''}
               onChange={(e) => {
                 const v = Number(e.target.value);
                 onChange({ ...block, fixed_size: v > 0 ? v : null });
               }}
-              onPointerDown={(e) => e.stopPropagation()}
               title="ukuran font px untuk blok ini (kosong = auto / ikut Ukuran global)"
             />
             <button
-              className="text-white text-xs leading-none hover:text-red-300 cursor-pointer"
+              className="h-5 px-1.5 text-[11px] rounded bg-white/95 border border-sky-500/70 text-red-600 hover:bg-red-50"
               onClick={onDelete}
               title="hapus blok"
             >
               ✕
             </button>
-          </span>
-        </div>
-        <textarea
-          value={block.text ?? ''}
-          onChange={(e) => onChange({ ...block, text: e.target.value })}
-          className="w-full bg-transparent border-0 outline-none resize-none text-neutral-900"
-          style={{ ...previewStyle, height: previewH - stripH }}
-        />
+          </div>
+        )}
       </div>
     </>
   );
