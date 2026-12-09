@@ -29,6 +29,20 @@ pub struct CustomOpenAiTranslator {
     lines_per_request: usize,
 }
 
+/// (source, translation) pairs from pages translated earlier in this job;
+/// reused as a terminology reference on the next page. Process-wide because
+/// the engine translates one page at a time and the translator is reached
+/// through a trait object (no downcasting available).
+static PAGE_CONTEXT: std::sync::RwLock<Vec<(String, String)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Set the cross-page terminology reference for the next translations.
+pub fn set_page_context(pairs: Vec<(String, String)>) {
+    if let Ok(mut ctx) = PAGE_CONTEXT.write() {
+        *ctx = pairs;
+    }
+}
+
 /// Per-job overrides (BYOK). Any `None` falls back to the env/default.
 #[derive(Default, Clone)]
 pub struct CustomOpenAiConfig {
@@ -151,6 +165,29 @@ impl CustomOpenAiTranslator {
             "role": "system",
             "content": SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang),
         })];
+        let page_ctx = PAGE_CONTEXT.read().map(|g| g.clone()).unwrap_or_default();
+        if !page_ctx.is_empty() {
+            // Newest pairs first in the history, oldest first in the prompt;
+            // bounded so long chapters do not blow the context window
+            // (24 pairs stay inside a 4096-token llama.cpp slot together
+            // with the system template, few-shot samples and the batch).
+            let start = page_ctx.len().saturating_sub(24);
+            let ctx = page_ctx[start..]
+                .iter()
+                .map(|(src, trg)| {
+                    let src: String = src.chars().take(80).collect();
+                    let trg: String = trg.chars().take(80).collect();
+                    format!("{src} => {trg}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            messages.push(json!({
+                "role": "system",
+                "content": format!(
+                    "Reference lines already translated earlier in this chapter. Reuse their terminology, names and tone for matching terms; do NOT translate or repeat these lines:\n{ctx}"
+                ),
+            }));
+        }
         if let Some((_, sample_in, sample_out)) =
             SAMPLES.iter().find(|(name, _, _)| *name == to_lang)
         {

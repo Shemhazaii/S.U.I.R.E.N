@@ -595,6 +595,8 @@ async fn run_single(models: &mut Models, cmd: &Value) {
     let dest = out_dir.join(format!("{stem}.png"));
 
     emit_progress(&job_id, "processing");
+    // A single page has no chapter before it: start the context fresh.
+    models.reset_translation_history();
     let img = match image::open(&src) {
         Ok(v) => v,
         Err(e) => {
@@ -782,6 +784,9 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     emit_status_busy(&job_id, "folder", &folder_rel, "preprocess");
+    // Pages of one folder job translate in order; each page may read the
+    // ones before it (cross-page terminology consistency).
+    models.reset_translation_history();
 
     for (idx, img_path) in entries.iter().enumerate() {
         let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();

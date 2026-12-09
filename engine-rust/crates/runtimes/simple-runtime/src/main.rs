@@ -88,6 +88,9 @@ async fn main() {
                     )
                 })
                 .collect::<Vec<_>>();
+            // Deterministic page order — the cross-page translation context
+            // depends on pages being processed in reading order.
+            input_list.sort();
             info!("cli: {} input file(s) under {:?}", input_list.len(), input);
             for v in &input_list {
                 info!("  input: {v:?}");
