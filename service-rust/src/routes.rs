@@ -85,5 +85,11 @@ pub fn routes(route: &mut Router) {
                 handlers::save_translated,
             )
             .middleware(LimitBody::megabytes(32));
+        route
+            .put(
+                "/v1/translations/batch/{jobId}/blocks/{page}",
+                handlers::put_page_blocks,
+            )
+            .middleware(LimitBody::megabytes(4));
     });
 }

@@ -1034,6 +1034,44 @@ pub async fn save_translated(
     })))
 }
 
+/// Persist editor blocks for a page (WYSIWYG save path: bitmap upload alone
+/// would lose text edits when the editor reopens). Body = blocks JSON array.
+pub async fn put_page_blocks(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let value: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_array() => v,
+        Ok(_) => {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                "body must be a blocks array",
+            ))
+        }
+        Err(_) => {
+            return Ok(error(StatusCode::BAD_REQUEST, "body must be valid JSON"))
+        }
+    };
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let file = out_root.join("translated").join("blocks").join(format!("{page}.json"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&file, serde_json::to_vec(&value)?)?;
+    Ok(ok_json(json!({
+        "jobId": job_id,
+        "page": page,
+        "blocks": value.as_array().map_or(0, |a| a.len()),
+    })))
+}
+
 // ------------------------------------------------- registry-wide views
 
 pub async fn list_jobs(registry: Inject<Registry>) -> laravel::Result<Response> {
