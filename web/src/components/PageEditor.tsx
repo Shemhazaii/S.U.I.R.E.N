@@ -524,37 +524,95 @@ export default function PageEditor({
   // the compare toggle) + every visible text block painted with the same
   // metrics as the preview cards. Edits repaint within ~120ms; Save just
   // uploads this exact bitmap — what you see is literally what ships.
+  function paintBlock(ctx: CanvasRenderingContext2D, b: Block, dx: number, dy: number) {
+    const box = bboxOf(b);
+    const fs = engineFsForBlock(b, opts, box);
+    const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
+    const inset = insetOf(box);
+    const innerW = Math.max(box.w - 2 * inset, 8);
+    const lines = wrapLines(b.text ?? '', fontStr, innerW);
+    const lh = fs * 1.2;
+    const totalH = lines.length * lh;
+    const cx = box.x + box.w / 2 - dx;
+    const cy = box.y + box.h / 2 - dy;
+    ctx.font = fontStr;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    const fill = opts.fgOn ? opts.fg : '#111111';
+    const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
+    lines.forEach((ln, i) => {
+      if (!ln) return;
+      const y = cy - totalH / 2 + i * lh + lh * 0.78;
+      if (opts.outOn) {
+        ctx.strokeStyle = opts.out;
+        ctx.lineWidth = outW * 2;
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+        ctx.strokeText(ln, cx, y);
+      }
+      ctx.fillStyle = fill;
+      ctx.fillText(ln, cx, y);
+    });
+  }
+
   function paintBlocks(ctx: CanvasRenderingContext2D) {
     for (const [bi, b] of blocks.entries()) {
       if (hidden.has(bi)) continue;
-      const box = bboxOf(b);
-      const fs = engineFsForBlock(b, opts, box);
-      const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
-      const inset = insetOf(box);
-      const innerW = Math.max(box.w - 2 * inset, 8);
-      const lines = wrapLines(b.text ?? '', fontStr, innerW);
-      const lh = fs * 1.2;
-      const totalH = lines.length * lh;
-      const cx = box.x + box.w / 2;
-      const cy = box.y + box.h / 2;
-      ctx.font = fontStr;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'alphabetic';
-      const fill = opts.fgOn ? opts.fg : '#111111';
-      const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
-      lines.forEach((ln, i) => {
-        if (!ln) return;
-        const y = cy - totalH / 2 + i * lh + lh * 0.78;
-        if (opts.outOn) {
-          ctx.strokeStyle = opts.out;
-          ctx.lineWidth = outW * 2;
-          ctx.lineJoin = 'round';
-          ctx.miterLimit = 2;
-          ctx.strokeText(ln, cx, y);
-        }
-        ctx.fillStyle = fill;
-        ctx.fillText(ln, cx, y);
-      });
+      paintBlock(ctx, b, 0, 0);
+    }
+  }
+
+  // layered PSD export (Koharu-style): background + one real layer per text
+  // block + flattened composite; opens in Photoshop/GIMP/Krita/Photopea
+  async function exportPsd() {
+    if (!natural) return;
+    setBusy(true);
+    setError('');
+    try {
+      const { buildPsd } = await import('@/lib/psd');
+      const base = bgBmp.current ?? transBmp.current;
+      if (!base) {
+        setError('Background belum termuat untuk export');
+        return;
+      }
+      const layers: { name: string; left: number; top: number; canvas: HTMLCanvasElement }[] = [];
+      const bgCv = document.createElement('canvas');
+      bgCv.width = base.width;
+      bgCv.height = base.height;
+      bgCv.getContext('2d')!.drawImage(base, 0, 0);
+      layers.push({ name: 'background', left: 0, top: 0, canvas: bgCv });
+      for (const [bi, b] of blocks.entries()) {
+        if (hidden.has(bi)) continue;
+        const box = bboxOf(b);
+        const pad = 8;
+        const l = Math.max(0, Math.floor(box.x - pad));
+        const t = Math.max(0, Math.floor(box.y - pad));
+        const r = Math.min(natural.w, Math.ceil(box.x + box.w + pad));
+        const bo = Math.min(natural.h, Math.ceil(box.y + box.h + pad));
+        if (r - l < 2 || bo - t < 2) continue;
+        const cv = document.createElement('canvas');
+        cv.width = r - l;
+        cv.height = bo - t;
+        paintBlock(cv.getContext('2d')!, b, l, t);
+        const name = (b.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 40) || `block ${bi + 1}`;
+        layers.push({ name, left: l, top: t, canvas: cv });
+      }
+      const flat = document.createElement('canvas');
+      flat.width = natural.w;
+      flat.height = natural.h;
+      const fctx = flat.getContext('2d')!;
+      fctx.drawImage(base, 0, 0);
+      paintBlocks(fctx);
+      const blob = await buildPsd(natural.w, natural.h, layers, flat);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `suiren_${jobId.slice(0, 8)}_p${page}.psd`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
+    } catch (e) {
+      setError('Export PSD gagal: ' + String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -715,6 +773,10 @@ export default function PageEditor({
           <div className="ml-auto flex gap-1.5">
             <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
             <Button size="sm" variant="outline" onClick={load}>Reset</Button>
+            <Button size="sm" variant="outline" onClick={exportPsd} disabled={busy}
+              title="unduh PSD berlapis: background + 1 layer per teks + composite">
+              ⬇ PSD
+            </Button>
             <Button size="sm" variant="secondary" onClick={saveEngine} disabled={busy}
               title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview">
               Render engine
