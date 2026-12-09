@@ -142,12 +142,16 @@ export default function PageEditor({
   jobId,
   page,
   resultPath,
+  pageList,
+  onSwitch,
   onClose,
   onSaved,
 }: {
   jobId: string;
   page: string;
   resultPath: string; // e.g. translated/010.png
+  pageList?: { key: string; name: string }[]; // sibling pages for the rail
+  onSwitch?: (item: { key: string; name: string }) => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -173,6 +177,14 @@ export default function PageEditor({
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragPt = useRef<{ x: number; y: number } | null>(null);
+  // --- Koharu-style canvas UX: zoom/pan, layer rail, selection, hide ---
+  // zoom is an ABSOLUTE px scale (1 = 100%); 0 = not measured yet (fit-width)
+  const [zoom, setZoom] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
+  const [selected, setSelected] = useState<number | null>(null);
+  const [hidden, setHidden] = useState<Set<number>>(new Set());
+  const clampZoom = (z: number) => Math.min(3, Math.max(0.1, z));
   const [opts, setOpts] = useState<Opts>({
     font: '', // '' = default; values are exact families registered by the engine
     size: 0, // 0 = auto-fit ke kotak
@@ -203,6 +215,8 @@ export default function PageEditor({
     setError('');
     undoStack.current = [];
     setUndoN(0);
+    setSelected(null);
+    setHidden(new Set());
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
     if (!res.ok) {
       setError('Gagal memuat blocks: ' + res.status);
@@ -219,6 +233,75 @@ export default function PageEditor({
   useEffect(() => {
     load();
   }, [load]);
+
+  // Ctrl/⌘+wheel zoom anchored at the cursor (native listener: React's
+  // onWheel is passive and cannot preventDefault browser zoom)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const cur = zoom || 1;
+      const nz = clampZoom(cur * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+      if (nz === cur) return;
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - rect.left; // viewport x inside container
+      const w0 = imgWrapRef.current?.clientWidth ?? 0;
+      // content x under the cursor (imgWrap is centered via mx-auto)
+      const contentX = el.scrollLeft + cx - (el.clientWidth - w0) / 2;
+      setZoom(nz);
+      requestAnimationFrame(() => {
+        const w1 = imgWrapRef.current?.clientWidth ?? w0 * (nz / cur);
+        el.scrollLeft = (contentX / cur) * nz - cx + (el.clientWidth - w1) / 2;
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoom]);
+
+  function selectBlock(i: number) {
+    setSelected(i);
+    const el = scrollRef.current;
+    if (el && scale > 0 && boxes[i]) {
+      const b = boxes[i];
+      el.scrollTo({
+        left: (b.x + b.w / 2) * scale - el.clientWidth / 2,
+        top: (b.y + b.h / 2) * scale - el.clientHeight / 2,
+        behavior: 'smooth',
+      });
+    }
+  }
+
+  function toggleHidden(i: number) {
+    setHidden((h) => {
+      const n = new Set(h);
+      if (n.has(i)) n.delete(i);
+      else n.add(i);
+      return n;
+    });
+    setDirty(true);
+    setRendered([]);
+  }
+
+  function moveLayer(i: number, dir: -1 | 1) {
+    const j = i + dir;
+    if (j < 0 || j >= blocks.length) return;
+    pushUndo();
+    setBlocks((bs) => {
+      const n = [...bs];
+      [n[i], n[j]] = [n[j], n[i]];
+      return n;
+    });
+    setHidden((h) => {
+      const n = new Set<number>();
+      for (const k of h) n.add(k === i ? j : k === j ? i : k);
+      return n;
+    });
+    setSelected(j);
+    setDirty(true);
+    setRendered([]);
+  }
 
   // resolve the untouched scan for this page (stem match, ext may differ)
   useEffect(() => {
@@ -391,7 +474,9 @@ export default function PageEditor({
       options.outline_color = opts.out;
       if (opts.outW > 0) options.outline_width = opts.outW;
     }
-    const payload = Object.keys(options).length > 0 ? { blocks, options } : blocks;
+    const visibleBlocks = blocks.filter((_, i) => !hidden.has(i));
+    const payload =
+      Object.keys(options).length > 0 ? { blocks: visibleBlocks, options } : visibleBlocks;
     try {
       const res = await fetch(
         `${apiUrl}/render/${encodeURIComponent(page)}`,
@@ -442,7 +527,8 @@ export default function PageEditor({
         return;
       }
       ctx.drawImage(bmp, 0, 0);
-      for (const b of blocks) {
+      for (const [bi, b] of blocks.entries()) {
+        if (hidden.has(bi)) continue;
         const box = bboxOf(b);
         const fs = engineFsForBlock(b, opts, box);
         const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
@@ -504,11 +590,53 @@ export default function PageEditor({
     <div className="fixed inset-0 z-50 bg-background" onClick={onClose}>
       <div className="h-dvh flex flex-col" onClick={(e) => e.stopPropagation()}>
         {/* editor toolbar, same shell as the rest of the app */}
-        <div className="h-12 shrink-0 border-b bg-card/50 px-3 flex items-center gap-2">
+        <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
           <Button size="icon-sm" variant="ghost" aria-label="Tutup" onClick={onClose}>
             <X className="size-4" />
           </Button>
           <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
+          {/* zoom readout + slider (Koharu-style: % + pixel size) */}
+          <div className="ml-3 shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
+            <button
+              type="button"
+              className="px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              onClick={() => setZoom((z) => clampZoom((z || 1) / 1.25))}
+              title="perkecil (Ctrl+scroll juga bisa)"
+            >
+              −
+            </button>
+            <input
+              type="range"
+              min={10}
+              max={300}
+              step={5}
+              value={Math.round((zoom || 1) * 100)}
+              onChange={(e) => setZoom(Number(e.target.value) / 100)}
+              className="w-24 accent-sky-600"
+            />
+            <button
+              type="button"
+              className="px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              onClick={() => setZoom((z) => clampZoom((z || 1) * 1.25))}
+            >
+              +
+            </button>
+            <span className="tabular-nums w-11">{Math.round((zoom || 1) * 100)}%</span>
+            {natural && (
+              <span className="tabular-nums text-neutral-400">{natural.w} × {natural.h} px</span>
+            )}
+            <button
+              type="button"
+              className="ml-1 px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              onClick={() => {
+                const el = scrollRef.current;
+                if (el && natural) setZoom(clampZoom(Math.min(1, (el.clientWidth - 28) / natural.w)));
+              }}
+              title="sesuaikan lebar"
+            >
+              fit
+            </button>
+          </div>
           <div className="ml-auto flex gap-1.5">
             <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
             <Button size="sm" variant="outline" onClick={load}>Reset</Button>
@@ -522,154 +650,68 @@ export default function PageEditor({
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 grid gap-2 content-start">
-        <p className="text-xs text-muted-foreground">
-          teks tiap kartu Preview = hasil terjemahan AI — koreksi langsung di kolomnya.
-          Simpan & render menggambar ulang halaman tanpa OCR/translate ulang.
-        </p>
-
-        <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-800 dark:text-neutral-200 border-b pb-2">
-          <label className="flex items-center gap-1">
-            Font
-            <select
-              value={opts.font}
-              onChange={(e) => updateOpts({ ...opts, font: e.target.value })}
-              className="border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
-            >
-              <option value="">Default</option>
-              <option value="Anime Ace v05">Manga (Anime Ace)</option>
-              <option value="Comic Shanns">Barat (Comic Shanns)</option>
-            </select>
-          </label>
-          <label className="flex items-center gap-1">
-            Ukuran
-            <input
-              type="number" min={0} max={200} placeholder="auto"
-              value={opts.size || ''}
-              onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
-              className="w-14 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
-              title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
-            />
-          </label>
-          <label className="flex items-center gap-1">
-            <input
-              type="checkbox" checked={opts.fgOn}
-              onChange={(e) => updateOpts({ ...opts, fgOn: e.target.checked })}
-            />
-            Warna teks
-            <input
-              type="color" value={opts.fg}
-              onChange={(e) => updateOpts({ ...opts, fg: e.target.value })}
-              className="w-7 h-6 border rounded"
-            />
-          </label>
-          <label className="flex items-center gap-1">
-            <input
-              type="checkbox" checked={opts.outOn}
-              onChange={(e) => updateOpts({ ...opts, outOn: e.target.checked })}
-            />
-            Outline
-            <input
-              type="color" value={opts.out}
-              onChange={(e) => updateOpts({ ...opts, out: e.target.value })}
-              className="w-7 h-6 border rounded"
-            />
-            <input
-              type="number" min={0} max={20} placeholder="auto"
-              value={opts.outW || ''}
-              onChange={(e) => updateOpts({ ...opts, outW: Number(e.target.value) || 0 })}
-              className="w-12 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
-              title="lebar outline px (kosong = otomatis)"
-            />
-          </label>
-        </div>
-
-        {error && <p className="text-sm text-red-500 mb-2">{error}</p>}
-        {dirty && !busy && (
-          <p className="text-xs text-amber-600 mb-2">ada perubahan belum dirender</p>
-        )}
-
-        <details className="mb-3 text-xs text-neutral-700 dark:text-neutral-300">
-          <summary className="cursor-pointer select-none font-medium text-sky-700 dark:text-sky-400">
-            ⓘ Text Placement — cara pakai
-          </summary>
-          <div className="mt-2 border border-sky-200 dark:border-sky-900 rounded p-3 bg-sky-50/60 dark:bg-sky-950/40 flex flex-col sm:flex-row gap-3">
-            <div className="flex-1">
-              <p className="mb-1">
-                <b>Kurung biru (bracket)</b> di atas bubble = area penempatan teks yang
-                sebenarnya. Geser lewat bar kecil di tepi atas, atau tarik
-                <b> 8 titik handle</b> (sudut &amp; tengah sisi) untuk mengubah ukuran.
-              </p>
-              <p className="mb-1">
-                Kartu <b>Preview</b> adalah editor teks melayang — geser strip-nya untuk
-                memindahkannya; posisi kartu preview <b>tidak</b> memengaruhi hasil render.
-                Garis putus-putus menghubungkan kartu dengan bracket, dan rect putus-putus
-                di dalam bracket = batas aman teks (inset engine).
-              </p>
-              <p className="text-emerald-700 dark:text-emerald-400">
-                ✓ Teks otomatis di-fit dan di-center di dalam bracket —
-                preview di kartu identik dengan hasil render.
-              </p>
-            </div>
-            <div className="shrink-0 w-40 h-24 relative mx-auto" aria-hidden>
-              <div className="absolute inset-1 border border-sky-500 bg-sky-400/20 rounded" />
-              <div className="absolute inset-4 border border-dashed border-sky-400 rounded flex items-center justify-center">
-                <span className="text-[9px] text-sky-800 dark:text-sky-300">teks di-center</span>
-              </div>
-            </div>
+        <div className="flex-1 min-h-0 flex">
+        {/* page rail (Koharu-style: thumbnails + active accent) */}
+        {pageList && pageList.length > 1 && onSwitch && (
+          <div className="w-24 shrink-0 border-r overflow-y-auto p-1.5 flex flex-col gap-1.5 bg-neutral-50 dark:bg-neutral-950">
+            {pageList.map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                onClick={() => onSwitch(p)}
+                title={p.name}
+                className={`text-left rounded border p-1 ${
+                  p.key === page
+                    ? 'border-rose-500 bg-rose-500/10'
+                    : 'border-transparent hover:border-neutral-300 dark:hover:border-neutral-700'
+                }`}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={`${apiUrl}/pages/${encodeURI(p.name)}`}
+                  alt={p.key}
+                  loading="lazy"
+                  draggable={false}
+                  className="w-full rounded pointer-events-none"
+                />
+                <div className="text-[9px] text-center text-neutral-500 truncate">{p.key}</div>
+              </button>
+            ))}
           </div>
-        </details>
-
-        <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
-          <button
-            type="button"
-            onClick={() => setShowOrig((v) => !v)}
-            disabled={!origName}
-            className="px-2 py-1 border rounded disabled:opacity-40"
-            title="bandingkan dengan scan asli (tanpa inpaint/teks)"
-          >
-            {showOrig ? 'Tampilkan hasil' : 'Lihat scan asli'}
-          </button>
-          <button
-            type="button"
-            onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
-            className={`px-2 py-1 border rounded ${mode === 'brush' ? 'bg-rose-600 text-white border-rose-600' : ''}`}
-            title="lukis area yang mau di-repaint oleh model inpaint"
-          >
-            🖌 Rapikan area
-          </button>
-          <button
-            type="button"
-            onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
-            className={`px-2 py-1 border rounded ${mode === 'marquee' ? 'bg-sky-600 text-white border-sky-600' : ''}`}
-            title="tarik kotak di gambar untuk membuat kotak teks baru (balon yang terlewat OCR)"
-          >
-            ▭ Kotak teks
-          </button>
-          <button
-            type="button"
-            onClick={undo}
-            disabled={undoN === 0}
-            className="px-2 py-1 border rounded disabled:opacity-40"
-          >
-            ↩ Undo
-          </button>
-          {mode === 'brush' && (
-            <>
-              <button type="button" onClick={applyBrush} disabled={!brushDirty || busy}
-                className="px-2 py-1 border rounded bg-emerald-600 text-white border-emerald-600 disabled:opacity-40">
-                {busy ? 'Memproses…' : '✓ Terapkan inpaint'}
-              </button>
-              <button type="button" onClick={clearBrush} disabled={!brushDirty}
-                className="px-2 py-1 border rounded disabled:opacity-40">
-                ✕ Bersihkan
-              </button>
-              <span className="text-neutral-500">lukis coreng yang mau dihapus, lalu Terapkan</span>
-            </>
-          )}
-        </div>
-
-        <div ref={imgWrapRef} data-fontv={fontV} className="relative select-none touch-none">
+        )}
+        {/* canvas area: scrollbars/middle-drag pan, Ctrl+wheel zoom */}
+        <div className="flex-1 min-h-0 relative">
+        <div
+          ref={scrollRef}
+          className="absolute inset-0 overflow-auto"
+          onPointerDown={(e) => {
+            if (e.button !== 1) return; // middle button = pan
+            e.preventDefault();
+            const el = scrollRef.current;
+            if (!el) return;
+            panRef.current = { x: e.clientX, y: e.clientY, sl: el.scrollLeft, st: el.scrollTop };
+            el.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const p = panRef.current;
+            const el = scrollRef.current;
+            if (!p || !el) return;
+            el.scrollLeft = p.sl - (e.clientX - p.x);
+            el.scrollTop = p.st - (e.clientY - p.y);
+          }}
+          onPointerUp={() => { panRef.current = null; }}
+        >
+        <div className="p-3 pb-12 flex flex-col items-center gap-2 min-h-full">
+        {error && <p className="text-sm text-red-500">{error}</p>}
+        {dirty && !busy && (
+          <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
+        )}
+        <div
+          ref={imgWrapRef}
+          data-fontv={fontV}
+          className="relative select-none touch-none"
+          style={natural ? { width: `${Math.round(natural.w * (zoom || 1))}px` } : { width: '100%' }}
+        >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={showOrig && origName
@@ -678,12 +720,17 @@ export default function PageEditor({
             alt={page}
             className="w-full rounded border"
             draggable={false}
-            onLoad={(e) =>
-              setNatural({
-                w: e.currentTarget.naturalWidth,
-                h: e.currentTarget.naturalHeight,
-              })
-            }
+            onLoad={(e) => {
+              const w = e.currentTarget.naturalWidth;
+              const h = e.currentTarget.naturalHeight;
+              setNatural({ w, h });
+              // first measurement: default to fit-width (never upscale past 100%)
+              setZoom((z) => {
+                if (z) return z;
+                const el = scrollRef.current;
+                return el ? clampZoom(Math.min(1, (el.clientWidth - 28) / w)) : 0;
+              });
+            }}
           />
           {natural && (
             <canvas
@@ -740,24 +787,28 @@ export default function PageEditor({
             />
           )}
           {scale > 0 &&
-            blocks.map((b, i) => (
-              <BlockBox
-                key={i}
-                block={b}
-                box={boxes[i]}
-                off={previewOff[i]}
-                scale={scale}
-                opts={opts}
-                onChange={(next) => patch(i, next)}
-                onOff={(o) => setPreviewOff((p) => ({ ...p, [i]: o }))}
-                onDelete={() => {
-                  pushUndo();
-                  setBlocks((bs) => bs.filter((_, j) => j !== i));
-                  setDirty(true);
-                  setRendered([]);
-                }}
-              />
-            ))}
+            blocks.map((b, i) =>
+              hidden.has(i) ? null : (
+                <BlockBox
+                  key={i}
+                  block={b}
+                  box={boxes[i]}
+                  off={previewOff[i]}
+                  scale={scale}
+                  opts={opts}
+                  selected={selected === i}
+                  onSelect={() => setSelected(i)}
+                  onChange={(next) => patch(i, next)}
+                  onOff={(o) => setPreviewOff((p) => ({ ...p, [i]: o }))}
+                  onDelete={() => {
+                    pushUndo();
+                    setBlocks((bs) => bs.filter((_, j) => j !== i));
+                    setDirty(true);
+                    setRendered([]);
+                  }}
+                />
+              )
+            )}
           {scale > 0 &&
             rendered.map((r, i) => (
               <div
@@ -767,6 +818,234 @@ export default function PageEditor({
                 title="area yang benar-benar dirender engine"
               />
             ))}
+        </div>
+        </div>
+        </div>
+        {/* floating tool strip (Koharu-style palette, active tool = pill) */}
+        <div className="absolute left-2 top-1/2 -translate-y-1/2 z-40 flex flex-col gap-1 bg-neutral-900/90 rounded-lg p-1.5 shadow-xl">
+          <button
+            type="button"
+            onClick={() => { setMode('edit'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="mode pilih/geser teks"
+          >
+            ✹
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="lukis area yang mau di-repaint model inpaint"
+          >
+            🖌
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="tarik kotak untuk membuat kotak teks baru"
+          >
+            ▭
+          </button>
+          <div className="h-px bg-neutral-700 my-0.5" />
+          <button
+            type="button"
+            onClick={undo}
+            disabled={undoN === 0}
+            className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
+            title="undo"
+          >
+            ↩
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowOrig((v) => !v)}
+            disabled={!origName}
+            className={`w-8 h-8 rounded-md text-sm leading-none disabled:opacity-30 ${showOrig ? 'bg-amber-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="bandingkan dengan scan asli (tanpa inpaint/teks)"
+          >
+            👁
+          </button>
+          {mode === 'brush' && (
+            <>
+              <div className="h-px bg-neutral-700 my-0.5" />
+              <button
+                type="button"
+                onClick={applyBrush}
+                disabled={!brushDirty || busy}
+                className="w-8 h-8 rounded-md text-sm leading-none bg-emerald-600 text-white disabled:opacity-30"
+                title="terapkan inpaint pada coretan"
+              >
+                {busy ? '…' : '✓'}
+              </button>
+              <button
+                type="button"
+                onClick={clearBrush}
+                disabled={!brushDirty}
+                className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
+                title="bersihkan coretan"
+              >
+                ✕
+              </button>
+            </>
+          )}
+        </div>
+        {mode === 'brush' && (
+          <div className="absolute left-14 bottom-3 z-40 text-[11px] text-neutral-500 bg-white/80 dark:bg-neutral-900/80 rounded px-2 py-1 pointer-events-none">
+            lukis coreng yang mau dihapus, lalu klik ✓
+          </div>
+        )}
+        </div>
+        {/* right panel: render options + Layers + activity */}
+        <div className="w-72 shrink-0 border-l flex flex-col bg-neutral-50/70 dark:bg-neutral-950/70">
+          <div className="p-2.5 border-b text-xs flex flex-col gap-2">
+            <label className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-neutral-500">Font</span>
+              <select
+                value={opts.font}
+                onChange={(e) => updateOpts({ ...opts, font: e.target.value })}
+                className="flex-1 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+              >
+                <option value="">Default</option>
+                <option value="Anime Ace v05">Manga (Anime Ace)</option>
+                <option value="Comic Shanns">Barat (Comic Shanns)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2">
+              <span className="w-16 shrink-0 text-neutral-500">Ukuran</span>
+              <input
+                type="number" min={0} max={200} placeholder="auto"
+                value={opts.size || ''}
+                onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
+                className="w-16 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox" checked={opts.fgOn}
+                onChange={(e) => updateOpts({ ...opts, fgOn: e.target.checked })}
+              />
+              <span className="w-16 shrink-0 text-neutral-500">Warna teks</span>
+              <input
+                type="color" value={opts.fg}
+                onChange={(e) => updateOpts({ ...opts, fg: e.target.value })}
+                className="w-7 h-6 border rounded"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox" checked={opts.outOn}
+                onChange={(e) => updateOpts({ ...opts, outOn: e.target.checked })}
+              />
+              <span className="w-16 shrink-0 text-neutral-500">Outline</span>
+              <input
+                type="color" value={opts.out}
+                onChange={(e) => updateOpts({ ...opts, out: e.target.value })}
+                className="w-7 h-6 border rounded"
+              />
+              <input
+                type="number" min={0} max={20} placeholder="auto"
+                value={opts.outW || ''}
+                onChange={(e) => updateOpts({ ...opts, outW: Number(e.target.value) || 0 })}
+                className="w-12 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                title="lebar outline px (kosong = otomatis)"
+              />
+            </label>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto p-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold mb-1.5">
+              Layers
+              <span className="px-1.5 rounded-full bg-neutral-200 dark:bg-neutral-800 text-[10px] tabular-nums">
+                {blocks.length}
+              </span>
+            </div>
+            {blocks.length === 0 && (
+              <p className="text-xs text-neutral-400 text-center mt-8">
+                Tidak ada layer di halaman ini.
+                <br />
+                pakai tool ▭ untuk menambah kotak teks.
+              </p>
+            )}
+            <div className="flex flex-col gap-1">
+              {blocks.map((b, i) => (
+                <div
+                  key={i}
+                  onClick={() => selectBlock(i)}
+                  className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
+                    selected === i
+                      ? 'border-sky-500 bg-sky-500/10'
+                      : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-400'
+                  } ${hidden.has(i) ? 'opacity-40' : ''}`}
+                >
+                  <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
+                  <span className="flex-1 truncate">
+                    {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); toggleHidden(i); }}
+                    title={hidden.has(i) ? 'tampilkan layer' : 'sembunyikan layer'}
+                    className="shrink-0 hover:text-sky-600"
+                  >
+                    {hidden.has(i) ? '✖' : '👁'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); moveLayer(i, -1); }}
+                    disabled={i === 0}
+                    title="naik (urutan render)"
+                    className="shrink-0 hover:text-sky-600 disabled:opacity-30"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); moveLayer(i, 1); }}
+                    disabled={i === blocks.length - 1}
+                    title="turun"
+                    className="shrink-0 hover:text-sky-600 disabled:opacity-30"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      pushUndo();
+                      setBlocks((bs) => bs.filter((_, j) => j !== i));
+                      setDirty(true);
+                      setRendered([]);
+                    }}
+                    title="hapus layer"
+                    className="shrink-0 hover:text-red-500"
+                  >
+                    🗑
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="p-2 border-t text-[11px] flex flex-col gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`size-2 rounded-full shrink-0 ${
+                  busy ? 'bg-amber-500 animate-pulse' : error ? 'bg-red-500' : dirty ? 'bg-yellow-500' : 'bg-emerald-500'
+                }`}
+              />
+              <span className="text-neutral-500">
+                {busy ? 'Memproses…' : error ? error : dirty ? 'perubahan belum dirender' : 'siap'}
+              </span>
+            </div>
+            <details className="text-[11px] text-neutral-500">
+              <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
+              <p className="mt-1">
+                Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Kartu Preview =
+                editor teks melayang — posisinya tidak memengaruhi hasil render. Ctrl+scroll =
+                zoom, drag tombol tengah = geser kanvas.
+              </p>
+            </details>
+          </div>
         </div>
         </div>
       </div>
@@ -780,6 +1059,8 @@ function BlockBox({
   off,
   scale,
   opts,
+  selected,
+  onSelect,
   onChange,
   onOff,
   onDelete,
@@ -791,6 +1072,8 @@ function BlockBox({
   off: { dx: number; dy: number } | undefined;
   scale: number;
   opts: Opts;
+  selected: boolean;
+  onSelect: () => void;
   onChange: (b: Block) => void;
   onOff: (o: { dx: number; dy: number }) => void;
   onDelete: () => void;
@@ -839,6 +1122,7 @@ function BlockBox({
     e.stopPropagation();
     (e.target as Element).setPointerCapture(e.pointerId);
     setActive(true);
+    onSelect();
     drag.current = { mode, x: e.clientX, y: e.clientY, box, block, off: { dx, dy } };
   };
 
@@ -908,6 +1192,10 @@ function BlockBox({
     <>
       {/* placement bracket: the ACTUAL render target (block geometry) */}
       <div className="absolute pointer-events-none group/br" style={{ left, top, width, height }}>
+        {/* selection ring (Layers panel <-> canvas sync) */}
+        {selected && (
+          <div className="absolute -inset-[2px] outline outline-2 outline-offset-1 outline-rose-500/80 pointer-events-none" />
+        )}
         {/* L corners, unfilled so the artwork stays visible */}
         <div className="absolute -top-[3px] -left-[3px] w-5 h-5 border-t-[3px] border-l-[3px] border-sky-400" />
         <div className="absolute -top-[3px] -right-[3px] w-5 h-5 border-t-[3px] border-r-[3px] border-sky-400" />
