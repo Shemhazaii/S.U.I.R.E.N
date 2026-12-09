@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use interface_image::{Mask, RawImage};
 use interface_inpainter::InpainterOptions;
 use log::info;
 use util::spawn_blocking;
 
 use crate::{
-    execute::ImageProcessor,
+    execute::{tiered_fill::TieredPlan, windowed_inpaint, ImageProcessor},
     settings::{self, InpainterSettings},
     setup::Models,
 };
@@ -43,41 +41,115 @@ impl Models {
             None
         };
 
-        let inpainted = match plan {
-            Some(p) if p.hard_count == 0 => p.base,
-            plan => {
-                let model_mask = match &plan {
-                    Some(p) => p.hard.clone(),
-                    None => mask,
-                };
-                let inpainted = self
-                    .get_inpainter(config.inpainter)
-                    .inpaint(
-                        img,
-                        model_mask,
-                        InpainterOptions {
-                            inpainting_size: config.inpainting_size,
-                            color: config.inpaint_color,
-                        },
-                        &ip,
-                    )
-                    .await?;
-                match plan {
-                    // Keep the tier fills; take model pixels only for the hard regions.
-                    Some(p) => {
-                        let mut out = p.base;
-                        for (i, pixel) in out.data.chunks_mut(3).enumerate() {
-                            if p.hard.data[i] > 127 {
-                                pixel.copy_from_slice(&inpainted.data[i * 3..i * 3 + 3]);
-                            }
-                        }
-                        out
-                    }
-                    None => inpainted,
+        // Split into: base image (original, or original with easy fills applied)
+        // and the mask of pixels that still need the model.
+        let (mut base, model_mask) = match plan {
+            Some(TieredPlan {
+                base,
+                hard,
+                hard_count,
+                ..
+            }) => {
+                if hard_count == 0 {
+                    return Ok((base, mask_));
                 }
+                (base, hard)
             }
+            None => (img.clone(), mask),
         };
 
-        Ok((inpainted, mask_))
+        let opts = || InpainterOptions {
+            inpainting_size: config.inpainting_size,
+            color: config.inpaint_color,
+        };
+
+        let mut windowed = false;
+        if config.windowed_inpaint {
+            let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
+                &model_mask,
+                config.inpainting_size
+            ))?;
+            // A page-sized pass is first shrunk to inpainting_size, so compare
+            // the window area against that shrunk page, not the raw page pixels.
+            let scale =
+                (config.inpainting_size as f64 / img.width.max(img.height) as f64).min(1.0);
+            let page_cost = (img.width as f64 * scale) * (img.height as f64 * scale);
+            let sum_area: u64 = windows.iter().map(|w| w.area()).sum();
+            // Windows are only worth it while they stay clearly cheaper than one
+            // page-sized pass; otherwise (or if there are many) fall back to it.
+            if !windows.is_empty()
+                && windows.len() <= 8
+                && (sum_area as f64) <= page_cost * 0.7
+            {
+                windowed = true;
+                info!(
+                    "Windowed inpaint: {} window(s), {} px vs {} px page pass",
+                    windows.len(),
+                    sum_area,
+                    page_cost as u64
+                );
+                for wnd in &windows {
+                    let cw = (wnd.x1 - wnd.x0) as u16;
+                    let ch = (wnd.y1 - wnd.y0) as u16;
+                    // Crop from `base`: the model sees the already-filled easy
+                    // regions as context, never raw lettering.
+                    let mut crop = RawImage {
+                        data: Vec::with_capacity((cw as usize) * (ch as usize) * 3),
+                        width: cw,
+                        height: ch,
+                        channels: 3,
+                    };
+                    let mut cmask: Vec<u8> = Vec::with_capacity((cw as usize) * (ch as usize));
+                    for y in 0..ch as u32 {
+                        let src_row = ((wnd.y0 + y) as usize * img.width as usize + wnd.x0 as usize) * 3;
+                        crop.data
+                            .extend_from_slice(&base.data[src_row..src_row + (cw as usize) * 3]);
+                        let mrow = (wnd.y0 + y) as usize * img.width as usize + wnd.x0 as usize;
+                        cmask.extend_from_slice(&model_mask.data[mrow..mrow + cw as usize]);
+                    }
+                    let res = self
+                        .get_inpainter(config.inpainter)
+                        .inpaint(
+                            &crop,
+                            Mask {
+                                width: cw,
+                                height: ch,
+                                data: cmask.clone(),
+                            },
+                            opts(),
+                            &ip,
+                        )
+                        .await?;
+                    // Keep only the model's pixels under the mask, as LaMa's
+                    // result must never reach past the lettering.
+                    for (i, mp) in cmask.iter().enumerate() {
+                        if *mp > 127 {
+                            let dx = (i as u32 % cw as u32) as usize;
+                            let dy_row = (wnd.y0 + (i as u32 / cw as u32)) as usize;
+                            let dy = (dy_row * img.width as usize + wnd.x0 as usize + dx) * 3;
+                            base.data[dy..dy + 3].copy_from_slice(&res.data[i * 3..i * 3 + 3]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !windowed {
+            if config.windowed_inpaint {
+                info!("Windowed inpaint: windows not cheaper than a page pass, using page pass");
+            }
+            // One page-sized pass; take model pixels only where the mask says so.
+            let inpainted = self
+                .get_inpainter(config.inpainter)
+                .inpaint(&base, model_mask.clone(), opts(), &ip)
+                .await?;
+            for (i, pixel) in base.data.chunks_mut(3).enumerate() {
+                if model_mask.data[i] > 127 {
+                    pixel.copy_from_slice(&inpainted.data[i * 3..i * 3 + 3]);
+                }
+            }
+        }
+
+        Ok((base, mask_))
     }
 }

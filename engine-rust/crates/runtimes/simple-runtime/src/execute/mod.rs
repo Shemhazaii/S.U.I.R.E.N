@@ -7,6 +7,7 @@ mod textline_merge;
 mod tiered_fill;
 mod translator;
 mod upscaler;
+mod windowed_inpaint;
 
 use std::{path::PathBuf, ptr, sync::Arc};
 
