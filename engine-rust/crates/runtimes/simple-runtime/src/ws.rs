@@ -362,6 +362,7 @@ async fn run_render_page(cmd: &Value) {
                 .map(|v| v as f32)
         };
         let opt_hex = |k: &str| opt_str(k).as_deref().and_then(parse_hex_color);
+        let opt_bool = |k: &str| opts.and_then(|o| o.get(k)).and_then(Value::as_bool);
         let fs_opt = opt_f32("font_size").filter(|v| (4.0..=512.0).contains(v));
         let cfg = png::PngRenderConfig {
             manual: true,
@@ -370,6 +371,7 @@ async fn run_render_page(cmd: &Value) {
             bg_color: opt_hex("bg_color"),
             outline_color: opt_hex("outline_color"),
             outline_width: opt_f32("outline_width").filter(|v| *v > 0.0),
+            balanced_wrap: opt_bool("balanced_wrap").unwrap_or(true),
             font_size: fs_opt.unwrap_or(24.0),
             fixed_fontsize: fs_opt.is_some(),
             ..Default::default()
@@ -809,6 +811,7 @@ fn parse_render_opts(cmd: &Value) -> png::PngRenderConfig {
             .map(|v| v as f32)
     };
     let opt_hex = |k: &str| opt_str(k).as_deref().and_then(parse_hex_color);
+    let opt_bool = |k: &str| opts.and_then(|o| o.get(k)).and_then(Value::as_bool);
     let fs_opt = opt_f32("font_size").filter(|v| (4.0..=512.0).contains(v));
     if let Some(f) = opt_str("font_family").filter(|s| !s.is_empty()) {
         info!("render options: family={f} font_size={:?}", fs_opt);
@@ -819,6 +822,7 @@ fn parse_render_opts(cmd: &Value) -> png::PngRenderConfig {
         bg_color: opt_hex("bg_color"),
         outline_color: opt_hex("outline_color"),
         outline_width: opt_f32("outline_width").filter(|v| *v > 0.0),
+        balanced_wrap: opt_bool("balanced_wrap").unwrap_or(true),
         font_size: fs_opt.unwrap_or(24.0),
         fixed_fontsize: fs_opt.is_some(),
         ..Default::default()
