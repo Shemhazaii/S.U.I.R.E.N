@@ -1,0 +1,128 @@
+name: Windows desktop build
+
+# Builds the Windows installer (NSIS .exe) with the full stack bundled:
+# app + translation-service-rs + simple-runtime + ONNX runtime + llama.cpp.
+# Mirrors engine-rust/.github/actions/setup-windows (proven upstream recipe).
+# The produced setup .exe is attached to the GitHub Release for the tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: "llama.cpp release tag to bundle (win-cpu-x64)"
+        default: "b13084"
+        type: string
+      release_tag:
+        description: "Release tag to upload the installer to (empty = artifact only)"
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  ONNXRUNTIME_VERSION: "1.32.0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Init densecrf C++ submodule
+        run: git submodule update --init --depth 1 engine-rust/crates/densecrf/cpp/pydensecrf
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            service-rust
+            engine-rust
+
+      # --- engine native deps (same as engine-rust/.github/actions/setup-windows)
+      - name: Install OpenCV
+        shell: powershell
+        run: choco install opencv -y
+
+      - name: Point the opencv crate at it
+        shell: pwsh
+        run: |
+          choco install visualstudio2019buildtools --package-parameters "--includeRecommended --includeOptional --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64" --no-progress -y
+          $vsPath = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC"
+          $latestVersion = (Get-ChildItem -Path $vsPath | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $dumpbinPath = "$vsPath\$latestVersion\bin\Hostx64\x64"
+          echo $dumpbinPath >> $env:GITHUB_PATH
+          echo "DUMPBIN=$dumpbinPath\dumpbin.exe" >> $env:GITHUB_ENV
+          $files = Get-ChildItem -Path "C:\tools\opencv" -Recurse -Filter "opencv_world*.lib" |
+            Where-Object { $_.Name -notmatch "d\.lib$" }
+          if ($files.Count -eq 0) { Write-Error "No OpenCV release libs found"; exit 1 }
+          $libFile = $files | Sort-Object Name -Descending | Select-Object -First 1
+          echo "OPENCV_LINK_LIBS=$([System.IO.Path]::GetFileNameWithoutExtension($libFile.Name))" >> $env:GITHUB_ENV
+          echo "OPENCV_LINK_PATHS=$($libFile.DirectoryName)" >> $env:GITHUB_ENV
+          echo "OPENCV_INCLUDE_PATHS=C:\tools\opencv\build\include" >> $env:GITHUB_ENV
+          echo "OPENCV_MODULES=core,imgproc,calib3d" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # --- sidecars
+      - name: Build service sidecar
+        working-directory: service-rust
+        run: cargo build --release
+
+      - name: Build engine sidecar
+        working-directory: engine-rust
+        run: cargo build --release -p simple-runtime
+
+      - name: Stage sidecars for Tauri
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force desktop/src-tauri/binaries | Out-Null
+          Copy-Item service-rust/target/release/translation-service-rs.exe `
+            desktop/src-tauri/binaries/translation-service-rs-x86_64-pc-windows-msvc.exe
+          Copy-Item engine-rust/target/release/simple-runtime.exe `
+            desktop/src-tauri/binaries/simple-runtime-x86_64-pc-windows-msvc.exe
+
+      - name: Stage ONNX runtime + llama.cpp (CPU) runtimes
+        shell: pwsh
+        run: |
+          $ortv = "$env:ONNXRUNTIME_VERSION"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ortv/onnxruntime-win-x64-$ortv.zip" -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ort-extract
+          New-Item -ItemType Directory -Force desktop/src-tauri/ort | Out-Null
+          Copy-Item "ort-extract/onnxruntime-win-x64-$ortv/lib/onnxruntime.dll" desktop/src-tauri/ort/
+          $tag = "${{ inputs.llama_tag }}"
+          Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cpu-x64.zip" -OutFile llama.zip
+          Expand-Archive llama.zip -DestinationPath llama-extract
+          New-Item -ItemType Directory -Force desktop/src-tauri/llama | Out-Null
+          Get-ChildItem llama-extract -Recurse -Include *.dll,*.exe |
+            Copy-Item -Destination desktop/src-tauri/llama/ -Force
+
+      # --- app
+      - name: Install web/desktop deps
+        shell: pwsh
+        run: |
+          npm ci --prefix web
+          npm ci --prefix desktop
+
+      - name: Tauri build (NSIS)
+        working-directory: desktop
+        run: npx tauri build
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: suiren-windows-installer
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 30
+
+      - name: Attach to GitHub Release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          gh release upload "${{ inputs.release_tag }}" $exe.FullName --clobber
+          echo "Attached: $($exe.Name)"

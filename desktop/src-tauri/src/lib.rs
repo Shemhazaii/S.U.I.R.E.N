@@ -118,9 +118,13 @@ fn engine_models_ready(engine_root: &Path) -> bool {
 /// Spawn the engine sidecar. Caller must have checked the model gate.
 fn start_engine(app: &AppHandle, engine_root: &Path) {
     // ONNX runtime dylib shipped as a bundled resource
+    #[cfg(windows)]
+    let ort_resource = "ort/onnxruntime.dll";
+    #[cfg(not(windows))]
+    let ort_resource = "ort/libonnxruntime.so.1.32.0";
     let ort = app
         .path()
-        .resolve("ort/libonnxruntime.so.1.32.0", tauri::path::BaseDirectory::Resource)
+        .resolve(ort_resource, tauri::path::BaseDirectory::Resource)
         .unwrap_or_default();
     if !ort.is_file() {
         eprintln!("suiren: ONNX runtime dylib not found next to resources; engine not started");
@@ -185,7 +189,13 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
         .path()
         .resolve("llama", tauri::path::BaseDirectory::Resource)
         .unwrap_or_default();
-    if !llama_dir.join("llama-server").is_file() {
+    // llama.cpp's Windows prebuilt ships llama-server.exe + its DLLs flat in
+    // one dir (the loader picks them up from the exe dir, no PATH needed).
+    #[cfg(windows)]
+    let llama_bin = llama_dir.join("llama-server.exe");
+    #[cfg(not(windows))]
+    let llama_bin = llama_dir.join("llama-server");
+    if !llama_bin.is_file() {
         eprintln!("suiren: bundled llama runtime missing under {}; starting external llama or Strata instead", llama_dir.display());
         return true; // do not keep watching for a GGUF we cannot run
     }
@@ -212,7 +222,7 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
             .unwrap_or_default(),
     );
     let (ngl, fit) = if cpu { ("0", "off") } else { ("99", "on") };
-    let spawned = std::process::Command::new(llama_dir.join("llama-server"))
+    let spawned = std::process::Command::new(&llama_bin)
         .args([
             "-m",
             &gguf.to_string_lossy(),

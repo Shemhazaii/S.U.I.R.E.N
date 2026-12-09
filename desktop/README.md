@@ -133,16 +133,30 @@ sidecars are resolved next to the **executable** (`target/debug/`), not
 
 ## Build (Windows)
 
-Cross-compiling from Linux is possible but fragile; use a Windows host (or
-GitHub Actions `windows-latest`):
+Fully automated in CI: run the **Windows desktop build** workflow
+(`.github/workflows/windows-desktop.yml`, workflow_dispatch) — it builds
+service + engine natively on `windows-latest` (choco OpenCV recipe copied
+from `engine-rust/.github/actions/setup-windows`), stages the Windows
+ONNX runtime (`onnxruntime.dll`, load-dynamic) and a CPU llama.cpp
+prebuilt as bundled resources, and runs `npx tauri build` → NSIS setup
+`.exe`. With `release_tag` set (default `v0.1.0`) the installer is
+attached to that GitHub Release.
 
-1. Install Rust (MSVC), Node LTS, `cargo install tauri-cli --locked`.
-2. Build the service: `cd service-rust && cargo build --release` →
-   copy to `src-tauri/binaries/translation-service-rs-x86_64-pc-windows-msvc.exe`.
-3. `cargo tauri build` → NSIS/MSI bundle. WebView2 ships with Win10/11.
-4. Engine side: the ort crate links `onnxruntime.dll` — ship the Windows
-   onnxruntime 1.32 DLL next to `simple-runtime.exe` and point
-   `ORT_DYLIB_PATH`/PATH at it; llama-server CUDA build is a separate step.
+Notes:
+- `tauri.windows.conf.json` swaps the Linux resource list for
+  `ort/onnxruntime.dll` and the deb/appimage targets for `nsis`.
+- `src-tauri/src/lib.rs` resolves `onnxruntime.dll` / `llama-server.exe`
+  on Windows via `cfg(windows)`.
+- The bundled llama.cpp runtime is the CPU build (works on any machine);
+  NVIDIA users get GPU speed via Strata/BYOK instead.
+- ONNX models + the translator GGUF still download on first run through
+  the setup wizard — the installer itself is model-free.
+- Manual local build (MSVC toolchain, no CI):
+  `choco install opencv`, set `OPENCV_LINK_LIBS/OPENCV_LINK_PATHS/
+  OPENCV_INCLUDE_PATHS/OPENCV_MODULES`, copy the sidecar exes into
+  `src-tauri/binaries/*-x86_64-pc-windows-msvc.exe`, drop
+  `onnxruntime.dll` into `src-tauri/ort/` and llama's win-cpu zip into
+  `src-tauri/llama/`, then `npx tauri build`.
 
 ## Dev
 
