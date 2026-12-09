@@ -29,9 +29,19 @@ pub struct InpainterSettings {
     /// the model entirely.
     #[serde(default = "tiered_cleanup_default")]
     pub tiered_cleanup: bool,
+    /// Run the inpainting model in page-scale windows around the masked regions
+    /// instead of one whole-page resized pass (after Koharu). Windows merge when
+    /// they touch; if they would not be cheaper than a page pass, the page pass
+    /// is used anyway.
+    #[serde(default = "windowed_inpaint_default")]
+    pub windowed_inpaint: bool,
 }
 
 fn tiered_cleanup_default() -> bool {
+    true
+}
+
+fn windowed_inpaint_default() -> bool {
     true
 }
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
@@ -53,6 +63,7 @@ impl Default for InpainterSettings {
             inpaint_color: [255; 3],
             mask: Default::default(),
             tiered_cleanup: true,
+            windowed_inpaint: true,
         }
     }
 }
