@@ -69,6 +69,12 @@ pub fn routes(route: &mut Router) {
                 handlers::render_page,
             )
             .middleware(LimitBody::megabytes(8));
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/inpaint/{page}",
+                handlers::inpaint_page,
+            )
+            .middleware(LimitBody::megabytes(16));
         route.post(
             "/v1/translations/batch/{jobId}/retry/{page}",
             handlers::retry_page,
