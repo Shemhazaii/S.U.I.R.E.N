@@ -66,6 +66,21 @@ jobs:
         with:
           node-version: 22
 
+      # --- runtimes (fetch first: the engine build points ort-sys at the
+      #     official ONNX dir via ORT_LIB_LOCATION; with load-dynamic ort-sys
+      #     then skips its download-binaries path entirely, which is the only
+      #     way copy-dylibs' symlink fallback can't break the build)
+      - name: Fetch ONNX runtime + llama.cpp (CPU)
+        shell: pwsh
+        run: |
+          $ortv = "$env:ONNXRUNTIME_VERSION"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ortv/onnxruntime-win-x64-$ortv.zip" -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ort-extract
+          echo "ORT_LIB_LOCATION=$PWD/ort-extract/onnxruntime-win-x64-$ortv" >> $env:GITHUB_ENV
+          $tag = "${{ inputs.llama_tag }}"
+          Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cpu-x64.zip" -OutFile llama.zip
+          Expand-Archive llama.zip -DestinationPath llama-extract
+
       # --- sidecars
       - name: Build service sidecar
         working-directory: service-rust
@@ -75,7 +90,7 @@ jobs:
         working-directory: engine-rust
         run: cargo build --release -p simple-runtime
 
-      - name: Stage sidecars for Tauri
+      - name: Stage sidecars + runtimes for Tauri
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force desktop/src-tauri/binaries | Out-Null
@@ -83,18 +98,9 @@ jobs:
             desktop/src-tauri/binaries/translation-service-rs-x86_64-pc-windows-msvc.exe
           Copy-Item engine-rust/target/release/simple-runtime.exe `
             desktop/src-tauri/binaries/simple-runtime-x86_64-pc-windows-msvc.exe
-
-      - name: Stage ONNX runtime + llama.cpp (CPU) runtimes
-        shell: pwsh
-        run: |
           $ortv = "$env:ONNXRUNTIME_VERSION"
-          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v$ortv/onnxruntime-win-x64-$ortv.zip" -OutFile ort.zip
-          Expand-Archive ort.zip -DestinationPath ort-extract
           New-Item -ItemType Directory -Force desktop/src-tauri/ort | Out-Null
           Copy-Item "ort-extract/onnxruntime-win-x64-$ortv/lib/onnxruntime.dll" desktop/src-tauri/ort/
-          $tag = "${{ inputs.llama_tag }}"
-          Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cpu-x64.zip" -OutFile llama.zip
-          Expand-Archive llama.zip -DestinationPath llama-extract
           New-Item -ItemType Directory -Force desktop/src-tauri/llama | Out-Null
           Get-ChildItem llama-extract -Recurse -Include *.dll,*.exe |
             Copy-Item -Destination desktop/src-tauri/llama/ -Force
