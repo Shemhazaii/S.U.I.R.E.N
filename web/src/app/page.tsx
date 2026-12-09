@@ -59,6 +59,7 @@ export default function Dashboard() {
   const [trans, setTrans] = useState('custom_openai');
   const [byok, setByok] = useState({ apiBase: '', apiKey: '', model: '' });
   const [font, setFont] = useState('none');
+  const [proofread, setProofread] = useState(false);
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
@@ -171,6 +172,7 @@ export default function Dashboard() {
       }
     }
     if (font && font !== 'none') form.append('fontFamily', font);
+    if (proofread) form.append('proofread', 'true');
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
@@ -381,6 +383,14 @@ export default function Dashboard() {
                   </SelectContent>
                 </Select>
               </div>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={proofread}
+                  onChange={(e) => setProofread(e.target.checked)}
+                />
+                {t('form.proofread')}
+              </label>
             </div>
 
             <div className="flex items-center gap-3">

@@ -43,6 +43,30 @@ pub fn set_page_context(pairs: Vec<(String, String)>) {
     }
 }
 
+const PROOFREAD_SYSTEM: &str = "You are a meticulous manga proofreader.\n\
+You compare each numbered source line with its translation and fix two kinds of mistakes:\n\
+- source OCR errors (missing or extra characters, wrong kana or kanji, merged or split words);\n\
+- translation errors (wrong meaning, omitted words, untranslated fragments, wrong names).\n\
+You keep changes minimal: if a line is already right, you return it unchanged.\
+Never delete words, interjections, stutters or onomatopoeia, never merge or split lines, and never over-polish intentional casual speech: only fix clear mistakes, keep the character's voice.\
+You always keep the exact \"<|number|>\" prefix and the \"||\" separator, and never add notes.";
+
+/// Split one proofread line on the first `||` separator.
+fn split_pair(line: &str) -> Option<(String, String)> {
+    // defensive: tolerate a stray `<|n|>` prefix left by the model
+    static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PREFIX.get_or_init(|| {
+        regex::Regex::new(r"^\s*<\s*\|?\s*\d+\s*\|?\s*>\s*").expect("valid regex")
+    });
+    let line = re.replace(line, "");
+    let (src, trg) = line.split_once("||")?;
+    let (src, trg) = (src.trim(), trg.trim());
+    if src.is_empty() || trg.is_empty() {
+        return None;
+    }
+    Some((src.to_owned(), trg.to_owned()))
+}
+
 /// Per-job overrides (BYOK). Any `None` falls back to the env/default.
 #[derive(Default, Clone)]
 pub struct CustomOpenAiConfig {
@@ -297,6 +321,66 @@ impl CustomOpenAiTranslator {
             lang: Some(*to),
         })
     }
+
+    /// One proofread pass over (source, translation) pairs: the model sees
+    /// `<|n|> source || translation` lines and returns the same shape with
+    /// fixes applied. Lines it mangles or drops keep their original pair.
+    pub async fn proofread_pairs(
+        &self,
+        pairs: &[(String, String)],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(self.lines_per_request) {
+            let numbered = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, (src, trg))| format!("<|{}|> {src} || {trg}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = json!({
+                "model": self.model,
+                "messages": [
+                    { "role": "system", "content": PROOFREAD_SYSTEM },
+                    { "role": "user", "content": numbered },
+                ],
+                "temperature": 0.1,
+                "max_tokens": self.max_tokens,
+                "repeat_penalty": 1.15,
+            });
+            let mut req = self
+                .client
+                .post(format!("{}/chat/completions", self.base_url))
+                .json(&body);
+            if let Some(key) = &self.api_key {
+                req = req.header("Authorization", format!("Bearer {key}"));
+            }
+            let sent = req.send().await.and_then(|r| r.error_for_status());
+            let resp_result = match sent {
+                Ok(r) => r.json::<Value>().await,
+                Err(e) => Err(e),
+            };
+            match resp_result {
+                Ok(resp) => {
+                    let content = resp["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let lines = parse_numbered(content, chunk.len());
+                    for (i, pair) in chunk.iter().enumerate() {
+                        let fixed = lines
+                            .get(i)
+                            .and_then(|l| split_pair(l))
+                            .unwrap_or_else(|| pair.clone());
+                        out.push(fixed);
+                    }
+                }
+                Err(err) => {
+                    warn!("proofread batch failed, keeping originals: {err}");
+                    out.extend(chunk.iter().cloned());
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Split a completion into one translation per expected line.
@@ -307,7 +391,7 @@ fn parse_numbered(content: &str, expected: usize) -> Vec<String> {
     let mut out = vec![String::new(); expected];
     let mut fallback = 0usize;
     for line in content.lines() {
-        let mut line = line.trim();
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
@@ -362,5 +446,50 @@ impl AsyncTranslator for CustomOpenAiTranslator {
         to: &Language,
     ) -> anyhow::Result<TranslationListOutput> {
         self.translate_all(query, to).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pair_basic() {
+        assert_eq!(
+            split_pair("<|1|> hello || halo"),
+            Some(("hello".into(), "halo".into()))
+        );
+    }
+
+    #[test]
+    fn split_pair_keeps_extra_separators_in_translation() {
+        assert_eq!(
+            split_pair("a || b || c"),
+            Some(("a".into(), "b || c".into()))
+        );
+    }
+
+    #[test]
+    fn split_pair_rejects_bad_lines() {
+        assert_eq!(split_pair("no separator here"), None);
+        assert_eq!(split_pair(" || empty source"), None);
+        assert_eq!(split_pair("empty target || "), None);
+    }
+
+    #[test]
+    fn proofread_roundtrip_via_parse_numbered() {
+        let resp = "<|1|> ぼくはヒーロー || I am a hero\n<|2|> mission failed || misi gagal";
+        let lines = parse_numbered(resp, 2);
+        let pairs: Vec<_> = lines.iter().filter_map(|l| split_pair(l)).collect();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], ("ぼくはヒーロー".to_string(), "I am a hero".to_string()));
+    }
+
+    #[test]
+    fn proofread_mangled_line_falls_back_to_original() {
+        let original = ("src".to_string(), "trg".to_string());
+        let mangled = "the model forgot the separator";
+        let fixed = split_pair(mangled).unwrap_or_else(|| original.clone());
+        assert_eq!(fixed, original);
     }
 }

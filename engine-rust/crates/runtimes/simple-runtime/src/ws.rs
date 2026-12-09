@@ -531,7 +531,11 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
                 "target": target
             },
             "filter_lang": [],
-            "pre_dict": null
+            "pre_dict": null,
+            "proofread": cmd
+                .get("proofread")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
         },
         "render": { "renderer": "Png" }
     }))
