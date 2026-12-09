@@ -3,7 +3,8 @@
 **S**hemhazai's **U**nusual **I**dea **R**egarding **E**very **N**onsense
 
 [![release](https://img.shields.io/github/v/release/Shemhazaii/S.U.I.R.E.N?logo=github&label=release)](https://github.com/Shemhazaii/S.U.I.R.E.N/releases/latest)
-![platform](https://img.shields.io/badge/platform-Linux%20x86--64-green?logo=linux)
+[![windows build](https://github.com/Shemhazaii/S.U.I.R.E.N/actions/workflows/windows-desktop.yml/badge.svg)](https://github.com/Shemhazaii/S.U.I.R.E.N/actions/workflows/windows-desktop.yml)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20x86--64-green?logo=linux)
 ![license](https://img.shields.io/badge/license-GPL--3.0-green)
 ![last commit](https://img.shields.io/github/last-commit/Shemhazaii/S.U.I.R.E.N?logo=git)
 [![downloads](https://img.shields.io/github/downloads/Shemhazaii/S.U.I.R.E.N/total?logo=github)](https://github.com/Shemhazaii/S.U.I.R.E.N/releases)
