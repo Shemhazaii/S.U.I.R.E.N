@@ -184,7 +184,23 @@ export default function PageEditor({
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [hidden, setHidden] = useState<Set<number>>(new Set());
+  // live-composite canvas + cached base bitmaps (WYSIWYG editor core)
+  const compositeRef = useRef<HTMLCanvasElement>(null);
+  const bgBmp = useRef<ImageBitmap | null>(null);
+  const transBmp = useRef<ImageBitmap | null>(null);
+  const origBmp = useRef<ImageBitmap | null>(null);
+  const [bmpV, setBmpV] = useState(0);
   const clampZoom = (z: number) => Math.min(3, Math.max(0.1, z));
+
+  async function loadBmp(url: string): Promise<ImageBitmap | null> {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) return null;
+      return await createImageBitmap(await r.blob());
+    } catch {
+      return null;
+    }
+  }
   const [opts, setOpts] = useState<Opts>({
     font: '', // '' = default; values are exact families registered by the engine
     size: 0, // 0 = auto-fit ke kotak
@@ -427,8 +443,9 @@ export default function PageEditor({
         return;
       }
       clearBrush();
-      setImgV(Date.now());
-      // repaint text over the freshly inpainted background
+      setImgV(Date.now()); // refetch background bitmap (engine repainted it)
+      await loadBases();
+      // upload the composite over the freshly inpainted background
       await save();
     } finally {
       setBusy(false);
@@ -463,7 +480,8 @@ export default function PageEditor({
     return { x: (e.clientX - rect.left) / scale, y: (e.clientY - rect.top) / scale };
   }
 
-  async function save() {
+  // engine-quality render (cosmic-text shaping, balanced wrap): secondary path
+  async function saveEngine() {
     setBusy(true);
     setError('');
     const options: Record<string, unknown> = {};
@@ -493,6 +511,7 @@ export default function PageEditor({
       }
       setRendered(Array.isArray(data?.renderedRects) ? data.renderedRects : []);
       setImgV(Date.now());
+      await loadBases();
       setDirty(false);
       onSaved();
     } finally {
@@ -500,67 +519,112 @@ export default function PageEditor({
     }
   }
 
-  // paste-render in the browser: composite preview straight onto the
-  // inpainted background via canvas, then upload — WYSIWYG by construction
-  async function renderBrowser() {
+  // --- WYSIWYG live composite -------------------------------------------
+  // The visible page IS a canvas: inpainted background (or original scan for
+  // the compare toggle) + every visible text block painted with the same
+  // metrics as the preview cards. Edits repaint within ~120ms; Save just
+  // uploads this exact bitmap — what you see is literally what ships.
+  function paintBlocks(ctx: CanvasRenderingContext2D) {
+    for (const [bi, b] of blocks.entries()) {
+      if (hidden.has(bi)) continue;
+      const box = bboxOf(b);
+      const fs = engineFsForBlock(b, opts, box);
+      const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
+      const inset = insetOf(box);
+      const innerW = Math.max(box.w - 2 * inset, 8);
+      const lines = wrapLines(b.text ?? '', fontStr, innerW);
+      const lh = fs * 1.2;
+      const totalH = lines.length * lh;
+      const cx = box.x + box.w / 2;
+      const cy = box.y + box.h / 2;
+      ctx.font = fontStr;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      const fill = opts.fgOn ? opts.fg : '#111111';
+      const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
+      lines.forEach((ln, i) => {
+        if (!ln) return;
+        const y = cy - totalH / 2 + i * lh + lh * 0.78;
+        if (opts.outOn) {
+          ctx.strokeStyle = opts.out;
+          ctx.lineWidth = outW * 2;
+          ctx.lineJoin = 'round';
+          ctx.miterLimit = 2;
+          ctx.strokeText(ln, cx, y);
+        }
+        ctx.fillStyle = fill;
+        ctx.fillText(ln, cx, y);
+      });
+    }
+  }
+
+  function paintComposite() {
+    const cv = compositeRef.current;
+    if (!cv) return;
+    const orig = showOrig ? origBmp.current : null;
+    const base = orig ?? bgBmp.current ?? transBmp.current;
+    if (!base) return;
+    if (cv.width !== base.width || cv.height !== base.height) {
+      cv.width = base.width;
+      cv.height = base.height;
+      setNatural({ w: base.width, h: base.height });
+    }
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(base, 0, 0);
+    if (!orig) paintBlocks(ctx); // original-scan view shows raw art only
+  }
+
+  // debounced repaint after any edit (no deps array: every render re-arms it)
+  useEffect(() => {
+    const t = setTimeout(paintComposite, 120);
+    return () => clearTimeout(t);
+  });
+
+  async function loadBases() {
+    const t = await loadBmp(`${apiUrl}/pages/${encodeURI(resultPath)}?v=${imgV}`);
+    if (t) transBmp.current = t;
+    const bg = await loadBmp(`${apiUrl}/background/${encodeURIComponent(page)}?v=${imgV}`);
+    bgBmp.current = bg;
+    const o = origName ? await loadBmp(`${apiUrl}/originals/${encodeURI(origName)}`) : null;
+    origBmp.current = o;
+    paintComposite();
+  }
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      await loadBases();
+      if (alive) setBmpV((v) => v + 1);
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiUrl, page, resultPath, imgV, origName]);
+
+  // first measurement after base loads: fit-width, never upscale
+  useEffect(() => {
+    if (!natural || zoom) return;
+    const el = scrollRef.current;
+    if (el) setZoom(clampZoom(Math.min(1, (el.clientWidth - 28) / natural.w)));
+  }, [natural, zoom]);
+
+  // Save = upload the live composite (WYSIWYG by construction)
+  async function save() {
     setBusy(true);
     setError('');
     try {
-      if (typeof document !== 'undefined' && document.fonts) {
-        await Promise.all([
-          document.fonts.load(`300 24px "Anime Ace v05"`),
-          document.fonts.load(`400 24px "Comic Shanns"`),
-        ]).catch(() => {});
-      }
-      const bgRes = await fetch(`${apiUrl}/background/${encodeURIComponent(page)}`);
-      if (!bgRes.ok) {
-        setError('Background halaman tidak tersedia: ' + bgRes.status);
+      paintComposite();
+      const cv = compositeRef.current;
+      if (!cv || !cv.width) {
+        setError('Kanvas belum siap — muat ulang halaman');
         return;
       }
-      const bmp = await createImageBitmap(await bgRes.blob());
-      const canvas = document.createElement('canvas');
-      canvas.width = bmp.width;
-      canvas.height = bmp.height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        setError('Canvas tidak tersedia di browser ini');
-        return;
-      }
-      ctx.drawImage(bmp, 0, 0);
-      for (const [bi, b] of blocks.entries()) {
-        if (hidden.has(bi)) continue;
-        const box = bboxOf(b);
-        const fs = engineFsForBlock(b, opts, box);
-        const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
-        const inset = insetOf(box);
-        const innerW = Math.max(box.w - 2 * inset, 8);
-        const lines = wrapLines(b.text ?? '', fontStr, innerW);
-        const lh = fs * 1.2;
-        const totalH = lines.length * lh;
-        const cx = box.x + box.w / 2;
-        const cy = box.y + box.h / 2;
-        ctx.font = fontStr;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'alphabetic';
-        const fill = opts.fgOn ? opts.fg : '#111111';
-        const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
-        lines.forEach((ln, i) => {
-          if (!ln) return;
-          const y = cy - totalH / 2 + i * lh + lh * 0.78;
-          if (opts.outOn) {
-            ctx.strokeStyle = opts.out;
-            ctx.lineWidth = outW * 2;
-            ctx.lineJoin = 'round';
-            ctx.miterLimit = 2;
-            ctx.strokeText(ln, cx, y);
-          }
-          ctx.fillStyle = fill;
-          ctx.fillText(ln, cx, y);
-        });
-      }
-      const out = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
+      const out = await new Promise<Blob | null>((res) => cv.toBlob(res, 'image/png'));
       if (!out) {
-        setError('Gagal membuat PNG dari canvas');
+        setError('Gagal membuat PNG dari kanvas');
         return;
       }
       const res = await fetch(`${apiUrl}/translated/${encodeURIComponent(page)}`, {
@@ -573,12 +637,23 @@ export default function PageEditor({
         setError('Simpan gagal: ' + (data?.error || res.status));
         return;
       }
+      // persist the block JSON too — otherwise reopening the editor would
+      // show pre-edit text (bitmap upload alone is not enough)
+      const bres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(blocks),
+      });
+      if (!bres.ok) {
+        const data = await bres.json().catch(() => null);
+        setError('Teks tersimpan, tapi blocks gagal: ' + (data?.error || bres.status));
+      }
+      transBmp.current = await createImageBitmap(out);
       setRendered([]);
-      setImgV(Date.now());
       setDirty(false);
       onSaved();
     } catch (e) {
-      setError('Render browser gagal: ' + String(e));
+      setError('Simpan gagal: ' + String(e));
     } finally {
       setBusy(false);
     }
@@ -640,12 +715,13 @@ export default function PageEditor({
           <div className="ml-auto flex gap-1.5">
             <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
             <Button size="sm" variant="outline" onClick={load}>Reset</Button>
-            <Button size="sm" variant="secondary" onClick={renderBrowser} disabled={busy}
-              title="composite preview langsung di browser (canvas), lalu simpan hasil — WYSIWYG 100% dengan preview">
-              Render di browser
+            <Button size="sm" variant="secondary" onClick={saveEngine} disabled={busy}
+              title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview">
+              Render engine
             </Button>
-            <Button size="sm" onClick={save} disabled={busy}>
-              {busy ? 'merender…' : 'Simpan & render'}
+            <Button size="sm" onClick={save} disabled={busy}
+              title="unggah tampilan kanvas apa adanya (WYSIWYG) — tanpa render ulang">
+              {busy ? 'menyimpan…' : 'Simpan'}
             </Button>
           </div>
         </div>
@@ -712,25 +788,13 @@ export default function PageEditor({
           className="relative select-none touch-none"
           style={natural ? { width: `${Math.round(natural.w * (zoom || 1))}px` } : { width: '100%' }}
         >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={showOrig && origName
-              ? `${apiUrl}/originals/${encodeURI(origName)}?v=${imgV}`
-              : `${apiUrl}/pages/${encodeURI(resultPath)}?v=${imgV}`}
-            alt={page}
-            className="w-full rounded border"
-            draggable={false}
-            onLoad={(e) => {
-              const w = e.currentTarget.naturalWidth;
-              const h = e.currentTarget.naturalHeight;
-              setNatural({ w, h });
-              // first measurement: default to fit-width (never upscale past 100%)
-              setZoom((z) => {
-                if (z) return z;
-                const el = scrollRef.current;
-                return el ? clampZoom(Math.min(1, (el.clientWidth - 28) / w)) : 0;
-              });
-            }}
+          {/* live WYSIWYG composite: background/inpainted base + text blocks;
+              the displayed bitmap IS what Save uploads */}
+          <canvas
+            ref={compositeRef}
+            data-bmpv={bmpV}
+            className="w-full rounded border block bg-neutral-200 dark:bg-neutral-800"
+            title={`${natural ? natural.w + ' × ' + natural.h + ' px' : ''}`}
           />
           {natural && (
             <canvas
