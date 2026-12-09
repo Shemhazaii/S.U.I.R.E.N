@@ -147,16 +147,31 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
             }
         }
     }
-    let spawned = std::process::Command::new(sidecar_bin("simple-runtime"))
-        .args(["ws", "--port", "30790"])
+    // ONNX models + native DLLs are loaded via absolute paths / PATH below
+    let mut cmd = std::process::Command::new(sidecar_bin("simple-runtime"));
+    cmd.args(["ws", "--port", "30790"])
         .current_dir(engine_root)
         .env("ENGINE_ROOT", engine_root)
         .env("ENGINE_EP", "cpu")
         .env("ORT_DYLIB_PATH", &ort)
         .env("LD_LIBRARY_PATH", &ort_dir)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
-        .env("RUST_LOG", "info")
-        .spawn();
+        .env("RUST_LOG", "info");
+    // Windows: the engine's load-time DLL deps (opencv_world, ctranslate2,
+    // MSVC redist) ship as the `bin/` resource dir — put it on the child's
+    // PATH. (Linux links OpenCV against system libs; no such dir exists.)
+    #[cfg(windows)]
+    {
+        let bin_dir = app
+            .path()
+            .resolve("bin", tauri::path::BaseDirectory::Resource)
+            .unwrap_or_default();
+        if bin_dir.is_dir() {
+            let path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{};{}", bin_dir.display(), path));
+        }
+    }
+    let spawned = cmd.spawn();
     match spawned {
         Ok(child) => {
             *app.state::<Engine>().0.lock().unwrap() = Some(child);

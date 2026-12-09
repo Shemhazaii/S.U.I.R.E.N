@@ -39,12 +39,11 @@ jobs:
             service-rust
             engine-rust
 
-      # --- engine native deps (same as engine-rust/.github/actions/setup-windows)
-      - name: Install OpenCV
-        shell: powershell
-        run: choco install opencv -y
-
-      - name: Point the opencv crate at it
+      # OpenCV must match the dev box (5.x API: opencv::geometry,
+      # AlgorithmHint on warp_perspective) — choco is stuck at 4.13, so use
+      # the official prebuilt SFX. dumpbin trick copied from upstream
+      # engine-rust/.github/actions/setup-windows.
+      - name: Install OpenCV 5.1.0 + dumpbin
         shell: pwsh
         run: |
           choco install visualstudio2019buildtools --package-parameters "--includeRecommended --includeOptional --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64" --no-progress -y
@@ -53,14 +52,17 @@ jobs:
           $dumpbinPath = "$vsPath\$latestVersion\bin\Hostx64\x64"
           echo $dumpbinPath >> $env:GITHUB_PATH
           echo "DUMPBIN=$dumpbinPath\dumpbin.exe" >> $env:GITHUB_ENV
-          $files = Get-ChildItem -Path "C:\tools\opencv" -Recurse -Filter "opencv_world*.lib" |
+          $v = "5.1.0"
+          Invoke-WebRequest -Uri "https://github.com/opencv/opencv/releases/download/$v/opencv-$v-windows.exe" -OutFile opencv-sfx.exe
+          Start-Process -FilePath "$PWD\opencv-sfx.exe" -ArgumentList "-o$PWD\opencv-extract", "-y" -Wait
+          $files = Get-ChildItem -Path "opencv-extract" -Recurse -Filter "opencv_world*.lib" |
             Where-Object { $_.Name -notmatch "d\.lib$" }
           if ($files.Count -eq 0) { Write-Error "No OpenCV release libs found"; exit 1 }
           $libFile = $files | Sort-Object Name -Descending | Select-Object -First 1
           echo "OPENCV_LINK_LIBS=$([System.IO.Path]::GetFileNameWithoutExtension($libFile.Name))" >> $env:GITHUB_ENV
           echo "OPENCV_LINK_PATHS=$($libFile.DirectoryName)" >> $env:GITHUB_ENV
-          echo "OPENCV_INCLUDE_PATHS=C:\tools\opencv\build\include" >> $env:GITHUB_ENV
-          echo "OPENCV_MODULES=core,imgproc,calib3d" >> $env:GITHUB_ENV
+          echo "OPENCV_INCLUDE_PATHS=$PWD\opencv-extract\opencv\build\include" >> $env:GITHUB_ENV
+          echo "OPENCV_MODULES=core,imgproc,calib3d,geometry" >> $env:GITHUB_ENV
 
       - uses: actions/setup-node@v4
         with:
@@ -89,6 +91,29 @@ jobs:
       - name: Build engine sidecar
         working-directory: engine-rust
         run: cargo build --release -p simple-runtime
+
+      # Runtime DLL deps of simple-runtime.exe (opencv_world, ctranslate2,
+      # MSVC redist, ...) → bundled resource dir `bin/`, which the app puts
+      # on the engine's PATH (see lib.rs start_engine). Same dependency scan
+      # upstream CI does with dumpbin.
+      - name: Collect engine runtime DLLs
+        shell: bash
+        run: |
+          mkdir -p desktop/src-tauri/bin
+          "$DUMPBIN" //DEPENDENTS engine-rust/target/release/simple-runtime.exe |
+            tr -d '\r' | grep -iE '\.dll$' | while read -r dll; do
+              found=""
+              for dir in engine-rust/target/release engine-rust/target/release/deps \
+                         opencv-extract ort-extract llama-extract /c/Windows/System32; do
+                hit=$(find "$dir" -iname "$dll" -print -quit 2>/dev/null)
+                if [ -n "$hit" ]; then found="$hit"; break; fi
+              done
+              if [ -n "$found" ]; then
+                cp -uL "$found" desktop/src-tauri/bin/ && echo "bundled: $dll"
+              else
+                echo "not found (assumed system): $dll"
+              fi
+            done
 
       - name: Stage sidecars + runtimes for Tauri
         shell: pwsh

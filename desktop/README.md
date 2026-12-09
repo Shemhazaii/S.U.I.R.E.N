@@ -144,19 +144,29 @@ attached to that GitHub Release.
 
 Notes:
 - `tauri.windows.conf.json` swaps the Linux resource list for
-  `ort/onnxruntime.dll` and the deb/appimage targets for `nsis`.
+  `ort/onnxruntime.dll`, the DLL dir `bin/`, and the deb/appimage targets
+  for `nsis`.
+- OpenCV is pinned to the official **5.1.0** Windows prebuilt (GitHub
+  release SFX), not choco (stuck at 4.13): the engine code uses the 5.x
+  API (`opencv::geometry`, `AlgorithmHint` on `warp_perspective`) — same
+  version the Linux dev box links.
+- After the engine links, CI scans its imports with `dumpbin //DEPENDENTS`
+  and bundles every non-system DLL found (opencv_world, ctranslate2,
+  MSVC redist) as the `bin/` resource; `start_engine` prepends that dir
+  to the engine child's PATH.
 - `src-tauri/src/lib.rs` resolves `onnxruntime.dll` / `llama-server.exe`
   on Windows via `cfg(windows)`.
 - The bundled llama.cpp runtime is the CPU build (works on any machine);
   NVIDIA users get GPU speed via Strata/BYOK instead.
 - ONNX models + the translator GGUF still download on first run through
   the setup wizard — the installer itself is model-free.
-- Manual local build (MSVC toolchain, no CI):
-  `choco install opencv`, set `OPENCV_LINK_LIBS/OPENCV_LINK_PATHS/
-  OPENCV_INCLUDE_PATHS/OPENCV_MODULES`, copy the sidecar exes into
-  `src-tauri/binaries/*-x86_64-pc-windows-msvc.exe`, drop
-  `onnxruntime.dll` into `src-tauri/ort/` and llama's win-cpu zip into
-  `src-tauri/llama/`, then `npx tauri build`.
+- Manual local build (MSVC toolchain, no CI): download the OpenCV 5.1.0
+  Windows prebuilt from opencv GitHub releases, set `OPENCV_LINK_LIBS/
+  OPENCV_LINK_PATHS/OPENCV_INCLUDE_PATHS/OPENCV_MODULES`, copy the sidecar
+  exes into `src-tauri/binaries/*-x86_64-pc-windows-msvc.exe`, drop
+  `onnxruntime.dll` into `src-tauri/ort/`, llama's win-cpu zip into
+  `src-tauri/llama/` and the engine's DLL deps (dumpbin //DEPENDENTS) into
+  `src-tauri/bin/`, then `npx tauri build`.
 
 ## Dev
 
