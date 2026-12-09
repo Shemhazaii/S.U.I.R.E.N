@@ -54,6 +54,7 @@ else
   fi
   if [ -x "$BIN" ]; then
     echo "starting translation-service-rs (:8083)…"
+    SERVER_PORT=8083 \
     TRANSLATION_STORAGE_ROOT="$STORAGE" \
     SUIREN_WS_URL="$WS_URL" \
     SUIREN_MODEL_SEARCH_DIRS="$HOME/Projects/suiren/models/translation" \
