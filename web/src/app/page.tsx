@@ -13,6 +13,7 @@ import {
   Loader2,
   Send,
   Sparkles,
+  ScanText,
   Type,
   UploadCloud,
   XCircle,
@@ -64,6 +65,7 @@ export default function Dashboard() {
     setFont(loadFontDefault());
   }, []);
   const [proofread, setProofread] = useState(false);
+  const [ocr, setOcr] = useState('auto');
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
@@ -184,6 +186,7 @@ export default function Dashboard() {
     }
     if (font && font !== 'none') form.append('fontFamily', font);
     if (proofread) form.append('proofread', 'true');
+    if (ocr !== 'auto') form.append('ocr', ocr);
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
@@ -392,6 +395,17 @@ export default function Dashboard() {
                         <span style={f.css ? { fontFamily: f.css } : undefined}>{f.label ?? t(f.key!)}</span>
                       </SelectItem>
                     ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="flex items-center gap-1.5"><ScanText className="size-3.5 text-muted-foreground" /> {t("form.ocr")}</Label>
+                <Select value={ocr} onValueChange={setOcr}>
+                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">{t('form.ocr.auto')}</SelectItem>
+                    <SelectItem value="mangaocr">{t('form.ocr.manga')}</SelectItem>
+                    <SelectItem value="tesseract">{t('form.ocr.tesseract')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
