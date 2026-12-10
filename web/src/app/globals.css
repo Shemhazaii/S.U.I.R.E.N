@@ -292,6 +292,41 @@ html {
   scrollbar-color: oklch(0.35 0.03 262) oklch(0.15 0.02 262);
 }
 
+/* Slim, theme-tinted scrollbars (WebKitGTK ignores scrollbar-color in older
+   builds, so paint the webkit pseudo-elements from a per-theme var too). */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb, oklch(0.45 0.03 262 / 55%));
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+html {
+  --scroll-thumb: oklch(0.45 0.03 262 / 55%);
+}
+html[data-theme="day"] {
+  --scroll-thumb: oklch(0.62 0.02 80 / 60%);
+}
+html[data-theme="glassy"] {
+  --scroll-thumb: rgba(225, 245, 255, 0.28);
+  scrollbar-color: rgba(225, 245, 255, 0.35) transparent;
+}
+html[data-theme="cute"] {
+  --scroll-thumb: oklch(0.75 0.09 350 / 60%);
+}
+html[data-theme="synth"] {
+  --scroll-thumb: oklch(0.5 0.15 315 / 65%);
+}
+
 @layer base {
   * {
     border-color: var(--border);
