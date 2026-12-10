@@ -1258,7 +1258,7 @@ export default function PageEditor({
               <select
                 value={opts.font}
                 onChange={(e) => updateOpts({ ...opts, font: e.target.value })}
-                className="flex-1 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                className="flex-1 border rounded px-1 py-0.5 bg-white"
               >
                 <option value="">Default</option>
                 <option value="Anime Ace v05">Manga (Anime Ace)</option>
@@ -1271,7 +1271,7 @@ export default function PageEditor({
                 type="number" min={0} max={200} placeholder="auto"
                 value={opts.size || ''}
                 onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
-                className="w-16 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                className="w-16 border rounded px-1 py-0.5 bg-white"
                 title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
               />
             </label>
@@ -1302,7 +1302,7 @@ export default function PageEditor({
                 type="number" min={0} max={20} placeholder="auto"
                 value={opts.outW || ''}
                 onChange={(e) => updateOpts({ ...opts, outW: Number(e.target.value) || 0 })}
-                className="w-12 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                className="w-12 border rounded px-1 py-0.5 bg-white"
                 title="lebar outline px (kosong = otomatis)"
               />
             </label>
@@ -1335,7 +1335,7 @@ export default function PageEditor({
                   <select
                     value={typeof b.family === 'string' ? b.family : ''}
                     onChange={(e) => st({ family: e.target.value || null })}
-                    className="flex-1 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    className="flex-1 border rounded px-1 py-0.5 bg-white"
                   >
                     <option value="">Ikut global</option>
                     <option value="Anime Ace v05">Manga (Anime Ace)</option>
@@ -1362,7 +1362,7 @@ export default function PageEditor({
                   <select
                     value={alignOf(b)}
                     onChange={(e) => st({ align: e.target.value })}
-                    className="border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    className="border rounded px-1 py-0.5 bg-white"
                     title="perataan baris teks"
                   >
                     <option value="left">Kiri</option>
@@ -1392,7 +1392,7 @@ export default function PageEditor({
                     type="number" min={0} max={200} placeholder="auto"
                     value={b.fixed_size ?? ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ fixed_size: v > 0 ? v : null }); }}
-                    className="w-12 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    className="w-12 border rounded px-1 py-0.5 bg-white"
                     title="ukuran px tetap untuk blok ini (kosong = auto-fit)"
                   />
                   <span className="text-neutral-500">Regang</span>
@@ -1400,7 +1400,7 @@ export default function PageEditor({
                     type="number" step={0.5} placeholder="0"
                     value={typeof b.letter_spacing === 'number' ? b.letter_spacing : ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ letter_spacing: Number.isFinite(v) && v !== 0 ? v : null }); }}
-                    className="w-11 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    className="w-11 border rounded px-1 py-0.5 bg-white"
                     title="jarak antar huruf (px)"
                   />
                   <span className="text-neutral-500">Baris</span>
@@ -1408,7 +1408,7 @@ export default function PageEditor({
                     type="number" step={0.05} min={0} placeholder="1.2"
                     value={typeof b.line_height === 'number' ? b.line_height : ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ line_height: v > 0 ? v : null }); }}
-                    className="w-11 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    className="w-11 border rounded px-1 py-0.5 bg-white"
                     title="tinggi baris (rasio thd ukuran font)"
                   />
                 </div>
@@ -1715,7 +1715,7 @@ function BlockBox({
             clicked text; flips below the block when there is no room on top */}
         {selected && (
           <div
-            className="absolute flex items-center gap-1 px-1.5 py-1 rounded-md border border-rose-400 bg-white/95 dark:bg-neutral-900/95 shadow-lg text-[10px] whitespace-nowrap pointer-events-auto"
+            className="absolute flex items-center gap-1 px-1.5 py-1 rounded-md border border-rose-400 bg-white/95 shadow-lg text-[10px] text-neutral-900 whitespace-nowrap pointer-events-auto"
             style={top > 44 ? { bottom: '100%', marginBottom: 10, left: 0, zIndex: 6 } : { top: '100%', marginTop: 26, left: 0, zIndex: 6 }}
             onPointerDown={(e) => e.stopPropagation()}
           >

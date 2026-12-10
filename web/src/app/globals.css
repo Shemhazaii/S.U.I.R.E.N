@@ -105,6 +105,15 @@ html {
   * {
     border-color: var(--border);
   }
+  /* Tauri's webview (older WebKitGTK) does not support :is(.dark *), so the
+     dark: variant is dead there while native form controls still paint light.
+     Force legible pairings on inputs/selects; text-* utilities still win. */
+  select,
+  input:not([type="checkbox"]):not([type="color"]):not([type="file"]):not([type="range"]) {
+    color-scheme: light;
+    color: #171717;
+    background-color: #ffffff;
+  }
   body {
     background-color: var(--background);
     color: var(--foreground);
