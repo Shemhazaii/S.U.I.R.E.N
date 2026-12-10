@@ -314,7 +314,7 @@ impl Suiren {
                 let failed = self.registry.fail(job_id, &format!("Suiren translation error: {detail}"));
                 warn!("engine reported error: job={job_id} failed={failed} {detail}");
             }
-            "manga_render_result" | "inpaint_region_done" | "bubbles_done" => {
+            "manga_render_result" | "inpaint_region_done" | "bubbles_done" | "ocr_region_done" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(tx) = self
                     .render_waiters
@@ -325,7 +325,7 @@ impl Suiren {
                     let _ = tx.send(msg.clone());
                 }
             }
-            "manga_render_error" | "inpaint_region_error" | "bubbles_error" => {
+            "manga_render_error" | "inpaint_region_error" | "bubbles_error" | "ocr_region_error" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 let err = msg.get("error").and_then(|v| v.as_str()).unwrap_or("engine render failed");
                 if let Some(tx) = self

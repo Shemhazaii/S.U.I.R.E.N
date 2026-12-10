@@ -488,6 +488,169 @@ async fn run_extract_bubbles(cmd: &Value) {
 /// Manual brush inpainting (editor): the client paints a mask over the
 /// inpainted background; the model repaints just those pixels and the
 /// background artifact is replaced in place (after Koharu's canvas cleanup).
+// Region re-OCR: user marquee-selects an area on the ORIGINAL scan in the
+// editor; we crop that rect out of the page's original image, run the same
+// detector -> OCR -> merge -> translator chain on the crop, and emit the
+// source lines + their translations so the editor can show them and/or insert
+// them as text layers. Catches bubbles the full-page pass missed (SFX-heavy
+// pages, small balloons) without re-rendering the whole page.
+async fn run_ocr_region(models: &mut Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let bad = |e: String| {
+        emit(&json!({
+            "type": "ocr_region_error", "job_id": job_id, "page": page, "error": e,
+        }));
+        emit_status_idle();
+    };
+    if job_id.is_empty() || !page_ok {
+        bad("bad job_id or page name".into());
+        return;
+    }
+    let rect: [f64; 4] = match cmd.get("rect").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        Some(r) => r,
+        None => {
+            bad("missing rect [x,y,w,h]".into());
+            return;
+        }
+    };
+    info!("ocr_region job start: {job_id} page={page} rect={rect:?}");
+    emit_status_busy(&job_id, "ocr_region", &page, "ocr");
+
+    let result: Result<Vec<Value>, String> = async {
+        // Locate the ORIGINAL scan for this page (never the inpainted result).
+        let stem = page.split('.').next().unwrap_or(page.as_str());
+        let results_root = root().join("files").join("results").join(&job_id);
+        let mut candidates = vec![
+            results_root.join("translated").join("originals").join(format!("{stem}.png")),
+            results_root.join("originals").join(format!("{stem}.png")),
+            results_root.join("translated").join("extracted").join(&page),
+            results_root.join("extracted").join(&page),
+        ];
+        let up = root().join("files").join("uploads").join(&job_id);
+        for ext in ["webp", "png", "jpg", "jpeg"] {
+            candidates.push(up.join(format!("input.{ext}")));
+            candidates.push(up.join("extracted").join(&page));
+        }
+        let src = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            format!("no original scan found for page {page} (job {job_id})")
+        })?;
+
+        let full = image::open(&src).map_err(|e| format!("open original: {e}"))?;
+        let (fw, fh) = (full.width() as f64, full.height() as f64);
+        let (mut x, mut y, mut w, mut h) = (rect[0], rect[1], rect[2], rect[3]);
+        if w < 8.0 || h < 8.0 {
+            return Err("selection too small".into());
+        }
+        x = x.clamp(0.0, fw - 8.0);
+        y = y.clamp(0.0, fh - 8.0);
+        w = w.min(fw - x);
+        h = h.min(fh - y);
+        let crop = full.crop_imm(x as u32, y as u32, w as u32, h as u32);
+
+        let settings = build_settings(cmd)?;
+        let ip: crate::execute::ImageProcessor =
+            std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+        let (img, _alpha) = interface_image::RawImage::rgba(crop);
+
+        apply_custom_openai(models, cmd).await?;
+
+        let (areas, _mask) = models
+            .run_detector(&img, &settings.detector, &ip)
+            .await
+            .map_err(|e| format!("detect: {e}"))?;
+        if areas.is_empty() {
+            return Ok(vec![]);
+        }
+        let areas: Vec<std::sync::Arc<parking_lot::Mutex<_>>> =
+            areas.into_iter().map(|a| std::sync::Arc::new(parking_lot::Mutex::new(a))).collect();
+        let textlines = models
+            .run_ocr(&img, &areas, &settings.ocr, &None, &ip)
+            .await
+            .map_err(|e| format!("ocr: {e}"))?;
+        if textlines.is_empty() {
+            return Ok(vec![]);
+        }
+        let blocks = models
+            .run_textline_merge(
+                &textlines,
+                img.width,
+                img.height,
+                &settings.ocr,
+                &settings.translator,
+            )
+            .map_err(|e| format!("merge: {e}"))?;
+        if blocks.is_empty() {
+            return Ok(vec![]);
+        }
+        let blocks = models
+            .run_pre_dict(blocks, &settings.translator)
+            .map_err(|e| format!("pre_dict: {e}"))?;
+        let blocks = models
+            .run_translators(blocks, &settings.translator)
+            .await
+            .map_err(|e| format!("translate: {e}"))?;
+        let blocks = models
+            .run_post_dict(blocks, &settings.translator)
+            .map_err(|e| format!("post_dict: {e}"))?;
+
+        let target = cmd
+            .get("target_lang")
+            .and_then(|v| v.as_str())
+            .unwrap_or("en")
+            .to_lowercase();
+        let ox = x as f64;
+        let oy = y as f64;
+        let lines = blocks
+            .iter()
+            .map(|b| {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                for quad in &b.lines {
+                    for p in quad {
+                        x0 = x0.min(p.x as f64);
+                        y0 = y0.min(p.y as f64);
+                        x1 = x1.max(p.x as f64);
+                        y1 = y1.max(p.y as f64);
+                    }
+                }
+                let trans = b
+                    .translations
+                    .get(&target)
+                    .cloned()
+                    .or_else(|| b.translations.values().next().cloned())
+                    .unwrap_or_default();
+                json!({
+                    "x": (x0 + ox).max(0.0), "y": (y0 + oy).max(0.0),
+                    "w": (x1 - x0).max(1.0), "h": (y1 - y0).max(1.0),
+                    "src": b.text, "trans": trans,
+                })
+            })
+            .collect();
+        Ok(lines)
+    }
+    .await;
+
+    match result {
+        Ok(lines) => {
+            info!("ocr_region done: {job_id} page={page}: {} line(s)", lines.len());
+            emit(&json!({
+                "type": "ocr_region_done", "job_id": job_id, "page": page, "lines": lines,
+            }));
+        }
+        Err(e) => {
+            warn!("ocr_region failed: {job_id} page={page}: {e}");
+            emit(&json!({
+                "type": "ocr_region_error", "job_id": job_id, "page": page, "error": e,
+            }));
+        }
+    }
+    emit_status_idle();
+}
+
 async fn run_inpaint_region(models: &Models, cmd: &Value) {
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
     let page = cmd["page"].as_str().unwrap_or("").to_string();
@@ -1085,6 +1248,7 @@ enum Job {
     Render(Value),
     InpaintRegion(Value),
     Bubbles(Value),
+    OcrRegion(Value),
 }
 
 async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
@@ -1188,6 +1352,9 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         "extract_bubbles" => {
             let _ = job_tx.send(Job::Bubbles(msg.clone()));
         }
+        "ocr_region" => {
+            let _ = job_tx.send(Job::OcrRegion(msg.clone()));
+        }
         other => {
             info!("ignoring command: {other}");
         }
@@ -1252,6 +1419,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::Render(cmd) => run_render_page(&cmd).await,
                 Job::InpaintRegion(cmd) => run_inpaint_region(&models, &cmd).await,
                 Job::Bubbles(cmd) => run_extract_bubbles(&cmd).await,
+                Job::OcrRegion(cmd) => run_ocr_region(&mut models, &cmd).await,
             }
         }
     });
