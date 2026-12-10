@@ -53,3 +53,24 @@ export async function onNativeOpen(cb: () => void): Promise<() => void> {
   const unlisten = await listen('native:open-file', () => cb());
   return unlisten;
 }
+
+/** Fires when a file is dropped onto the window. WebKitGTK never fills
+ *  dataTransfer.files for OS-level drags, so we use Tauri's own drag-drop
+ *  events (dragDropEnabled must stay TRUE) and read the path via the asset
+ *  protocol — same trick as pickNativeFile. */
+export async function onNativeDrop(cb: (f: File) => void): Promise<() => void> {
+  const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+  const { convertFileSrc } = await import('@tauri-apps/api/core');
+  return getCurrentWebview().onDragDropEvent((e) => {
+    const p = e.payload;
+    if (p.type !== 'drop' || p.paths.length === 0) return;
+    const path = p.paths[0];
+    void fetch(convertFileSrc(path))
+      .then((r) => r.blob())
+      .then((blob) => {
+        const name = path.split(/[\\/]/).pop() || 'file';
+        cb(new File([blob], name, { type: blob.type }));
+      })
+      .catch(() => undefined);
+  });
+}

@@ -41,7 +41,6 @@ export default function JobDetailClient() {
   const [kind, setKind] = useState<'batch' | 'single'>('batch');
   const [status, setStatus] = useState<Status | null>(null);
   const [pages, setPages] = useState<Page[]>([]);
-  const [singleResult, setSingleResult] = useState<string | null>(null);
   const [editing, setEditing] = useState<Page | null>(null);
   // once the user closes the editor we stop auto-reopening it and show the
   // summary card instead
@@ -77,45 +76,78 @@ export default function JobDetailClient() {
     );
     if (st.ok) setStatus(await st.json());
 
-    if (k === 'batch') {
-      const [pRes, oRes] = await Promise.all([
-        fetch(apiUrl(`/translations/batch/${id}/pages`)),
-        fetch(apiUrl(`/translations/batch/${id}/originals`)),
-      ]);
-      const pdata = pRes.ok ? await pRes.json() : { pages: [] };
-      const odata = oRes.ok ? await oRes.json() : { originals: [] };
-      // canonical key = filename stem (original "1.webp" matches result "translated/1.png")
-      const origByStem = new Map<string, PageEntry>();
-      for (const o of odata.originals || []) origByStem.set(stem(baseName(o.name)), o);
-      const resultByStem = new Map<string, PageEntry>();
-      for (const p of pdata.pages || []) {
-        // ONLY direct translated/<stem>.png entries — the pages listing also
-        // contains translated/backgrounds/, translated/blocks/ and
-        // translated/originals/, which must never masquerade as the result
-        // image (that used to make the UI show the untranslated original).
-        const parts = p.name.split('/');
-        if (parts.length !== 2 || parts[0] !== 'translated') continue;
+    // single-image jobs share the batch editor routes: their results sit at
+    // the results root instead of under translated/, so accept both shapes
+    const [pRes, oRes] = await Promise.all([
+      fetch(apiUrl(`/translations/batch/${id}/pages`)),
+      fetch(apiUrl(`/translations/batch/${id}/originals`)),
+    ]);
+    const pdata = pRes.ok ? await pRes.json() : { pages: [] };
+    const odata = oRes.ok ? await oRes.json() : { originals: [] };
+    // canonical key = filename stem (original "1.webp" matches result "translated/1.png")
+    const origByStem = new Map<string, PageEntry>();
+    for (const o of odata.originals || []) origByStem.set(stem(baseName(o.name)), o);
+    const resultByStem = new Map<string, PageEntry>();
+    // ONLY translated/<stem>.png entries (batch) or originals/<stem>.<ext>
+    // (single-image layout) — the pages listing also contains
+    // translated/backgrounds/, translated/blocks/ and translated/originals/,
+    // which must never masquerade as the result image.
+    const rootEntries: PageEntry[] = [];
+    for (const p of pdata.pages || []) {
+      const parts = p.name.split('/');
+      if (parts.length === 2 && parts[0] === 'translated') {
         resultByStem.set(stem(parts[1]), p);
+      } else if (parts.length === 2 && parts[0] === 'originals') {
+        if (!origByStem.has(stem(parts[1]))) origByStem.set(stem(parts[1]), p);
+      } else if (parts.length === 1) {
+        rootEntries.push(p);
       }
-
-      const stems = new Set<string>([...origByStem.keys(), ...resultByStem.keys()]);
-
-      setPages(
-        [...stems]
-          .sort((a, b) => {
-            const na = parseInt(a, 10), nb = parseInt(b, 10);
-            if (!isNaN(na) && !isNaN(nb) && na !== nb) return na - nb;
-            return a.localeCompare(b);
-          })
-          .map((key) => ({
-            key,
-            original: origByStem.get(key) || null,
-            result: resultByStem.get(key) || null,
-          }))
-      );
-    } else {
-      setSingleResult(apiUrl(`/translations/${id}/result`));
     }
+    // single-image jobs keep everything flat at the results root:
+    //   translated.png  = result written at completion
+    //   input.png       = source copy, OVERWRITTEN by the fresh render
+    // so the true result for the sole page is whichever of those two was
+    // modified last; originals always live under originals/.
+    const singleStems = new Set<string>();
+    for (const p of rootEntries) {
+      const s = stem(p.name);
+      if (s === 'translated' || s === 'input') singleStems.add(s);
+    }
+    if (singleStems.size > 0) {
+      const target = [...origByStem.keys()][0] ?? 'page-1';
+      if (!origByStem.has(target)) {
+        const inp = rootEntries.find((p) => stem(p.name) === 'input');
+        if (inp) origByStem.set(target, inp);
+      }
+      let newest: PageEntry | null = null;
+      for (const p of rootEntries) {
+        const s = stem(p.name);
+        if (s !== 'translated' && s !== 'input') continue;
+        if (!newest || p.modifiedAt > newest.modifiedAt) newest = p;
+      }
+      if (newest) resultByStem.set(target, newest);
+    }
+    for (const p of rootEntries) {
+      const s = stem(p.name);
+      if (s === 'translated' || s === 'input') continue;
+      if (!resultByStem.has(s)) resultByStem.set(s, p);
+    }
+
+    const stems = new Set<string>([...origByStem.keys(), ...resultByStem.keys()]);
+
+    setPages(
+      [...stems]
+        .sort((a, b) => {
+          const na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb) && na !== nb) return na - nb;
+          return a.localeCompare(b);
+        })
+        .map((key) => ({
+          key,
+          original: origByStem.get(key) || null,
+          result: resultByStem.get(key) || null,
+        }))
+    );
   }, [id]);
 
   useEffect(() => {
@@ -130,10 +162,10 @@ export default function JobDetailClient() {
   // into the editor (all per-page actions — edit, retry, compare original —
   // live inside it). Closing the editor lands on the summary card.
   useEffect(() => {
-    if (kind !== 'batch' || editorDismissed || editing || running) return;
+    if (editorDismissed || editing || running) return;
     const first = pages.find((p) => p.result);
     if (first) setEditing(first);
-  }, [kind, pages, editing, editorDismissed, running]);
+  }, [pages, editing, editorDismissed, running]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -181,6 +213,22 @@ export default function JobDetailClient() {
             </Button>
           </div>
         )}
+        {kind === 'single' && (
+          <Button
+            size="sm"
+            variant="secondary"
+            className="shrink-0"
+            disabled={!pages.some((p) => p.result)}
+            onClick={() => {
+              const f = pages.find((p) => p.result);
+              if (f?.result) {
+                download(`/translations/batch/${id}/pages/${encodeURIComponent(f.result.name)}`, `${(name || id).replace(/\.[^.]+$/, '')}-translated.png`);
+              }
+            }}
+          >
+            <Download className="size-3.5 mr-1.5" /> PNG
+          </Button>
+        )}
       </header>
 
       {/* progress strip under the toolbar */}
@@ -204,45 +252,37 @@ export default function JobDetailClient() {
       )}
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
-      {kind === 'single' && singleResult && (
-        status?.status === 'COMPLETED' ? (
-          <img src={singleResult} alt="hasil" className="max-w-full rounded border mx-auto" />
-        ) : (
-          <Progress value={pct} />
-        )
-      )}
-
-        {kind === 'batch' && (
-          <div className="h-full grid place-items-center">
-            {editorDismissed ? (
-              <div className="grid gap-3 justify-items-center text-center max-w-md">
-                <p className="text-sm text-muted-foreground">
-                  {pages.filter((p) => p.result).length}/{pages.length} {t('detail.pages')} ·{' '}
-                  {status?.status === 'COMPLETED' ? 'selesai' : status?.status}
-                </p>
-                <Button
-                  onClick={() => {
-                    const first = pages.find((p) => p.result);
-                    if (first) {
-                      setEditorDismissed(false);
-                      setEditing(first);
-                    }
-                  }}
-                  disabled={!pages.some((p) => p.result)}
-                >
-                  <Pencil className="size-3.5 mr-1.5" /> {t('page.edit')}
-                </Button>
-                <p className="text-xs text-muted-foreground">
-                  ZIP / CBZ ada di toolbar atas; di dalam editor ada ↻ terjemahkan ulang halaman dan 👁 lihat halaman asli.
-                </p>
-              </div>
-            ) : (
+        <div className="h-full grid place-items-center">
+          {editorDismissed ? (
+            <div className="grid gap-3 justify-items-center text-center max-w-md">
               <p className="text-sm text-muted-foreground">
-                {running ? t('detail.loading') : 'menyiapkan editor…'}
+                {pages.filter((p) => p.result).length}/{pages.length} {t('detail.pages')} ·{' '}
+                {status?.status === 'COMPLETED' ? 'selesai' : status?.status}
               </p>
-            )}
-          </div>
-        )}
+              <Button
+                onClick={() => {
+                  const first = pages.find((p) => p.result);
+                  if (first) {
+                    setEditorDismissed(false);
+                    setEditing(first);
+                  }
+                }}
+                disabled={!pages.some((p) => p.result)}
+              >
+                <Pencil className="size-3.5 mr-1.5" /> {t('page.edit')}
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                {kind === 'batch'
+                  ? 'ZIP / CBZ ada di toolbar atas; di dalam editor ada ↻ terjemahkan ulang halaman dan 👁 lihat halaman asli.'
+                  : 'di dalam editor kamu bisa koreksi teks, gaya huruf, dan render ulang halaman.'}
+              </p>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {running ? t('detail.loading') : 'menyiapkan editor…'}
+            </p>
+          )}
+        </div>
       </div>
 
       {/* bottom status bar */}
