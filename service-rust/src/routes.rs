@@ -73,6 +73,10 @@ pub fn routes(route: &mut Router) {
             "/v1/translations/batch/{jobId}/bubbles/{page}",
             handlers::extract_bubbles,
         );
+        route.post(
+            "/v1/translations/batch/{jobId}/ocr/{page}",
+            handlers::ocr_region,
+        );
         route
             .post(
                 "/v1/translations/batch/{jobId}/inpaint/{page}",

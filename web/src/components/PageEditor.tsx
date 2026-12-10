@@ -210,11 +210,15 @@ export default function PageEditor({
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
   // canvas tools (Koharu-style): brush re-inpaint, marquee box, original toggle, undo
-  const [mode, setMode] = useState<'edit' | 'brush' | 'marquee'>('edit');
+  const [mode, setMode] = useState<'edit' | 'brush' | 'marquee' | 'ocr'>('edit');
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
   const [brushDirty, setBrushDirty] = useState(false);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  // region re-OCR tool: engine output lines + popup state
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrErr, setOcrErr] = useState('');
+  const [ocrLines, setOcrLines] = useState<({ x: number; y: number; w: number; h: number; src: string; trans: string }[]) | null>(null);
   const undoStack = useRef<Block[][]>([]);
   const [undoN, setUndoN] = useState(0);
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -585,6 +589,10 @@ export default function PageEditor({
     const bx = Math.min(start.x, x), by = Math.min(start.y, y);
     const bw = Math.abs(x - start.x), bh = Math.abs(y - start.y);
     if (bw < 20 || bh < 15) return;
+    if (mode === 'ocr') {
+      void runOcrRegion(bx, by, bw, bh);
+      return;
+    }
     pushUndo();
     setBlocks((bs) => [
       ...bs,
@@ -598,6 +606,56 @@ export default function PageEditor({
       },
     ]);
     setDirty(true);
+  }
+
+  // Region re-OCR (engine): select area on the original scan -> detector + OCR
+  // + translator run on just that crop; lines come back with page coordinates.
+  async function runOcrRegion(x: number, y: number, w: number, h: number) {
+    setOcrBusy(true);
+    setOcrErr('');
+    setOcrLines(null);
+    try {
+      const res = await fetch(`${apiUrl}/ocr/${encodeURIComponent(page)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ x, y, w, h }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setOcrErr(body?.error || `OCR gagal (${res.status})`);
+        return;
+      }
+      setOcrLines(Array.isArray(body?.lines) ? body.lines : []);
+    } catch (e) {
+      setOcrErr('OCR area gagal: ' + e);
+    } finally {
+      setOcrBusy(false);
+    }
+  }
+
+  function insertOcrLine(line: { x: number; y: number; w: number; h: number; src: string; trans: string }) {
+    pushUndo();
+    const bx = Math.round(line.x), by = Math.round(line.y);
+    const bw = Math.max(8, Math.round(line.w)), bh = Math.max(8, Math.round(line.h));
+    let idx = -1;
+    setBlocks((bs) => {
+      idx = bs.length;
+      return [
+        ...bs,
+        {
+          lines: [[
+            { x: bx, y: by }, { x: bx + bw, y: by },
+            { x: bx + bw, y: by + bh }, { x: bx, y: by + bh },
+          ]],
+          text: (line.trans || line.src || '').trim() || 'teks',
+          font_size: Math.max(12, Math.min(64, Math.round(bh / 2))),
+        },
+      ];
+    });
+    setDirty(true);
+    setRendered([]);
+    setSelected(idx);
+    setOcrLines((ls) => (ls || []).filter((l) => l !== line));
   }
 
   function overlayPos(e: React.PointerEvent): { x: number; y: number } {
@@ -1119,13 +1177,13 @@ export default function PageEditor({
                 dragPt.current = pt;
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
-                else if (mode === 'marquee') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+                else if (mode === 'marquee' || mode === 'ocr') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
               }}
               onPointerMove={(e) => {
                 if (!dragPt.current) return;
                 const pt = overlayPos(e);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
-                else if (mode === 'marquee') {
+                else if (mode === 'marquee' || mode === 'ocr') {
                   const s = dragPt.current;
                   setMarqueeRect({
                     x: Math.min(s.x, pt.x), y: Math.min(s.y, pt.y),
@@ -1137,6 +1195,7 @@ export default function PageEditor({
                 const pt = overlayPos(e);
                 if (mode === 'brush') dragPt.current = null;
                 else if (mode === 'marquee') finishMarquee(pt.x, pt.y);
+                else if (mode === 'ocr') finishMarquee(pt.x, pt.y);
               }}
             />
           )}
@@ -1148,7 +1207,7 @@ export default function PageEditor({
           />
           {marqueeRect && scale > 0 && (
             <div
-              className="absolute border-2 border-dashed border-sky-500 bg-sky-400/20 pointer-events-none"
+              className={`absolute border-2 border-dashed pointer-events-none ${mode === 'ocr' ? 'border-emerald-400 bg-emerald-400/20' : 'border-sky-500 bg-sky-400/20'}`}
               style={{
                 left: marqueeRect.x * scale, top: marqueeRect.y * scale,
                 width: marqueeRect.w * scale, height: marqueeRect.h * scale,
@@ -1156,7 +1215,59 @@ export default function PageEditor({
               }}
             />
           )}
-          {scale > 0 &&
+          {(ocrBusy || ocrErr || ocrLines) && (
+            <div
+              className="absolute right-3 top-3 w-80 max-h-[70%] overflow-y-auto rounded-lg border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-xl"
+              style={{ zIndex: 60 }}
+            >
+              <div className="flex items-center justify-between px-3 py-2 border-b border-neutral-700 sticky top-0 bg-neutral-900">
+                <span className="text-xs font-semibold">
+                  🔍 OCR area {ocrBusy ? '— memproses…' : ocrLines ? `— ${ocrLines.length} baris` : ''}
+                </span>
+                <button
+                  type="button"
+                  className="text-neutral-400 hover:text-white text-sm"
+                  onClick={() => { setOcrLines(null); setOcrErr(''); }}
+                >
+                  ✕
+                </button>
+              </div>
+              {ocrErr && <div className="px-3 py-2 text-xs text-rose-400">{ocrErr}</div>}
+              {ocrBusy && (
+                <div className="px-3 py-3 text-xs text-neutral-400">
+                  Engine membaca area (deteksi + OCR + translate)…
+                </div>
+              )}
+              {ocrLines && !ocrBusy && ocrLines.length === 0 && (
+                <div className="px-3 py-3 text-xs text-neutral-400">
+                  Tidak ada teks terdeteksi di area itu. Coba seleksi lebih pas mengikuti balon/teksnya.
+                </div>
+              )}
+              {ocrLines && ocrLines.map((l, i) => (
+                <div key={i} className="px-3 py-2 border-b border-neutral-800 last:border-0">
+                  <div className="text-[11px] text-neutral-400 break-words">{l.src || '(tanpa teks asli)'}</div>
+                  <div className="text-sm mt-0.5 break-words">{l.trans || '(tidak diterjemahkan)'}</div>
+                  <div className="mt-1.5 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => insertOcrLine(l)}
+                      className="text-[11px] px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white"
+                    >
+                      ＋ jadikan layer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOcrLines((ls) => (ls || []).filter((_, j) => j !== i))}
+                      className="text-[11px] px-2 py-0.5 rounded text-neutral-400 hover:text-white"
+                    >
+                      lewat
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {scale > 0 && mode !== 'ocr' &&
             blocks.map((b, i) =>
               hidden.has(i) ? null : (
                 <BlockBox
@@ -1250,6 +1361,20 @@ export default function PageEditor({
             title="tarik kotak untuk membuat kotak teks baru"
           >
             ▭
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const on = mode !== 'ocr';
+              setMode(on ? 'ocr' : 'edit');
+              dragPt.current = null;
+              if (!on) { setOcrLines(null); setOcrErr(''); }
+              else if (!showOrig && origName) setShowOrig(true); // OCR reads the ORIGINAL scan
+            }}
+            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="seleksi area di scan asli → deteksi + terjemahkan area itu saja"
+          >
+            🔍
           </button>
           <div className="h-px bg-neutral-700 my-0.5" />
           <button

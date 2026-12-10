@@ -889,6 +889,75 @@ pub async fn extract_bubbles(
     }
 }
 
+/// Region re-OCR: body {x,y,w,h} in page pixels, drawn on the ORIGINAL scan.
+/// The engine crops, detects, OCRs and translates just that region and the
+/// lines (source + translation) come back inline for the editor popup.
+pub async fn ocr_region(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let job = match registry.get(&job_id) {
+        Some(job) => job,
+        None => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if !storage.results(&job_id).is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let rect: [f64; 4] = match serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            let g = |k: &str| v.get(k).and_then(|x| x.as_f64());
+            Some([g("x")?, g("y")?, g("w")?, g("h")?])
+        }) {
+        Some(r) if r[2] > 0.0 && r[3] > 0.0 => r,
+        _ => return Ok(error(StatusCode::BAD_REQUEST, "body needs {x,y,w,h}")),
+    };
+    let rx = suiren.begin_render(&job_id, &page);
+    let mut cmd = json!({
+        "type": "ocr_region",
+        "job_id": job_id,
+        "page": page,
+        "rect": rect,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+        "proofread": false,
+    });
+    if let Some(c) = &job.custom_openai {
+        cmd["custom_openai"] = c.clone();
+    }
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch region OCR: {e}"),
+        ));
+    }
+    match timeout(Duration::from_secs(120), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "lines": result.get("lines").cloned().unwrap_or(json!([])),
+            })))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "Region OCR timed out"))
+        }
+    }
+}
+
 /// Brush re-inpaint: body {mask: "data:image/png;base64,..."} painted over the
 /// inpainted background; the engine repaints just those pixels, then the
 /// client re-renders the page.

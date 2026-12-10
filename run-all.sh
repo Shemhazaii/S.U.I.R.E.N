@@ -54,7 +54,17 @@ else
   fi
   if [ -x "$BIN" ]; then
     echo "starting translation-service-rs (:8083)…"
+    # laravel-rs answers 400 to EVERY route without framework config; the
+    # desktop app passes these explicitly, the dev stack must too.
+    APPK_FILE="$HOME/.local/share/id.shemhazai.suiren-translate/app.key"
+    APPK="${APP_KEY:-$( [ -f "$APPK_FILE" ] && cat "$APPK_FILE" || echo "dev-only-key-change-me-0123456789ab")}"
+    SERVER_HOST=127.0.0.1 \
     SERVER_PORT=8083 \
+    APP_NAME=Suiren \
+    APP_ENV=production \
+    APP_DEBUG=false \
+    APP_URL=http://127.0.0.1:8083 \
+    APP_KEY="$APPK" \
     TRANSLATION_STORAGE_ROOT="$STORAGE" \
     SUIREN_WS_URL="$WS_URL" \
     SUIREN_MODEL_SEARCH_DIRS="$HOME/Projects/suiren/models/translation" \
