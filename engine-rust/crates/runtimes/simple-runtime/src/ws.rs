@@ -540,7 +540,10 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
             format!("no original scan found for page {page} (job {job_id})")
         })?;
 
-        let full = image::open(&src).map_err(|e| format!("open original: {e}"))?;
+        // the originals artifacts keep the ORIGINAL bytes under a .png name
+        // (e.g. a webp upload) — infer the format from content, not extension
+        let bytes = std::fs::read(&src).map_err(|e| format!("read original: {e}"))?;
+        let full = image::load_from_memory(&bytes).map_err(|e| format!("open original: {e}"))?;
         let (fw, fh) = (full.width() as f64, full.height() as f64);
         let (mut x, mut y, mut w, mut h) = (rect[0], rect[1], rect[2], rect[3]);
         if w < 8.0 || h < 8.0 {
@@ -550,12 +553,40 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
         y = y.clamp(0.0, fh - 8.0);
         w = w.min(fw - x);
         h = h.min(fh - y);
-        let crop = full.crop_imm(x as u32, y as u32, w as u32, h as u32);
+        // DBNet loses accuracy on tight crops (bubble edges cut off the
+        // probability map) and on small crops even with upscaling. Large
+        // selections crop directly; small ones run detection on the FULL page
+        // and filter blocks to the selection afterwards — same quality as the
+        // page pass, only the selected blocks get translated.
+        let full_page_mode = w.max(h) < 700.0;
+        let mut det_scale = 1.0f64;
+        let img = if full_page_mode {
+            let (img, alpha) = interface_image::RawImage::rgba(full.clone());
+            let _ = alpha;
+            img
+        } else {
+            let crop = full.crop_imm(x as u32, y as u32, w as u32, h as u32);
+            // upscale mid-size crops so detection sees page-like pixel scale
+            if w.max(h) < 1100.0 {
+                det_scale = (1100.0 / w.max(h)).min(2.5);
+            }
+            let crop = if det_scale > 1.0 {
+                crop.resize_exact(
+                    (w * det_scale) as u32,
+                    (h * det_scale) as u32,
+                    image::imageops::FilterType::Lanczos3,
+                )
+            } else {
+                crop
+            };
+            let (img, alpha) = interface_image::RawImage::rgba(crop);
+            let _ = alpha;
+            img
+        };
 
         let settings = build_settings(cmd)?;
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
-        let (img, _alpha) = interface_image::RawImage::rgba(crop);
 
         apply_custom_openai(models, cmd).await?;
 
@@ -584,6 +615,29 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
                 &settings.translator,
             )
             .map_err(|e| format!("merge: {e}"))?;
+        // full-page mode: keep only blocks whose center lands inside the
+        // user's selection (page coords == detection coords there)
+        let blocks: Vec<_> = blocks
+            .into_iter()
+            .filter(|b| {
+                if !full_page_mode {
+                    return true;
+                }
+                let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0.0f64);
+                for quad in &b.lines {
+                    for p in quad {
+                        sx += p.x as f64;
+                        sy += p.y as f64;
+                        n += 1.0;
+                    }
+                }
+                if n == 0.0 {
+                    return false;
+                }
+                let (cx, cy) = (sx / n, sy / n);
+                cx >= x && cx <= x + w && cy >= y && cy <= y + h
+            })
+            .collect();
         if blocks.is_empty() {
             return Ok(vec![]);
         }
@@ -603,8 +657,8 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("en")
             .to_lowercase();
-        let ox = x as f64;
-        let oy = y as f64;
+        let ox = if full_page_mode { 0.0 } else { x };
+        let oy = if full_page_mode { 0.0 } else { y };
         let lines = blocks
             .iter()
             .map(|b| {
@@ -624,8 +678,8 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
                     .or_else(|| b.translations.values().next().cloned())
                     .unwrap_or_default();
                 json!({
-                    "x": (x0 + ox).max(0.0), "y": (y0 + oy).max(0.0),
-                    "w": (x1 - x0).max(1.0), "h": (y1 - y0).max(1.0),
+                    "x": ox + x0 / det_scale, "y": oy + y0 / det_scale,
+                    "w": (x1 - x0).max(1.0) / det_scale, "h": (y1 - y0).max(1.0) / det_scale,
                     "src": b.text, "trans": trans,
                 })
             })
