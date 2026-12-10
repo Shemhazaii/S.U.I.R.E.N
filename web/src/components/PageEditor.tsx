@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
-import { X } from 'lucide-react';
+import { Download, X } from 'lucide-react';
 
 type Pt = { x: number; y: number };
 
@@ -192,6 +192,8 @@ export default function PageEditor({
   onSwitch,
   onClose,
   onSaved,
+  kind,
+  onDownload,
 }: {
   jobId: string;
   page: string;
@@ -200,6 +202,8 @@ export default function PageEditor({
   onSwitch?: (item: { key: string; name: string }) => void;
   onClose: () => void;
   onSaved: () => void;
+  kind?: 'batch' | 'single';
+  onDownload?: (path: string, fileName: string) => void;
 }) {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
@@ -1008,6 +1012,44 @@ export default function PageEditor({
             <X className="size-4" />
           </Button>
           <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
+          {onDownload && kind === 'batch' && (
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="ml-auto shrink-0"
+                onClick={() => onDownload(`/translations/batch/${jobId}/result`, `translated-${jobId.slice(0, 8)}.zip`)}
+                title="unduh semua halaman hasil (ZIP)"
+              >
+                <Download className="size-3.5 mr-1.5" /> ZIP
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="shrink-0"
+                onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
+                title="unduh semua halaman hasil (CBZ)"
+              >
+                <Download className="size-3.5 mr-1.5" /> CBZ
+              </Button>
+            </>
+          )}
+          {onDownload && kind === 'single' && (
+            <Button
+              size="sm"
+              variant="secondary"
+              className="ml-auto shrink-0"
+              onClick={() =>
+                onDownload(
+                  `/translations/batch/${jobId}/pages/${encodeURIComponent(resultPath)}`,
+                  `${page}-translated.png`,
+                )
+              }
+              title="unduh halaman hasil (PNG)"
+            >
+              <Download className="size-3.5 mr-1.5" /> PNG
+            </Button>
+          )}
           {/* zoom readout + slider (Koharu-style: % + pixel size) */}
           <div className="ml-3 shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
             <button

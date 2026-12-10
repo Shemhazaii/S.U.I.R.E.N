@@ -304,9 +304,14 @@ export default function JobDetailClient() {
             const pg = pages.find((p) => p.key === item.key);
             if (pg) setEditing(pg);
           }}
+          kind={kind === 'batch' ? 'batch' : 'single'}
+          onDownload={download}
           onClose={() => {
+            // back from the editor goes straight to the main menu; the
+            // wrapper /jobs?id= screen used to linger here and confuse
             setEditing(null);
             setEditorDismissed(true);
+            router.push('/');
           }}
           onSaved={() => {
             load();
