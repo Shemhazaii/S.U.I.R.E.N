@@ -79,11 +79,20 @@ fn endpoint_live(base: &str) -> bool {
 
 /// Prefer the flagship model, then lighter ones; last resort: any GGUF in the
 /// models dir. SUIREN_GGUF overrides everything.
-fn find_gguf(engine_root: &Path) -> Option<PathBuf> {
+fn find_gguf(engine_root: &Path, preferred: Option<&str>) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SUIREN_GGUF") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    // Explicit pick from the settings dialog ('llama-model' flag file).
+    if let Some(name) = preferred.filter(|s| !s.trim().is_empty()) {
+        for dir in [engine_root.join("models"), engine_root.join("files/models")] {
+            let f = dir.join(name.trim());
+            if f.is_file() {
+                return Some(f);
+            }
         }
     }
     const PREF: [&str; 3] = [
@@ -209,7 +218,14 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
         eprintln!("suiren: translator endpoint {base} already live, not starting llama-server");
         return true;
     }
-    let gguf = match find_gguf(engine_root) {
+    let preferred = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join("llama-model")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let gguf = match find_gguf(engine_root, preferred.as_deref()) {
         Some(g) => g,
         None => return false, // not downloaded yet — the watcher will retry
     };
@@ -379,6 +395,36 @@ fn set_llama_mode(app: tauri::AppHandle, cpu: bool) -> Result<bool, String> {
     Ok(cpu)
 }
 
+/// Filename of the GGUF llama-server loads ("" = auto: heuristics order).
+#[tauri::command]
+fn get_llama_model(app: tauri::AppHandle) -> String {
+    let path = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_default()
+        .join("llama-model");
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Pick the GGUF llama-server loads and restart it so the swap happens now.
+#[tauri::command]
+fn set_llama_model(app: tauri::AppHandle, filename: String) -> Result<String, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("llama-model"), filename.trim())
+        .map_err(|e| e.to_string())?;
+    if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
+        try_start_llama(&app, root, base);
+    }
+    Ok(filename)
+}
+
 /// true = engine ONNX models (detect/OCR/inpaint) run on the GPU.
 #[tauri::command]
 fn get_engine_mode(app: tauri::AppHandle) -> bool {
@@ -423,6 +469,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_llama_mode,
             set_llama_mode,
+            get_llama_model,
+            set_llama_model,
             get_engine_mode,
             set_engine_mode
         ])

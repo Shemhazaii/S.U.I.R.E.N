@@ -41,6 +41,7 @@ import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
 import { onNativeDrop, onNativeOpen, pickNativeFile } from '@/lib/native';
 import { FONTS, loadFontDefault } from '@/lib/fonts';
 import { SettingsDialog } from '@/components/SettingsDialog';
+import { loadByok, saveByok, type Byok } from '@/lib/byok';
 import type { BatchStatus, JobRecord } from '@/lib/jobs';
 
 export default function Dashboard() {
@@ -52,7 +53,12 @@ export default function Dashboard() {
   const [src, setSrc] = useState('ja');
   const [tgt, setTgt] = useState('id');
   const [trans, setTrans] = useState('custom_openai');
-  const [byok, setByok] = useState({ apiBase: '', apiKey: '', model: '' });
+  const [byok, setByok] = useState<Byok>(() => loadByok());
+  // The settings dialog writes BYOK to storage; re-read it when the form
+  // switches to BYOK so values typed in Settings appear without a reload.
+  useEffect(() => {
+    if (trans === 'byok') setByok(loadByok());
+  }, [trans]);
   const [font, setFont] = useState('none');
   useEffect(() => {
     setFont(loadFontDefault());
@@ -174,11 +180,7 @@ export default function Dashboard() {
           model: byok.model.trim(),
         }),
       );
-      try {
-        localStorage.setItem('suiren.byok', JSON.stringify(byok));
-      } catch {
-        /* non-fatal */
-      }
+      saveByok(byok);
     }
     if (font && font !== 'none') form.append('fontFamily', font);
     if (proofread) form.append('proofread', 'true');

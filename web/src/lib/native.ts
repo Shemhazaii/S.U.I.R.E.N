@@ -85,3 +85,14 @@ export async function onNativeDrop(cb: (f: File) => void): Promise<() => void> {
       .catch(() => undefined);
   });
 }
+
+/** GGUF filename llama-server loads; "" = auto (heuristics order). */
+export async function getLlamaModel(): Promise<string> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<string>('get_llama_model');
+}
+
+export async function setLlamaModel(filename: string): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_llama_model', { filename });
+}
