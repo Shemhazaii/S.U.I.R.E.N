@@ -56,7 +56,7 @@ export function TitleBar() {
   return (
     <div
       data-tauri-drag-region
-      className="flex h-9 shrink-0 select-none items-center gap-1 bg-background pl-3 pr-2"
+      className="sticky top-0 z-50 flex h-9 shrink-0 select-none items-center gap-1 bg-background pl-3 pr-2"
     >
       <span data-tauri-drag-region className="mr-auto text-[11px] font-semibold text-muted-foreground">
         Suiren Translate
