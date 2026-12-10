@@ -672,12 +672,23 @@ pub async fn list_originals(
     if registry.get(&job_id).is_none() {
         return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
     }
-    let originals: Vec<Value> = collect_images(&storage.extracted(&job_id))
+    let mut originals: Vec<Value> = collect_images(&storage.extracted(&job_id))
         .into_iter()
         .map(|(name, size, modified_at)| {
             json!({ "name": name, "size": size, "modifiedAt": modified_at })
         })
         .collect();
+    if originals.is_empty() {
+        // single-image jobs have no uploads/.../extracted dir; the engine
+        // saved untouched scans under results/<job>/originals (flat layout,
+        // or translated/originals for other shapes) — use those instead.
+        let out = storage.results(&job_id);
+        for dir in [out.join("originals"), out.join("translated").join("originals")] {
+            for (name, size, modified_at) in collect_images(&dir) {
+                originals.push(json!({ "name": name, "size": size, "modifiedAt": modified_at }));
+            }
+        }
+    }
     Ok(ok_json(json!({ "jobId": job_id, "originals": originals })))
 }
 
@@ -686,11 +697,19 @@ pub async fn get_original_file(
     Params((job_id, raw_name)): Params<(String, String)>,
 ) -> laravel::Result<Response> {
     let name = percent_decode(&raw_name);
-    let root = storage.extracted(&job_id);
-    let Some(file) = safe_join(&root, Path::new(&name)) else {
-        return Ok(error(StatusCode::BAD_REQUEST, "Invalid page name"));
-    };
-    Ok(serve_file(&file, None))
+    let out = storage.results(&job_id);
+    for root in [
+        storage.extracted(&job_id),
+        out.join("originals"),
+        out.join("translated").join("originals"),
+    ] {
+        if let Some(file) = safe_join(&root, Path::new(&name)) {
+            if file.is_file() {
+                return Ok(serve_file(&file, None));
+            }
+        }
+    }
+    Ok(serve_file(&storage.extracted(&job_id).join(&name), None))
 }
 
 pub async fn page_blocks(
