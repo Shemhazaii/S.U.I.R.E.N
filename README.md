@@ -13,11 +13,11 @@ A self-hosted manga translation studio: detect → OCR → inpaint → LLM trans
 
 > *Bahasa Indonesia di UI — tapi API-nya mana-mana.* 😌
 
-| Home | Job detail |
-|---|---|
-| ![home](docs/screenshots/home.png) | ![detail](docs/screenshots/job-detail.png) |
+| Home — drop a file, watch the queue |
+|---|
+| ![home](docs/screenshots/home.png) |
 
-| Full-screen page editor (placement boxes + live preview) |
+| Full-page editor — placement boxes, per-block styling, region re-OCR, undo/redo, layered PSD/ZIP/CBZ export |
 |---|
 | ![editor](docs/screenshots/editor.png) |
 
@@ -25,7 +25,7 @@ A self-hosted manga translation studio: detect → OCR → inpaint → LLM trans
 
 - **Batch pipeline** — drop a ZIP/CBZ (or one image): detection (ComicTextDetector/CRAFT), OCR, inpainting, translation, lettering re-render — per-page progress, live in the UI.
 - **Native desktop app (Tauri v2)** — no browser, no server install: the app spawns its own engine + API + llama.cpp sidecars, self-heals GPU→CPU fallback, tray-free single window with app-shell layout.
-- **Page editor** — full-screen re-typeset view: edit any bubble's text, drag/resize placement boxes, change font/size/outline, "Save & render" redraws the page **without** re-running OCR/translation.
+- **Page editor** — full-page re-typeset view: edit any bubble's text (the source line is kept as `asli:` in each layer), drag/resize placement boxes, per-block font/size/outline, compare against the original scan, marquee a region of the scan to re-OCR + re-translate just that spot, full undo/redo with keyboard shortcuts, then "Render" redraws the page **without** re-running OCR/translation. Export a single page as PNG or layered PSD right from the header.
 - **Local translation by default** — Hy-MT3 7B (GGUF) on llama.cpp with OpenAI-compatible endpoint; in-app model downloader included; optional cloud BYOK per job.
 - **Exports** — ZIP *and* CBZ (`application/vnd.comicbook+zip`) of re-rendered pages.
 - **i18n** — full Indonesian + English UI.
@@ -96,7 +96,7 @@ Models (detectors/OCR weights) are fetched on first run into `engine-rust/files/
 
 ## Credits & license
 
-This project builds on the open manga-translation ecosystem: the detection/OCR/inpaint engine lineage derives from [manga-image-translator](https://github.com/zyddnys/manga-image-translator) (GPL-3.0) and its Rust engine work; lettering fonts from the OCRFeeder/Comic-Shanns families; models: Tencent Hy-MT2/Hy-MT3; runtime: llama.cpp, ONNX Runtime, Tauri, Next.js.
+This project builds on the open manga-translation ecosystem: the detection/OCR/inpaint engine lineage derives from [manga-image-translator](https://github.com/zyddnys/manga-image-translator) (GPL-3.0) and its Rust engine work; lettering fonts from the OCRFeeder/Comic-Shanns families; models: Tencent Hy-MT2/Hy-MT3; runtime: llama.cpp, ONNX Runtime, Tauri, Next.js, ag-psd.
 
 The whole stack is licensed **GPL-3.0** (see `LICENSE`) to stay consistent with that lineage. Free to run, modify, and share — keep the license text along.
 
