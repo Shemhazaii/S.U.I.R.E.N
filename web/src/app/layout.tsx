@@ -22,8 +22,18 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="id"
+      data-theme="night"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased dark`}
     >
+      <head>
+        {/* Apply the saved theme before first paint (no light-flash on reload). */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{var t=localStorage.getItem('suiren.theme')||'night';document.documentElement.dataset.theme=t;document.documentElement.classList.toggle('dark',['night','glassy','synth'].indexOf(t)>-1);}catch(e){}",
+          }}
+        />
+      </head>
       <body className="min-h-full flex flex-col"><I18nProvider>{children}</I18nProvider></body>
     </html>
   );

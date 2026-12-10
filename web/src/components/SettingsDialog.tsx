@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Bot, Cpu, Languages, Settings, Type } from 'lucide-react';
+import { Bot, Cpu, Languages, Palette, Settings, Type } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -31,6 +31,7 @@ import {
 } from '@/lib/native';
 import { EMPTY_BYOK, loadByok, saveByok, type Byok } from '@/lib/byok';
 import { FONTS, loadFontDefault, saveFontDefault } from '@/lib/fonts';
+import { THEMES, applyTheme, loadTheme, saveTheme, type Theme } from '@/lib/themes';
 
 /**
  * App settings: default lettering font, per-step model picks, BYOK endpoint
@@ -49,9 +50,11 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
   const [busy, setBusy] = useState(false);
   const [gguf, setGguf] = useState('');
   const [byok, setByok] = useState<Byok>(EMPTY_BYOK);
+  const [theme, setTheme] = useState<Theme>('night');
 
   useEffect(() => {
     setFont(loadFontDefault());
+    setTheme(loadTheme());
     setByok(loadByok());
     if (!isDesktop) return;
     void getLlamaCpu().then(setLlamaCpuState).catch(() => {});
@@ -102,6 +105,12 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
     }
   }
 
+  function pickTheme(code: Theme) {
+    setTheme(code);
+    saveTheme(code);
+    applyTheme(code); // instant preview, persists across restarts
+  }
+
   function pickFont(code: string) {
     setFont(code);
     saveFontDefault(code);
@@ -130,6 +139,22 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
         </DialogHeader>
 
         <div className="grid gap-3">
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm flex items-center gap-1.5">
+                <Palette className="size-4 text-muted-foreground" /> {t('settings.theme')}
+              </div>
+            </div>
+            <Select value={theme} onValueChange={(v) => pickTheme(v as Theme)}>
+              <SelectTrigger className="w-40 shrink-0"><SelectValue /></SelectTrigger>
+              <SelectContent align="end">
+                {THEMES.map((x) => (
+                  <SelectItem key={x.code} value={x.code}>{t(x.key)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
           <div className="rounded-lg border border-border/60 bg-muted/30 p-3 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-sm flex items-center gap-1.5">
