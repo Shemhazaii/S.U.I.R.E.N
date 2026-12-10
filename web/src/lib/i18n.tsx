@@ -95,6 +95,9 @@ const STRINGS = {
     'model.gpu': 'GPU',
     'model.cpu': 'CPU',
     'model.deviceHint': 'Ganti perangkat akan restart translator sebentar.',
+    'engine.device': 'Perangkat engine',
+    'engine.deviceHint':
+      'GPU mempercepat deteksi/OCR/inpaint saat edit, tapi rebutan VRAM dengan model translate (model translate otomatis tidur setelah 2 menit idle).',
     'status.api': 'API',
     'status.engine': 'Engine',
     'status.mt': 'Translator',
@@ -199,6 +202,9 @@ const STRINGS = {
     'model.gpu': 'GPU',
     'model.cpu': 'CPU',
     'model.deviceHint': 'Switching device briefly restarts the translator.',
+    'engine.device': 'Engine device',
+    'engine.deviceHint':
+      'GPU speeds up detection/OCR/inpaint while editing but shares VRAM with the translation model (which auto-sleeps after 2 idle minutes).',
     'status.api': 'API',
     'status.engine': 'Engine',
     'status.mt': 'Translator',

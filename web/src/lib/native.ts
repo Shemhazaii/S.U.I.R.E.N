@@ -47,6 +47,17 @@ export async function setLlamaCpu(cpu: boolean): Promise<void> {
   await invoke('set_llama_mode', { cpu });
 }
 
+/** Engine ONNX inference device: true = CUDA GPU for detect/OCR/inpaint. */
+export async function getEngineGpu(): Promise<boolean> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<boolean>('get_engine_mode');
+}
+
+export async function setEngineGpu(gpu: boolean): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_engine_mode', { gpu });
+}
+
 /** Fires when the native menu bar's File → Open… item is clicked. */
 export async function onNativeOpen(cb: () => void): Promise<() => void> {
   const { listen } = await import('@tauri-apps/api/event');

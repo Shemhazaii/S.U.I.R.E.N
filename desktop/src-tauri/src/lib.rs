@@ -39,9 +39,20 @@ struct Llama(Mutex<Option<std::process::Child>>);
 /// Where/how to (re)spawn llama-server; set once during setup so Tauri
 /// commands can restart it when the user flips GPU/CPU mode.
 struct LlamaCtx(std::sync::OnceLock<(std::path::PathBuf, String)>);
+/// Engine root, set once during setup so the EP toggle can respawn the engine.
+struct EngineCtx(std::sync::OnceLock<std::path::PathBuf>);
 
 fn llama_cpu_flag(data_dir: &Path) -> bool {
     std::fs::read_to_string(data_dir.join("llama-cpu"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// True when the engine's ONNX models (detector/OCR/inpainter) may run on the
+/// GPU. Default false: the translator GGUF usually fills the card, and an
+/// accidental OOM kills every sidecar. Opt-in via the UI toggle.
+fn engine_gpu_flag(data_dir: &Path) -> bool {
+    std::fs::read_to_string(data_dir.join("engine-gpu"))
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
 }
@@ -152,7 +163,14 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     cmd.args(["ws", "--port", "30790"])
         .current_dir(engine_root)
         .env("ENGINE_ROOT", engine_root)
-        .env("ENGINE_EP", "cpu")
+        .env(
+            "ENGINE_EP",
+            if engine_gpu_flag(&app.path().app_data_dir().unwrap_or_default()) {
+                "cuda"
+            } else {
+                "cpu"
+            },
+        )
         .env("ORT_DYLIB_PATH", &ort)
         .env("LD_LIBRARY_PATH", &ort_dir)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
@@ -254,6 +272,14 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
             "--port",
             &port,
         ])
+        // GPU mode: park the model in RAM after 2 idle minutes so the engine
+        // (or anything else) can use VRAM while the user edits; the next
+        // translate request wakes it back up automatically.
+        .args(if cpu {
+            Vec::new()
+        } else {
+            vec!["--sleep-idle-seconds", "120"]
+        })
         .env("LD_LIBRARY_PATH", &libpath)
         .spawn();
     match spawned {
@@ -353,6 +379,31 @@ fn set_llama_mode(app: tauri::AppHandle, cpu: bool) -> Result<bool, String> {
     Ok(cpu)
 }
 
+/// true = engine ONNX models (detect/OCR/inpaint) run on the GPU.
+#[tauri::command]
+fn get_engine_mode(app: tauri::AppHandle) -> bool {
+    engine_gpu_flag(&app.path().app_data_dir().unwrap_or_default())
+}
+
+/// Flip the engine execution provider and restart the engine sidecar now.
+/// In-flight pages of a running job fail as ordinary page failures; the job
+/// can be retried once the engine dot is green again.
+#[tauri::command]
+fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("engine-gpu"), if gpu { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some(root) = app.state::<EngineCtx>().0.get() {
+        start_engine(&app, root);
+    }
+    Ok(gpu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -368,7 +419,13 @@ pub fn run() {
         .manage(Engine(Mutex::new(None)))
         .manage(Llama(Mutex::new(None)))
         .manage(LlamaCtx(std::sync::OnceLock::new()))
-        .invoke_handler(tauri::generate_handler![get_llama_mode, set_llama_mode])
+        .manage(EngineCtx(std::sync::OnceLock::new()))
+        .invoke_handler(tauri::generate_handler![
+            get_llama_mode,
+            set_llama_mode,
+            get_engine_mode,
+            set_engine_mode
+        ])
         .setup(|app| {
             // Native menu bar so the app behaves like a desktop app
             // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
@@ -451,6 +508,7 @@ pub fn run() {
             }
 
             // engine sidecar ------------------------------------------------
+            let _ = app.state::<EngineCtx>().0.set(engine_root.clone());
             let handle = app.handle().clone();
             let watch_engine = if std::env::var_os("SUIREN_NO_ENGINE").is_some() {
                 eprintln!("suiren: SUIREN_NO_ENGINE set, expecting engine on :30790");

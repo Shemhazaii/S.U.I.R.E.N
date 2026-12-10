@@ -39,7 +39,7 @@ import { LangToggle } from '@/components/LangToggle';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import { SetupWizard } from '@/components/SetupWizard';
 import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
-import { getLlamaCpu, onNativeDrop, onNativeOpen, pickNativeFile, setLlamaCpu } from '@/lib/native';
+import { getEngineGpu, getLlamaCpu, onNativeDrop, onNativeOpen, pickNativeFile, setEngineGpu, setLlamaCpu } from '@/lib/native';
 import type { BatchStatus, JobRecord } from '@/lib/jobs';
 
 const FONTS: { code: string; key: TKey; css?: string }[] = [
@@ -418,6 +418,7 @@ export default function Dashboard() {
 
           <ModelCard show={trans !== 'byok' && !setupNeeded} models={catalog} reload={reloadCatalog} />
           <DeviceToggle models={catalog} />
+          <EngineDeviceToggle models={catalog} />
         </CardContent>
       </Card>
         </section>
@@ -567,6 +568,62 @@ function DeviceToggle({ models }: { models: ModelInfo[] | null }) {
             onClick={() => void pick(o.on)}
             className={`px-3 py-1 rounded text-xs transition-colors ${
               cpu === o.on ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Desktop-only: engine ONNX EP (detect/OCR/inpaint). GPU here competes with
+// the translator for VRAM; flipping it restarts the engine sidecar.
+function EngineDeviceToggle({ models }: { models: ModelInfo[] | null }) {
+  const { t } = useI18n();
+  const [gpu, setGpu] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!isDesktop) return;
+    void getEngineGpu().then(setGpu).catch(() => {});
+  }, []);
+  const hasEngineModels = !!models?.some((m) => m.id.startsWith('engine-') && m.present);
+  if (!isDesktop || !hasEngineModels) return null;
+
+  async function pick(next: boolean) {
+    if (next === gpu || busy) return;
+    setBusy(true);
+    try {
+      await setEngineGpu(next);
+      setGpu(next);
+    } catch {
+      /* the engine status dot shows it coming back up */
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-4 rounded-lg border border-border/60 bg-muted/30 p-3 flex items-center justify-between gap-3">
+      <div className="min-w-0">
+        <div className="text-sm flex items-center gap-1.5">
+          <Cpu className="size-4 text-muted-foreground" /> {t('engine.device')}
+        </div>
+        <p className="text-xs text-muted-foreground mt-0.5">{t('engine.deviceHint')}</p>
+      </div>
+      <div className={`flex gap-0.5 rounded-md border p-0.5 shrink-0 ${busy ? 'opacity-60' : ''}`}>
+        {[
+          { on: false, label: t('model.cpu') },
+          { on: true, label: t('model.gpu') },
+        ].map((o) => (
+          <button
+            key={o.label}
+            type="button"
+            disabled={busy}
+            onClick={() => void pick(o.on)}
+            className={`px-3 py-1 rounded text-xs transition-colors ${
+              gpu === o.on ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'
             }`}
           >
             {o.label}
