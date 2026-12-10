@@ -1483,7 +1483,7 @@ export default function PageEditor({
           <button
             type="button"
             onClick={() => { setMode('edit'); dragPt.current = null; }}
-            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="mode pilih/geser teks (V)"
           >
             <MousePointer2 className="size-4" />
@@ -1491,7 +1491,7 @@ export default function PageEditor({
           <button
             type="button"
             onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
-            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="lukis area yang mau di-repaint model inpaint (B)"
           >
             <Paintbrush className="size-4" />
@@ -1499,7 +1499,7 @@ export default function PageEditor({
           <button
             type="button"
             onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
-            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="tarik kotak untuk membuat kotak teks baru (M)"
           >
             <SquareDashed className="size-4" />
@@ -1513,7 +1513,7 @@ export default function PageEditor({
               if (!on) { setOcrLines(null); setOcrErr(''); }
               else if (!showOrig && origName) setShowOrig(true); // OCR reads the ORIGINAL scan
             }}
-            className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="seleksi area di scan asli → deteksi + terjemahkan area itu saja (O)"
           >
             <ScanText className="size-4" />
@@ -1523,7 +1523,7 @@ export default function PageEditor({
             type="button"
             onClick={undo}
             disabled={undoN === 0}
-            className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
+            className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
             title="undo"
           >
             <Undo2 className="size-4" />
@@ -1532,7 +1532,7 @@ export default function PageEditor({
             type="button"
             onClick={() => setShowOrig((v) => !v)}
             disabled={!origName}
-            className={`w-8 h-8 rounded-md text-sm leading-none disabled:opacity-30 ${showOrig ? 'bg-amber-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            className={`w-8 h-8 rounded-md flex items-center justify-center disabled:opacity-30 ${showOrig ? 'bg-amber-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="bandingkan dengan scan asli (tanpa inpaint/teks)"
           >
             <Eye className="size-4" />
@@ -1544,7 +1544,7 @@ export default function PageEditor({
                 type="button"
                 onClick={applyBrush}
                 disabled={!brushDirty || busy}
-                className="w-8 h-8 rounded-md text-sm leading-none bg-emerald-600 text-white disabled:opacity-30"
+                className="w-8 h-8 rounded-md flex items-center justify-center bg-emerald-600 text-white disabled:opacity-30"
                 title="terapkan inpaint pada coretan"
               >
                 {busy ? '…' : <Check className="size-4" />}
@@ -1553,7 +1553,7 @@ export default function PageEditor({
                 type="button"
                 onClick={clearBrush}
                 disabled={!brushDirty}
-                className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
+                className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
                 title="bersihkan coretan"
               >
                 <X className="size-4" />
