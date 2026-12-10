@@ -838,7 +838,12 @@ export default function PageEditor({
   async function saveEngine() {
     setBusy(true);
     const options: Record<string, unknown> = {};
-    if (opts.font) options.font_family = opts.font;
+    if (opts.font) {
+      // Browser CSS family names differ from the family inside the shipped
+      // TTFs; the engine matches the TTF name (e.g. "Comic Shanns Regular").
+      const ENGINE_FAMILY: Record<string, string> = { 'Comic Shanns': 'Comic Shanns Regular' };
+      options.font_family = ENGINE_FAMILY[opts.font] ?? opts.font;
+    }
     if (opts.size > 0) options.font_size = opts.size;
     if (opts.fgOn) options.fg_color = opts.fg;
     if (opts.outOn) {

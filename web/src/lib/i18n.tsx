@@ -98,6 +98,9 @@ const STRINGS = {
     'engine.device': 'Perangkat engine',
     'engine.deviceHint':
       'GPU mempercepat deteksi/OCR/inpaint saat edit, tapi rebutan VRAM dengan model translate (model translate otomatis tidur setelah 2 menit idle).',
+    'settings.title': 'Pengaturan',
+    'settings.defaultFont': 'Font default',
+    'settings.defaultFontHint': 'Dipakai untuk job baru; bisa diganti per job di form.',
     'status.api': 'API',
     'status.engine': 'Engine',
     'status.mt': 'Translator',
@@ -205,6 +208,9 @@ const STRINGS = {
     'engine.device': 'Engine device',
     'engine.deviceHint':
       'GPU speeds up detection/OCR/inpaint while editing but shares VRAM with the translation model (which auto-sleeps after 2 idle minutes).',
+    'settings.title': 'Settings',
+    'settings.defaultFont': 'Default font',
+    'settings.defaultFontHint': 'Used for new jobs; still overridable per job in the form.',
     'status.api': 'API',
     'status.engine': 'Engine',
     'status.mt': 'Translator',
