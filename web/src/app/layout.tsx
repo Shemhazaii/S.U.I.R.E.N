@@ -35,7 +35,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           }}
         />
       </head>
-      <body className="min-h-full flex flex-col"><TitleBar /><I18nProvider>{children}</I18nProvider></body>
+      <body className="h-dvh flex flex-col overflow-hidden"><TitleBar /><I18nProvider>{children}</I18nProvider></body>
     </html>
   );
 }

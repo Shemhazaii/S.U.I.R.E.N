@@ -1087,7 +1087,7 @@ export default function PageEditor({
   const boxes = useMemo(() => blocks.map(bboxOf), [blocks]);
 
   return (
-    <div className="h-dvh flex flex-col bg-background">
+    <div className="flex-1 min-h-0 flex flex-col bg-background">
         {/* editor toolbar, same shell as the rest of the app */}
         <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
           <Button size="icon-sm" variant="ghost" aria-label="Kembali" title="kembali ke daftar job" onClick={onClose}>

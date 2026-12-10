@@ -312,13 +312,7 @@ html {
 ::-webkit-scrollbar-thumb {
   background: var(--scroll-thumb, oklch(0.45 0.03 262 / 55%));
   border-radius: 9999px;
-  margin: 0 2px;
-}
-/* Keep the vertical thumb out of the 36px titlebar strip (thumb margins are
-   honored by both WebKitGTK and Chromium; track borders are not). */
-::-webkit-scrollbar-thumb:vertical {
-  margin-top: 36px;
-  margin-bottom: 4px;
+  margin: 2px;
 }
 html {
   --scroll-thumb: oklch(0.45 0.03 262 / 55%);

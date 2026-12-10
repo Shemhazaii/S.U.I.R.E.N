@@ -234,7 +234,7 @@ export default function Dashboard() {
         !catalog.some((m) => !m.id.startsWith('engine-') && m.present)));
 
   return (
-    <div className="h-dvh flex flex-col">
+    <div className="flex-1 min-h-0 flex flex-col">
       {/* app toolbar (replaces the web hero header) */}
       <header className="h-12 shrink-0 border-b bg-card/50 px-4 flex items-center justify-between">
         <div className="flex items-center gap-2">
