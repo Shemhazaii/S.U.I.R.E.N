@@ -119,7 +119,7 @@ export default function JobDetailClient() {
         const inp = rootEntries.find((p) => stem(p.name) === 'input');
         if (inp) origByStem.set(target, inp);
       }
-      let newest: PageEntry | null = null;
+      let newest: PageEntry | null = resultByStem.get('input') || null;
       for (const p of rootEntries) {
         const s = stem(p.name);
         if (s !== 'translated' && s !== 'input') continue;
