@@ -202,6 +202,11 @@ async fn save_page_artifacts(
         // surface the drawn translation as `text` (the renderer reads
         // translations, never text, so this is safe to do in place)
         for b in exp.blocks.iter_mut() {
+            // safety net for blocks that predate source_text: capture the
+            // pre-translation text before it is overwritten
+            if b.source_text.is_none() && !b.text.trim().is_empty() {
+                b.source_text = Some(b.text.clone());
+            }
             if let Some(last) = b.translations.get("last_trans").cloned() {
                 if let Some(t) = b.translations.get(&last).cloned() {
                     if !t.trim().is_empty() {

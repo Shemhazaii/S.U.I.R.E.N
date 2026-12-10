@@ -163,6 +163,11 @@ impl OBB {
 pub struct TextBlock {
     pub lines: Vec<[MyPoint; 4]>,
     pub text: String,
+    /// Raw text as first OCR'd from the untouched scan, captured before any
+    /// translation pass overwrites `text`. Lets the editor show what the scan
+    /// actually says next to the current (possibly wrong) translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_text: Option<String>,
     pub font_size: u64,
     /// Editor override: when set, the renderer draws at this exact px size
     /// for this box, skipping the auto-fit (and beating any global size).
@@ -341,6 +346,7 @@ impl TextBlock {
                 skip_translate,
                 fg_color,
                 bg_color,
+                source_text: None,
                 text,
                 lines,
                 language: None,
@@ -473,7 +479,8 @@ impl TextBlock {
         Self {
             language: det.detect_language(&result).map(LanguageWrapper),
             lines,
-            text: result,
+            text: result.clone(),
+            source_text: Some(result),
             font_size,
             fixed_size: None,
             angle,
@@ -1025,6 +1032,7 @@ mod tests {
         let block = crate::TextBlock {
             lines,
             text: "x".into(),
+            source_text: None,
             font_size: 15,
             fixed_size: None,
             angle: 0.0,

@@ -648,6 +648,7 @@ export default function PageEditor({
             { x: bx + bw, y: by + bh }, { x: bx, y: by + bh },
           ]],
           text: (line.trans || line.src || '').trim() || 'teks',
+          source_text: (line.src || '').trim() || undefined,
           font_size: Math.max(12, Math.min(64, Math.round(bh / 2))),
         },
       ];
@@ -1616,8 +1617,19 @@ export default function PageEditor({
                   } ${hidden.has(i) ? 'opacity-40' : ''}`}
                 >
                   <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
-                  <span className="flex-1 truncate">
-                    {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                  <span className="flex-1 min-w-0">
+                    <span className="block truncate">
+                      {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                    </span>
+                    {typeof b.source_text === 'string' && b.source_text.trim()
+                      && b.source_text.replace(/\s+/g, ' ').trim() !== (b.text ?? '').replace(/\s+/g, ' ').trim() && (
+                      <span
+                        className="block truncate text-[10px] text-neutral-400"
+                        title={'teks asli hasil OCR scan:\n' + b.source_text}
+                      >
+                        asli: {b.source_text.replace(/\s+/g, ' ').trim()}
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"
