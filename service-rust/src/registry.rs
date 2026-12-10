@@ -35,6 +35,11 @@ pub struct JobView {
     /// Post-translation proofreading pass (LLM fixes OCR/mistranslations).
     #[serde(default)]
     pub proofread: bool,
+    /// OCR backend override ("tesseract"|"mangaocr"|"ocr48px"|"ctc48px"|
+    /// "native"); None = engine picks by source language. Persisted so page
+    /// retries reuse the same backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

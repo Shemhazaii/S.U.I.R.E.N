@@ -160,6 +160,8 @@ pub struct BatchForm {
     pub customOpenAi: Option<String>,
     /// "true"/"1"/"on": run the LLM proofreading pass after translation
     pub proofread: Option<String>,
+    /// OCR backend: "auto"|"mangaocr"|"tesseract"|"ocr48px"|"ctc48px"|"native"
+    pub ocr: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -174,6 +176,7 @@ pub struct SingleForm {
     pub fontFamily: Option<String>,
     pub customOpenAi: Option<String>,
     pub proofread: Option<String>,
+    pub ocr: Option<String>,
 }
 
 /// Parse the BYOK form field (JSON string) into the engine cmd shape
@@ -221,6 +224,21 @@ fn truthy(form_value: Option<String>) -> bool {
     )
 }
 
+/// Normalize the multipart "ocr" field to the engine's canonical token;
+/// empty/"auto"/unrecognized becomes None (engine picks by source language).
+fn ocr_choice(form_value: Option<String>) -> Option<String> {
+    let v = form_value?.trim().to_lowercase();
+    match v.as_str() {
+        "" | "auto" => None,
+        "tesseract" => Some("tesseract".into()),
+        "mangaocr" | "manga_ocr" | "mocr" => Some("mangaocr".into()),
+        "ocr48px" => Some("ocr48px".into()),
+        "ctc48px" => Some("ctc48px".into()),
+        "native" => Some("native".into()),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- single
 
 #[laravel::routing::debug_handler]
@@ -257,6 +275,7 @@ pub async fn submit_single(
             .filter(|v| !v.is_empty()),
         custom_openai: byok(form.customOpenAi),
         proofread: truthy(form.proofread),
+        ocr: ocr_choice(form.ocr),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -303,6 +322,9 @@ pub async fn submit_single(
         cmd["custom_openai"] = c.clone();
     }
     cmd["proofread"] = json!(job.proofread);
+    if let Some(o) = &job.ocr {
+        cmd["ocr"] = json!(o);
+    }
     match suiren.send(cmd) {
         Ok(()) => {
             registry.update(&job_id, |j| j.status = "SUBMITTED".into());
@@ -445,6 +467,7 @@ pub async fn submit_batch(
             .filter(|v| !v.is_empty()),
         custom_openai: byok(form.customOpenAi),
         proofread: truthy(form.proofread),
+        ocr: ocr_choice(form.ocr),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -486,6 +509,9 @@ pub async fn submit_batch(
                 cmd["custom_openai"] = c.clone();
             }
             cmd["proofread"] = json!(job.proofread);
+    if let Some(o) = &job.ocr {
+        cmd["ocr"] = json!(o);
+    }
             suiren.send(cmd)
         }
         _ => Err("Storage path is not mapped to the engine files root".to_string()),
@@ -1108,6 +1134,9 @@ pub async fn retry_page(
         cmd["custom_openai"] = c.clone();
     }
     cmd["proofread"] = json!(job.proofread);
+    if let Some(o) = &job.ocr {
+        cmd["ocr"] = json!(o);
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);
         warn!("retry dispatch failed: {e}");
