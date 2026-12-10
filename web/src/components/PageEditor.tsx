@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  MousePointer2, Paintbrush, Plus, RefreshCw, RotateCcw, Save, ScanText, SquareDashed,
+  MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -229,6 +229,8 @@ export default function PageEditor({
   const [ocrLines, setOcrLines] = useState<({ x: number; y: number; w: number; h: number; src: string; trans: string }[]) | null>(null);
   const undoStack = useRef<Block[][]>([]);
   const [undoN, setUndoN] = useState(0);
+  const redoStack = useRef<Block[][]>([]);
+  const [redoN, setRedoN] = useState(0);
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragPt = useRef<{ x: number; y: number } | null>(null);
@@ -329,6 +331,8 @@ export default function PageEditor({
     setError('');
     undoStack.current = [];
     setUndoN(0);
+    redoStack.current = [];
+    setRedoN(0);
     setSelected(null);
     setHidden(new Set());
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
@@ -519,16 +523,86 @@ export default function PageEditor({
     undoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
     if (undoStack.current.length > 30) undoStack.current.shift();
     setUndoN(undoStack.current.length);
+    redoStack.current = [];
+    setRedoN(0);
   }
 
   function undo() {
     const prev = undoStack.current.pop();
     setUndoN(undoStack.current.length);
     if (!prev) return;
+    redoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
+    setRedoN(redoStack.current.length);
     setBlocks(prev);
     setDirty(true);
     setRendered([]);
   }
+
+  function redo() {
+    const next = redoStack.current.pop();
+    setRedoN(redoStack.current.length);
+    if (!next) return;
+    undoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
+    setUndoN(undoStack.current.length);
+    setBlocks(next);
+    setDirty(true);
+    setRendered([]);
+  }
+
+  function deleteBlock(i: number) {
+    pushUndo();
+    setBlocks((bs) => bs.filter((_, j) => j !== i));
+    setDirty(true);
+    setRendered([]);
+    setSelected(null);
+  }
+
+  function fitWidth() {
+    const el = scrollRef.current;
+    if (el && natural) setZoom(clampZoom(Math.min(1, (el.clientWidth - 28) / natural.w)));
+  }
+
+  // global editor shortcuts; inert while typing in a text field
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+        if (k === 'y') { e.preventDefault(); redo(); return; }
+        if (k === 's') { e.preventDefault(); if (!busy) void save(); return; }
+        return; // leave the rest (Ctrl+wheel zoom etc.) alone
+      }
+      switch (e.key) {
+        case 'Delete':
+        case 'Backspace':
+          if (selected != null) { e.preventDefault(); deleteBlock(selected); }
+          break;
+        case 'v': case 'V': setMode('edit'); dragPt.current = null; break;
+        case 'b': case 'B': setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; break;
+        case 'm': case 'M': setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; break;
+        case 'o': case 'O': {
+          const on = mode !== 'ocr';
+          setMode(on ? 'ocr' : 'edit');
+          dragPt.current = null;
+          if (on && !showOrig && origName) setShowOrig(true); // OCR reads the original scan
+          break;
+        }
+        case 'Escape':
+          if (ocrLines || ocrErr) { setOcrLines(null); setOcrErr(''); }
+          else if (selected != null) setSelected(null);
+          else if (mode !== 'edit') setMode('edit');
+          break;
+        case '+': case '=': setZoom((z) => clampZoom((z || 1) * 1.25)); break;
+        case '-': setZoom((z) => clampZoom((z || 1) / 1.25)); break;
+        case '0': fitWidth(); break;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   // paint one stroke segment on the visible brush layer AND the export mask
   function strokeTo(x: number, y: number) {
@@ -1045,11 +1119,8 @@ export default function PageEditor({
             <button
               type="button"
               className="ml-1 px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
-              onClick={() => {
-                const el = scrollRef.current;
-                if (el && natural) setZoom(clampZoom(Math.min(1, (el.clientWidth - 28) / natural.w)));
-              }}
-              title="sesuaikan lebar"
+              onClick={fitWidth}
+              title="sesuaikan lebar (0)"
             >
               fit
             </button>
@@ -1061,6 +1132,9 @@ export default function PageEditor({
             </Button>
             <Button size="icon-sm" variant="outline" onClick={undo} disabled={undoN === 0} title="undo (Ctrl+Z)">
               <Undo2 className="size-3.5" />
+            </Button>
+            <Button size="icon-sm" variant="outline" onClick={redo} disabled={redoN === 0} title="redo (Ctrl+Shift+Z)">
+              <Redo2 className="size-3.5" />
             </Button>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
             <Button
@@ -1350,12 +1424,7 @@ export default function PageEditor({
                   onSelect={() => setSelected(i)}
                   onStyle={(p) => patchStyle(i, p)}
                   onChange={(next) => patch(i, next)}
-                  onDelete={() => {
-                    pushUndo();
-                    setBlocks((bs) => bs.filter((_, j) => j !== i));
-                    setDirty(true);
-                    setRendered([]);
-                  }}
+                  onDelete={() => deleteBlock(i)}
                 />
               )
             )}
@@ -1411,7 +1480,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode('edit'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="mode pilih/geser teks"
+            title="mode pilih/geser teks (V)"
           >
             <MousePointer2 className="size-4" />
           </button>
@@ -1419,7 +1488,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="lukis area yang mau di-repaint model inpaint"
+            title="lukis area yang mau di-repaint model inpaint (B)"
           >
             <Paintbrush className="size-4" />
           </button>
@@ -1427,7 +1496,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="tarik kotak untuk membuat kotak teks baru"
+            title="tarik kotak untuk membuat kotak teks baru (M)"
           >
             <SquareDashed className="size-4" />
           </button>
@@ -1441,7 +1510,7 @@ export default function PageEditor({
               else if (!showOrig && origName) setShowOrig(true); // OCR reads the ORIGINAL scan
             }}
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi area di scan asli → deteksi + terjemahkan area itu saja"
+            title="seleksi area di scan asli → deteksi + terjemahkan area itu saja (O)"
           >
             <ScanText className="size-4" />
           </button>
@@ -1813,7 +1882,9 @@ export default function PageEditor({
                 outline balon aslinya ikut di-highlight. Panel <b>Balon</b> di Layers menampilkan
                 tiap balon sebagai layer — klik barisnya untuk pin highlight, ikon mata untuk pin outline.
                 Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas (di mode
-                edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan).
+                edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan). Pintasan:
+                Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+S simpan, Delete hapus layer terpilih, V/B/M/O
+                ganti tool, + / − / 0 zoom, Esc tutup kartu OCR / batal pilih.
               </p>
             </details>
           </div>
