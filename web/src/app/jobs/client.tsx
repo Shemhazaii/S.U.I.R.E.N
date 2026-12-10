@@ -307,10 +307,9 @@ export default function JobDetailClient() {
           kind={kind === 'batch' ? 'batch' : 'single'}
           onDownload={download}
           onClose={() => {
-            // back from the editor goes straight to the main menu; the
-            // wrapper /jobs?id= screen used to linger here and confuse
-            setEditing(null);
-            setEditorDismissed(true);
+            // keep the editor mounted while the route changes; clearing its
+            // state first flashes the job-detail wrapper behind the overlay
+            // for a split second before landing on the main menu
             router.push('/');
           }}
           onSaved={() => {
