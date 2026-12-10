@@ -418,6 +418,73 @@ async fn run_render_page(cmd: &Value) {
     emit_status_idle();
 }
 
+/// Extract ONLY the bubble outlines for pages saved before `bubble_polygon`
+/// existed: reads blocks json + inpainted background, computes each block's
+/// balloon contour, rewrites the blocks json. No page re-render, so any
+/// WYSIWYG lettering edits in the PNG stay untouched.
+async fn run_extract_bubbles(cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if job_id.is_empty() || !page_ok {
+        emit(&json!({
+            "type": "bubbles_error", "job_id": job_id, "page": page,
+            "error": "bad job_id or page name",
+        }));
+        return;
+    }
+    let results_root = root().join("files").join("results").join(&job_id);
+    let mut out_dir = results_root.join("translated");
+    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+        out_dir = results_root.clone();
+    }
+    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+    let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
+    let result: Result<usize, String> = async {
+        let raw = tokio::fs::read(&blocks_path)
+            .await
+            .map_err(|e| format!("no saved blocks: {e}"))?;
+        let parsed: Vec<textline_merge::TextBlock> =
+            serde_json::from_slice(&raw).map_err(|e| format!("blocks parse: {e}"))?;
+        let bg = image::open(&bg_path).map_err(|e| format!("open background: {e}"))?;
+        let (w, h) = (bg.width(), bg.height());
+        let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+        let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), parsed, None);
+        let polys = png::bubble_polygons(&exp);
+        let mut n = 0usize;
+        for (b, p) in exp.blocks.iter_mut().zip(polys) {
+            if b.bubble_polygon.is_none() {
+                if p.is_some() {
+                    n += 1;
+                }
+                b.bubble_polygon = p;
+            }
+        }
+        if let Ok(json) = serde_json::to_vec(&exp.blocks) {
+            let _ = tokio::fs::write(&blocks_path, json).await;
+        }
+        Ok(n)
+    }
+    .await;
+    match result {
+        Ok(n) => {
+            info!("extract_bubbles {job_id} page={page}: +{n} outline(s)");
+            emit(&json!({
+                "type": "bubbles_done", "job_id": job_id, "page": page, "count": n,
+            }));
+        }
+        Err(e) => {
+            warn!("extract_bubbles {job_id} page={page} failed: {e}");
+            emit(&json!({
+                "type": "bubbles_error", "job_id": job_id, "page": page, "error": e,
+            }));
+        }
+    }
+}
+
 /// Manual brush inpainting (editor): the client paints a mask over the
 /// inpainted background; the model repaints just those pixels and the
 /// background artifact is replaced in place (after Koharu's canvas cleanup).
@@ -1017,6 +1084,7 @@ enum Job {
     Folder(Value),
     Render(Value),
     InpaintRegion(Value),
+    Bubbles(Value),
 }
 
 async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
@@ -1117,6 +1185,9 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         "inpaint_region" => {
             let _ = job_tx.send(Job::InpaintRegion(msg.clone()));
         }
+        "extract_bubbles" => {
+            let _ = job_tx.send(Job::Bubbles(msg.clone()));
+        }
         other => {
             info!("ignoring command: {other}");
         }
@@ -1180,6 +1251,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::Folder(cmd) => run_folder(&mut models, &cmd).await,
                 Job::Render(cmd) => run_render_page(&cmd).await,
                 Job::InpaintRegion(cmd) => run_inpaint_region(&models, &cmd).await,
+                Job::Bubbles(cmd) => run_extract_bubbles(&cmd).await,
             }
         }
     });

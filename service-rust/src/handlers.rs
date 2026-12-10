@@ -827,6 +827,49 @@ pub async fn render_page(
     }
 }
 
+/// Bubble-outline backfill for pages saved before the engine emitted
+/// `bubble_polygon`: asks the engine to compute contours from the inpainted
+/// background WITHOUT re-rendering the page (lettering edits stay intact).
+pub async fn extract_bubbles(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let rx = suiren.begin_render(&job_id, &page);
+    let cmd = json!({ "type": "extract_bubbles", "job_id": job_id, "page": page });
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch bubbles extraction: {e}"),
+        ));
+    }
+    match timeout(Duration::from_secs(60), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "count": result.get("count").and_then(|v| v.as_i64()).unwrap_or(0),
+            })))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "Bubbles extraction timed out"))
+        }
+    }
+}
+
 /// Brush re-inpaint: body {mask: "data:image/png;base64,..."} painted over the
 /// inpainted background; the engine repaints just those pixels, then the
 /// client re-renders the page.

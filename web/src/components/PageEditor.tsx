@@ -233,10 +233,14 @@ export default function PageEditor({
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
       spaceRef.current = true;
+      setSpaceHeld(true);
       e.preventDefault(); // never page-scroll while the editor owns Space
     };
     const up = (e: KeyboardEvent) => {
-      if (e.code === 'Space') spaceRef.current = false;
+      if (e.code === 'Space') {
+        spaceRef.current = false;
+        setSpaceHeld(false);
+      }
     };
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
@@ -247,6 +251,14 @@ export default function PageEditor({
   }, []);
   const [selected, setSelected] = useState<number | null>(null);
   const [hidden, setHidden] = useState<Set<number>>(new Set());
+  // bubble (balloon) layers: pinned highlight from the Layers panel, per-bubble
+  // eye toggles, and a global "show all outlines" switch
+  const [bubbleHi, setBubbleHi] = useState<number | null>(null);
+  const [bubblesOn, setBubblesOn] = useState<Set<number>>(new Set());
+  const [showBubbles, setShowBubbles] = useState(false);
+  // pan UX: Space-held grab cursor + active-pan grabbing cursor
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [panning, setPanning] = useState(false);
   // live-composite canvas + cached base bitmaps (WYSIWYG editor core)
   const compositeRef = useRef<HTMLCanvasElement>(null);
   const bgBmp = useRef<ImageBitmap | null>(null);
@@ -275,6 +287,17 @@ export default function PageEditor({
   });
   const imgWrapRef = useRef<HTMLDivElement>(null);
   const [dispW, setDispW] = useState(0);
+  // viewport of the canvas scroller — drives the pan padding below
+  const [viewSize, setViewSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const m = () => setViewSize({ w: el.clientWidth, h: el.clientHeight });
+    m();
+    const ro = new ResizeObserver(m);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   // canvas measureText only matches the engine once the lettering fonts are
   // actually loaded in the browser; bump a version so previews recompute
   const [fontV, setFontV] = useState(0);
@@ -306,7 +329,23 @@ export default function PageEditor({
     setBlocks(Array.isArray(data) ? data : []);
     setRendered([]);
     setDirty(false);
-  }, [apiUrl, page]);
+    // pages saved before the engine emitted bubble outlines: ask the engine
+    // (cheap, no re-render) to compute them, then reload the blocks once
+    const arr: Block[] = Array.isArray(data) ? data : [];
+    const key = `${jobId}@${page}`;
+    if (
+      arr.length > 0 &&
+      arr.some((b) => !Array.isArray(b.bubble_polygon)) &&
+      !bubblesTriedRef.current.has(key)
+    ) {
+      bubblesTriedRef.current.add(key);
+      fetch(`${apiUrl}/bubbles/${encodeURIComponent(page)}`, { method: 'POST' })
+        .then((r) => (r.ok ? load() : undefined))
+        .catch(() => undefined);
+    }
+  }, [apiUrl, page, jobId]);
+
+  const bubblesTriedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     load();
@@ -381,6 +420,23 @@ export default function PageEditor({
     setRendered([]);
   }
 
+  // floating style bar (Koharu TypeBar-style): patch one block's style fields
+  function patchStyle(i: number, p: Partial<Block>) {
+    pushUndo();
+    setBlocks((bs) => bs.map((b, k) => (k === i ? { ...b, ...p } : b)));
+    setDirty(true);
+    setRendered([]);
+  }
+
+  function toggleBubbleOn(i: number) {
+    setBubblesOn((s) => {
+      const n = new Set(s);
+      if (n.has(i)) n.delete(i);
+      else n.add(i);
+      return n;
+    });
+  }
+
   // resolve the untouched scan for this page (stem match, ext may differ)
   useEffect(() => {
     let alive = true;
@@ -412,6 +468,13 @@ export default function PageEditor({
   }, []);
 
   const scale = natural && dispW ? dispW / natural.w : 0;
+
+  // When zoomed past the viewport, pad the canvas so panning can go past the
+  // image edge (content always reachable to the center) instead of hitting
+  // the scroller edge at the image border.
+  const contentH = natural && dispW ? dispW * (natural.h / natural.w) : 0;
+  const padX = dispW && viewSize.w && dispW + 24 > viewSize.w ? Math.round((dispW - viewSize.w) / 2 + 120) : 12;
+  const padY = contentH && viewSize.h && contentH + 24 > viewSize.h ? Math.round((contentH - viewSize.h) / 2 + 120) : 12;
 
   const patch = (idx: number, next: Block) => {
     setBlocks((bs) => bs.map((b, i) => (i === idx ? next : b)));
@@ -940,6 +1003,7 @@ export default function PageEditor({
         <div
           ref={scrollRef}
           className="absolute inset-0 overflow-auto"
+          style={{ cursor: panning ? 'grabbing' : spaceHeld ? 'grab' : undefined }}
           onPointerDown={(e) => {
             // pan: middle button always; left button when Space is held or in
             // edit mode (brackets stopPropagation, so a left-drag that reaches
@@ -949,6 +1013,7 @@ export default function PageEditor({
             const el = scrollRef.current;
             if (!el) return;
             panRef.current = { x: e.clientX, y: e.clientY, sl: el.scrollLeft, st: el.scrollTop };
+            setPanning(true);
             el.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
@@ -958,9 +1023,13 @@ export default function PageEditor({
             el.scrollLeft = p.sl - (e.clientX - p.x);
             el.scrollTop = p.st - (e.clientY - p.y);
           }}
-          onPointerUp={() => { panRef.current = null; }}
+          onPointerUp={() => { panRef.current = null; setPanning(false); }}
         >
-        <div className="p-3 pb-12 flex flex-col items-center gap-2 min-h-full">
+        <div className="flex flex-col items-center gap-2 min-h-full" style={{
+          width: dispW ? Math.max(dispW + 2 * padX, viewSize.w || 0) : undefined,
+          paddingLeft: dispW ? undefined : 12, paddingRight: dispW ? undefined : 12,
+          paddingTop: padY, paddingBottom: padY,
+        }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {dirty && !busy && (
           <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
@@ -969,7 +1038,11 @@ export default function PageEditor({
           ref={imgWrapRef}
           data-fontv={fontV}
           className="relative select-none touch-none"
-          style={natural ? { width: `${Math.round(natural.w * (zoom || 1))}px` } : { width: '100%' }}
+          style={
+            natural
+              ? { width: `${Math.round(natural.w * (zoom || 1))}px` }
+              : { width: '100%' }
+          }
         >
           {/* live WYSIWYG composite: background/inpainted base + text blocks;
               the displayed bitmap IS what Save uploads */}
@@ -1045,6 +1118,7 @@ export default function PageEditor({
                   spaceRef={spaceRef}
                   selected={selected === i}
                   onSelect={() => setSelected(i)}
+                  onStyle={(p) => patchStyle(i, p)}
                   onChange={(next) => patch(i, next)}
                   onDelete={() => {
                     pushUndo();
@@ -1055,25 +1129,40 @@ export default function PageEditor({
                 />
               )
             )}
-          {scale > 0 && selected != null && natural && blocks[selected]?.bubble_polygon && (
-            /* real bubble outline of the selected block (engine-computed) */
-            <svg
-              className="absolute inset-0 w-full h-full pointer-events-none"
-              style={{ zIndex: 38 }}
-              viewBox={`0 0 ${natural.w} ${natural.h}`}
-              preserveAspectRatio="none"
-            >
-              <polygon
-                points={(blocks[selected].bubble_polygon as [number, number][])
-                  .map((p) => `${p[0]},${p[1]}`)
-                  .join(' ')}
-                fill="rgba(244,63,94,0.06)"
-                stroke="#f43f5e"
-                strokeWidth={Math.max(1.5, natural.w / 700)}
-                strokeDasharray="10 7"
-              />
-            </svg>
-          )}
+          {scale > 0 && natural && (() => {
+            /* bubble outlines (engine-computed polygons): active highlight
+               for the selected/pinned bubble, thin solid when pinned-on via
+               the Layers panel or the global show-all switch */
+            const polys: { i: number; pts: string; active: boolean }[] = [];
+            blocks.forEach((b, i) => {
+              const poly = b.bubble_polygon;
+              if (!Array.isArray(poly) || poly.length < 3) return;
+              const active = selected === i || bubbleHi === i;
+              const passive = showBubbles || bubblesOn.has(i);
+              if (!active && !passive) return;
+              polys.push({ i, pts: poly.map((p) => `${p[0]},${p[1]}`).join(' '), active });
+            });
+            if (!polys.length) return null;
+            return (
+              <svg
+                className="absolute inset-0 w-full h-full pointer-events-none"
+                style={{ zIndex: 38 }}
+                viewBox={`0 0 ${natural.w} ${natural.h}`}
+                preserveAspectRatio="none"
+              >
+                {polys.map(({ i, pts, active }) => (
+                  <polygon
+                    key={i}
+                    points={pts}
+                    fill={active ? 'rgba(244,63,94,0.06)' : 'none'}
+                    stroke={active ? '#f43f5e' : '#38bdf8'}
+                    strokeWidth={active ? Math.max(1.5, natural.w / 700) : Math.max(1, natural.w / 1100)}
+                    strokeDasharray={active ? '10 7' : undefined}
+                  />
+                ))}
+              </svg>
+            );
+          })()}
           {scale > 0 &&
             rendered.map((r, i) => (
               <div
@@ -1398,6 +1487,56 @@ export default function PageEditor({
                 </div>
               ))}
             </div>
+            {blocks.some((b) => Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3) && (
+              <>
+                <div className="flex items-center gap-1.5 text-xs font-semibold mt-3 mb-1.5">
+                  Balon
+                  <span className="px-1.5 rounded-full bg-neutral-200 dark:bg-neutral-800 text-[10px] tabular-nums">
+                    {blocks.filter((b) => Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3).length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowBubbles((v) => !v)}
+                    title="tampilkan semua outline balon di kanvas"
+                    className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 ${
+                      showBubbles ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
+                    }`}
+                  >
+                    {showBubbles ? '👁 semua' : 'outline'}
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {blocks.map((b, i) => {
+                    const poly = b.bubble_polygon;
+                    if (!Array.isArray(poly) || poly.length < 3) return null;
+                    return (
+                      <div
+                        key={`b${i}`}
+                        onClick={() => setBubbleHi(bubbleHi === i ? null : i)}
+                        className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
+                          bubbleHi === i
+                            ? 'border-rose-500 bg-rose-500/10'
+                            : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-400'
+                        }`}
+                      >
+                        <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
+                        <span className="flex-1 truncate text-neutral-500">
+                          ⬭ balon — {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); toggleBubbleOn(i); }}
+                          title={bubblesOn.has(i) ? 'sembunyikan outline' : 'pin outline di kanvas'}
+                          className={`shrink-0 hover:text-sky-600 ${bubblesOn.has(i) ? 'text-sky-600' : ''}`}
+                        >
+                          {bubblesOn.has(i) ? '👁' : '⬭'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
           <div className="p-2 border-t text-[11px] flex flex-col gap-1.5">
             <div className="flex items-center gap-1.5">
@@ -1414,10 +1553,12 @@ export default function PageEditor({
               <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
               <p className="mt-1">
                 Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Klik kurung →
-                teks bisa langsung diedit di tempatnya, panel &quot;Style blok&quot; di kanan membuka
-                font/warna/ukuran per blok, dan outline balon aslinya ikut di-highlight.
-                Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas
-                (di mode edit, drag di area kosong juga menggeser).
+                teks bisa langsung diedit di tempatnya, bar kecil melayang di atas teks membuka
+                font/bold/warna per blok (panel &quot;Style blok&quot; di kanan juga lengkap), dan
+                outline balon aslinya ikut di-highlight. Panel <b>Balon</b> di Layers menampilkan
+                tiap balon sebagai layer — klik barisnya untuk pin highlight, 👁 untuk pin outline.
+                Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas (di mode
+                edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan).
               </p>
             </details>
           </div>
@@ -1436,6 +1577,7 @@ function BlockBox({
   spaceRef,
   selected,
   onSelect,
+  onStyle,
   onChange,
   onDelete,
 }: {
@@ -1446,6 +1588,7 @@ function BlockBox({
   spaceRef: React.MutableRefObject<boolean>;
   selected: boolean;
   onSelect: () => void;
+  onStyle: (p: Partial<Block>) => void;
   onChange: (b: Block) => void;
   onDelete: () => void;
 }) {
@@ -1568,6 +1711,70 @@ function BlockBox({
           onPointerUp={onPointerUp}
           title="geser area penempatan teks"
         />
+        {/* floating type bar (Koharu TypeBar-style): hovers right above the
+            clicked text; flips below the block when there is no room on top */}
+        {selected && (
+          <div
+            className="absolute flex items-center gap-1 px-1.5 py-1 rounded-md border border-rose-400 bg-white/95 dark:bg-neutral-900/95 shadow-lg text-[10px] whitespace-nowrap pointer-events-auto"
+            style={top > 44 ? { bottom: '100%', marginBottom: 10, left: 0, zIndex: 6 } : { top: '100%', marginTop: 26, left: 0, zIndex: 6 }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <select
+              value={typeof block.family === 'string' ? block.family : ''}
+              onChange={(e) => onStyle({ family: e.target.value || null })}
+              className="h-5 max-w-[110px] rounded border border-neutral-300 bg-white text-[10px] px-0.5"
+              title="font blok ini"
+            >
+              <option value="">Ikut global</option>
+              <option value="Anime Ace v05">Manga</option>
+              <option value="Comic Shanns">Barat</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => onStyle({ weight: boldOf(block) ? null : 700 })}
+              className={`w-5 h-5 border rounded text-[10px] font-bold ${boldOf(block) ? 'bg-neutral-900 text-white' : 'bg-white'}`}
+              title="bold"
+            >
+              B
+            </button>
+            <button
+              type="button"
+              onClick={() => onStyle({ italic: block.italic ? null : true })}
+              className={`w-5 h-5 border rounded text-[10px] italic ${block.italic ? 'bg-neutral-900 text-white' : 'bg-white'}`}
+              title="italic"
+            >
+              I
+            </button>
+            <select
+              value={alignOf(block)}
+              onChange={(e) => onStyle({ align: e.target.value })}
+              className="h-5 rounded border border-neutral-300 bg-white text-[10px] px-0.5"
+              title="perataan baris"
+            >
+              <option value="left">◀</option>
+              <option value="center">☰</option>
+              <option value="right">▶</option>
+            </select>
+            <input
+              type="color"
+              value={Array.isArray(block.fg_color) ? '#' + (block.fg_color as [number, number, number]).map((v) => v.toString(16).padStart(2, '0')).join('') : (opts.fgOn ? opts.fg : '#111111')}
+              onChange={(e) => {
+                const h = e.target.value;
+                onStyle({ fg_color: [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)] });
+              }}
+              className="w-5 h-5 border rounded p-0"
+              title="warna teks blok ini"
+            />
+            <button
+              type="button"
+              onClick={() => onStyle({ family: null, italic: null, weight: null, letter_spacing: null, line_height: null, align: null, fg_color: null })}
+              className="w-5 h-5 border rounded text-[10px] bg-white hover:text-rose-600"
+              title="reset override ke opsi global"
+            >
+              ↺
+            </button>
+          </div>
+        )}
         {/* safe text band (engine inset padding); click to select+edit inline */}
         <div
           className={
