@@ -609,6 +609,41 @@ export default function PageEditor({
   // + render). Dispatch is queued; we poll the page file's mtime until the
   // engine rewrites it, then refresh base images + blocks.
   const [retrying, setRetrying] = useState(false);
+  // Resolve the CURRENT result image name for this page instead of trusting
+  // the static prop. Single jobs rewrite the flat root <stem>.png on retry and
+  // create translated/<page>.png on WYSIWYG save, all while the original
+  // translated.png goes stale; batch jobs keep translated/<page>.png. Watch
+  // every same-stem candidate (never backgrounds/blocks/originals) and take
+  // the newest — so retry, render, and save all repaint the canvas correctly.
+  async function resolveResultName(): Promise<string> {
+    try {
+      const res = await fetch(`${apiUrl}/pages`);
+      const d = await res.json().catch(() => null);
+      const stem = page.replace(/\.[^.]+$/, '');
+      let best: { name: string; t: number } | null = null;
+      for (const p of d?.pages || []) {
+        const n: string = p.name;
+        if (/(^|\/)(backgrounds|blocks|originals)\//.test(n)) continue;
+        const parts = n.split('/');
+        let s: string;
+        if (parts.length === 2 && parts[0] === 'translated') {
+          s = parts[1].replace(/\.[^.]+$/, '');
+        } else if (parts.length === 1) {
+          const bn = parts[0].replace(/\.[^.]+$/, '');
+          // flat single root: translated.png / input.png belong to the page
+          s = bn === 'translated' || bn === 'input' ? stem : bn;
+        } else {
+          continue;
+        }
+        if (s !== stem) continue;
+        if (!best || (p.modifiedAt ?? 0) > best.t) best = { name: n, t: p.modifiedAt ?? 0 };
+      }
+      return best?.name ?? resultPath;
+    } catch {
+      return resultPath;
+    }
+  }
+
   async function pageMtime(): Promise<number> {
     try {
       const res = await fetch(`${apiUrl}/pages`);
@@ -826,7 +861,8 @@ export default function PageEditor({
   });
 
   async function loadBases() {
-    const t = await loadBmp(`${apiUrl}/pages/${encodeURI(resultPath)}?v=${imgV}`);
+    const liveName = await resolveResultName();
+    const t = await loadBmp(`${apiUrl}/pages/${encodeURI(liveName)}?v=${imgV}`);
     if (t) transBmp.current = t;
     const bg = await loadBmp(`${apiUrl}/background/${encodeURIComponent(page)}?v=${imgV}`);
     bgBmp.current = bg;
@@ -957,7 +993,13 @@ export default function PageEditor({
           </div>
           <div className="ml-auto flex gap-1.5">
             <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
-            <Button size="sm" variant="outline" onClick={load}>Reset</Button>
+            <Button size="sm" variant="outline" title="buang perubahan belum disimpan & muat ulang halaman dari server"
+              onClick={() => {
+                setRendered([]);
+                setDirty(false);
+                setImgV(Date.now()); // bust the base-bitmap cache: reload result+background fresh
+                void load();
+              }}>Reset</Button>
             <Button size="sm" variant="outline" onClick={retryPage} disabled={busy || retrying}
               title="terjemahkan ulang halaman ini dari asli (OCR + inpaint + translate + render oleh engine)">
               {retrying ? '↻ menunggu engine…' : '↻ Ulangi'}
