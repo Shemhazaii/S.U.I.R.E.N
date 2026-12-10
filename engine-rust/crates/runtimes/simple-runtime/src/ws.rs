@@ -338,15 +338,25 @@ async fn run_render_page(cmd: &Value) {
                 .map_err(|e| format!("no saved blocks: {e}"))?;
             serde_json::from_slice(&raw).map_err(|e| format!("blocks parse: {e}"))?
         };
-        // remember the edits as the new baseline for this page
-        if let Ok(json) = serde_json::to_vec(&blocks) {
-            let _ = tokio::fs::write(&blocks_path, json).await;
-        }
         let bg = image::open(&bg_path)
             .map_err(|e| format!("open background (page never processed?): {e}"))?;
         let (w, h) = (bg.width(), bg.height());
         let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
-        let exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
+        let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
+        // backfill bubble outlines for pages saved before the field existed,
+        // so editor renders make them highlightable
+        if exp.blocks.iter().any(|b| b.bubble_polygon.is_none()) {
+            let polys = png::bubble_polygons(&exp);
+            for (b, p) in exp.blocks.iter_mut().zip(polys) {
+                if b.bubble_polygon.is_none() {
+                    b.bubble_polygon = p;
+                }
+            }
+        }
+        // remember the edits (+ outlines) as the new baseline for this page
+        if let Ok(json) = serde_json::to_vec(&exp.blocks) {
+            let _ = tokio::fs::write(&blocks_path, json).await;
+        }
         let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
         // editor render options: font_family, font_size, fg_color/bg_color/
         // outline_color (#rrggbb), outline_width (px)
@@ -752,6 +762,12 @@ async fn run_single(models: &mut Models, cmd: &Value) {
     };
 
     if let Some(mut exp) = exp {
+        // persist bubble outline polygons so the editor can highlight the
+        // real bubble shape when a layer is clicked (display-only field)
+        let polys = png::bubble_polygons(&exp);
+        for (b, p) in exp.blocks.iter_mut().zip(polys) {
+            b.bubble_polygon = p;
+        }
         save_page_artifacts(&out_dir, &stem, &mut exp, &src).await;
         emit_progress(&job_id, "rendering");
         let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
@@ -932,6 +948,10 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             let img = image::open(img_path).map_err(|e| format!("open: {e}"))?;
             match models.execute(img, &settings, None).await.map_err(|e| format!("{e}"))? {
                 Some(mut exp) => {
+                    let polys = png::bubble_polygons(&exp);
+                    for (b, p) in exp.blocks.iter_mut().zip(polys) {
+                        b.bubble_polygon = p;
+                    }
                     save_page_artifacts(&out_dir, &stem, &mut exp, img_path).await;
                     let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
                     let rendered = renderer.render(exp, render_cfg.clone());

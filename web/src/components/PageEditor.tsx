@@ -7,16 +7,55 @@ import { X } from 'lucide-react';
 
 type Pt = { x: number; y: number };
 
-// engine TextBlock JSON (serde); we only edit lines + text + fixed_size, everything else round-trips
+// engine TextBlock JSON (serde); we edit lines + text + fixed_size + per-block
+// style overrides (Koharu TypeBar parity), everything else round-trips
 type Block = {
   lines: Pt[][];
   text: string;
   font_size?: number;
   fixed_size?: number | null; // per-box px override (null/undefined = auto-fit)
+  // per-block style overrides; null/undefined = inherit the global options
+  family?: string | null;
+  italic?: boolean | null;
+  weight?: number | null; // 700 = bold
+  letter_spacing?: number | null; // px
+  line_height?: number | null; // ratio of font size
+  align?: string | null; // left | center | right
+  fg_color?: [number, number, number] | null;
+  bg_color?: [number, number, number] | null;
+  bubble_polygon?: [number, number][] | null; // engine-computed bubble outline (display only)
   [k: string]: unknown;
 };
 
 type Box = { x: number; y: number; w: number; h: number };
+
+// per-block style resolution (block beats global, same precedence as the engine)
+function famOf(b: Block, opts: Opts): string {
+  return (typeof b.family === 'string' && b.family) || opts.font;
+}
+function lhOf(b: Block): number {
+  const v = Number(b.line_height);
+  return v > 0 ? v : 1.2;
+}
+function lsOf(b: Block): number {
+  const v = Number(b.letter_spacing);
+  return Number.isFinite(v) ? v : 0;
+}
+function boldOf(b: Block): boolean {
+  return Number(b.weight) >= 600;
+}
+function alignOf(b: Block): 'left' | 'center' | 'right' {
+  return b.align === 'left' || b.align === 'right' ? b.align : 'center';
+}
+function fillOf(b: Block, opts: Opts): string {
+  const c = b.fg_color;
+  if (Array.isArray(c) && c.length === 3) return `rgb(${c[0]},${c[1]},${c[2]})`;
+  return opts.fgOn ? opts.fg : '#111111';
+}
+function fontStrOf(fs: number, b: Block, opts: Opts): string {
+  const fam = famOf(b, opts);
+  return `${b.italic ? 'italic ' : ''}${boldOf(b) ? '700 ' : ''}${fs}px ${fam ? `"${fam}"` : 'sans-serif'}`;
+}
 
 function bboxOf(block: Block): Box {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -66,11 +105,14 @@ function measureCtx(): CanvasRenderingContext2D | null {
   return mctx;
 }
 
-function wrapLines(text: string, font: string, maxWidth: number): string[] {
+function wrapLines(text: string, font: string, maxWidth: number, ls = 0): string[] {
   const ctx = measureCtx();
   const out: string[] = [];
   if (!ctx) return out;
   ctx.font = font;
+  // ctx.letterSpacing shifts measured widths exactly like the engine's
+  // letter_spacing attr; cast: the property is newer than the DOM lib types
+  (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = ls ? `${ls}px` : '0px';
   for (const para of text.split('\n')) {
     const words = para.split(/\s+/).filter(Boolean);
     if (!words.length) {
@@ -92,21 +134,22 @@ function wrapLines(text: string, font: string, maxWidth: number): string[] {
   return out;
 }
 
-function wrappedMetrics(text: string, font: string, maxWidth: number) {
+function wrappedMetrics(text: string, font: string, maxWidth: number, ls = 0) {
   const ctx = measureCtx();
   if (!ctx) return null;
   ctx.font = font;
-  const lines = wrapLines(text, font, maxWidth);
+  (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = ls ? `${ls}px` : '0px';
+  const lines = wrapLines(text, font, maxWidth, ls);
   let maxW = 0;
   for (const ln of lines) maxW = Math.max(maxW, ctx.measureText(ln).width);
   return { lines: lines.length, w: maxW };
 }
 
-function fitEngineFs(text: string, family: string, innerW: number, innerH: number, maxLines: number): number {
+function fitEngineFs(text: string, family: string, innerW: number, innerH: number, maxLines: number, ls = 0, lh = 1.2): number {
   const fits = (fs: number) => {
-    const m = wrappedMetrics(text, `${fs}px ${family ? `"${family}"` : 'sans-serif'}`, innerW);
+    const m = wrappedMetrics(text, `${fs}px ${family ? `"${family}"` : 'sans-serif'}`, innerW, ls);
     if (!m) return false;
-    return m.w <= innerW && m.lines * fs * 1.2 <= innerH && m.lines <= maxLines;
+    return m.w <= innerW && m.lines * fs * lh <= innerH && m.lines <= maxLines;
   };
   let low = 0;
   let high = 1;
@@ -128,13 +171,16 @@ function engineFsForBlock(block: Block, opts: Opts, box: Box): number {
   const innerW = Math.max(box.w - 2 * inset, 8);
   const innerH = Math.max(box.h - 2 * inset, 8);
   const text = block.text ?? '';
+  const fam = famOf(block, opts);
+  const ls = lsOf(block);
+  const lh = lhOf(block);
   const fsOf = (raw: number) => Math.max(15, Math.min(128, Math.max(8, Math.round(raw))));
   if (typeof block.fixed_size === 'number' && block.fixed_size > 0) return fsOf(block.fixed_size);
   if (opts.size > 0) return fsOf(opts.size);
-  let fs = fitEngineFs(text, opts.font, innerW, innerH, 3);
+  let fs = fitEngineFs(text, fam, innerW, innerH, 3, ls, lh);
   const detected = block.font_size ?? 0;
-  if (fs + 6 < detected) fs = Math.max(fs, fitEngineFs(text, opts.font, innerW, innerH, 6));
-  if (fs + 6 < detected) fs = Math.max(fs, fitEngineFs(text, opts.font, innerW, innerH, 8));
+  if (fs + 6 < detected) fs = Math.max(fs, fitEngineFs(text, fam, innerW, innerH, 6, ls, lh));
+  if (fs + 6 < detected) fs = Math.max(fs, fitEngineFs(text, fam, innerW, innerH, 8, ls, lh));
   return fsOf(fs);
 }
 
@@ -179,6 +225,26 @@ export default function PageEditor({
   const [zoom, setZoom] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
+  // Space held = temporary pan (Koharu-style), also left-drag on empty canvas
+  const spaceRef = useRef(false);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+      spaceRef.current = true;
+      e.preventDefault(); // never page-scroll while the editor owns Space
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === 'Space') spaceRef.current = false;
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
   const [selected, setSelected] = useState<number | null>(null);
   const [hidden, setHidden] = useState<Set<number>>(new Set());
   // live-composite canvas + cached base bitmaps (WYSIWYG editor core)
@@ -567,18 +633,24 @@ export default function PageEditor({
   function paintBlock(ctx: CanvasRenderingContext2D, b: Block, dx: number, dy: number) {
     const box = bboxOf(b);
     const fs = engineFsForBlock(b, opts, box);
-    const fontStr = `${fs}px ${opts.font ? `"${opts.font}"` : 'sans-serif'}`;
+    const fontStr = fontStrOf(fs, b, opts);
+    const ls = lsOf(b);
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = ls ? `${ls}px` : '0px';
     const inset = insetOf(box);
     const innerW = Math.max(box.w - 2 * inset, 8);
-    const lines = wrapLines(b.text ?? '', fontStr, innerW);
-    const lh = fs * 1.2;
+    const lines = wrapLines(b.text ?? '', fontStr, innerW, ls);
+    const lh = fs * lhOf(b);
     const totalH = lines.length * lh;
-    const cx = box.x + box.w / 2 - dx;
+    const align = alignOf(b);
+    const x =
+      align === 'left' ? box.x + inset - dx
+      : align === 'right' ? box.x + box.w - inset - dx
+      : box.x + box.w / 2 - dx;
     const cy = box.y + box.h / 2 - dy;
     ctx.font = fontStr;
-    ctx.textAlign = 'center';
+    ctx.textAlign = align;
     ctx.textBaseline = 'alphabetic';
-    const fill = opts.fgOn ? opts.fg : '#111111';
+    const fill = fillOf(b, opts);
     const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
     lines.forEach((ln, i) => {
       if (!ln) return;
@@ -588,10 +660,10 @@ export default function PageEditor({
         ctx.lineWidth = outW * 2;
         ctx.lineJoin = 'round';
         ctx.miterLimit = 2;
-        ctx.strokeText(ln, cx, y);
+        ctx.strokeText(ln, x, y);
       }
       ctx.fillStyle = fill;
-      ctx.fillText(ln, cx, y);
+      ctx.fillText(ln, x, y);
     });
   }
 
@@ -869,7 +941,10 @@ export default function PageEditor({
           ref={scrollRef}
           className="absolute inset-0 overflow-auto"
           onPointerDown={(e) => {
-            if (e.button !== 1) return; // middle button = pan
+            // pan: middle button always; left button when Space is held or in
+            // edit mode (brackets stopPropagation, so a left-drag that reaches
+            // here started on empty canvas)
+            if (!(e.button === 1 || (e.button === 0 && (spaceRef.current || mode === 'edit')))) return;
             e.preventDefault();
             const el = scrollRef.current;
             if (!el) return;
@@ -967,6 +1042,7 @@ export default function PageEditor({
                   box={boxes[i]}
                   scale={scale}
                   opts={opts}
+                  spaceRef={spaceRef}
                   selected={selected === i}
                   onSelect={() => setSelected(i)}
                   onChange={(next) => patch(i, next)}
@@ -979,6 +1055,25 @@ export default function PageEditor({
                 />
               )
             )}
+          {scale > 0 && selected != null && natural && blocks[selected]?.bubble_polygon && (
+            /* real bubble outline of the selected block (engine-computed) */
+            <svg
+              className="absolute inset-0 w-full h-full pointer-events-none"
+              style={{ zIndex: 38 }}
+              viewBox={`0 0 ${natural.w} ${natural.h}`}
+              preserveAspectRatio="none"
+            >
+              <polygon
+                points={(blocks[selected].bubble_polygon as [number, number][])
+                  .map((p) => `${p[0]},${p[1]}`)
+                  .join(' ')}
+                fill="rgba(244,63,94,0.06)"
+                stroke="#f43f5e"
+                strokeWidth={Math.max(1.5, natural.w / 700)}
+                strokeDasharray="10 7"
+              />
+            </svg>
+          )}
           {scale > 0 &&
             rendered.map((r, i) => (
               <div
@@ -1123,6 +1218,114 @@ export default function PageEditor({
               />
             </label>
           </div>
+          {selected != null && selected < blocks.length && (() => {
+            const b = blocks[selected];
+            const st = (p: Partial<Block>) => {
+              pushUndo();
+              setBlocks((bs) => bs.map((x, i) => (i === selected ? { ...x, ...p } : x)));
+              setDirty(true);
+              setRendered([]);
+            };
+            return (
+              <div className="p-2.5 border-b text-xs flex flex-col gap-2 bg-rose-500/5">
+                <div className="font-semibold text-rose-600 flex items-center justify-between">
+                  <span>Style blok #{selected + 1}</span>
+                  <button
+                    type="button"
+                    className="text-[10px] underline text-neutral-500 hover:text-neutral-800"
+                    onClick={() =>
+                      st({ family: null, italic: null, weight: null, letter_spacing: null, line_height: null, align: null, fg_color: null })
+                    }
+                    title="hapus semua override per-blok; kembali ikut opsi global"
+                  >
+                    reset
+                  </button>
+                </div>
+                <label className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 text-neutral-500">Font</span>
+                  <select
+                    value={typeof b.family === 'string' ? b.family : ''}
+                    onChange={(e) => st({ family: e.target.value || null })}
+                    className="flex-1 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                  >
+                    <option value="">Ikut global</option>
+                    <option value="Anime Ace v05">Manga (Anime Ace)</option>
+                    <option value="Comic Shanns">Barat (Comic Shanns)</option>
+                  </select>
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => st({ weight: boldOf(b) ? null : 700 })}
+                    className={`w-7 h-6 border rounded text-[11px] font-bold ${boldOf(b) ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900' : 'bg-white dark:bg-neutral-900'}`}
+                    title="bold"
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => st({ italic: b.italic ? null : true })}
+                    className={`w-7 h-6 border rounded text-[11px] italic ${b.italic ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900' : 'bg-white dark:bg-neutral-900'}`}
+                    title="italic"
+                  >
+                    I
+                  </button>
+                  <select
+                    value={alignOf(b)}
+                    onChange={(e) => st({ align: e.target.value })}
+                    className="border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    title="perataan baris teks"
+                  >
+                    <option value="left">Kiri</option>
+                    <option value="center">Tengah</option>
+                    <option value="right">Kanan</option>
+                  </select>
+                  <span className="ml-auto text-neutral-500">Warna</span>
+                  <input
+                    type="color"
+                    value={Array.isArray(b.fg_color) ? '#' + (b.fg_color as [number, number, number]).map((v) => v.toString(16).padStart(2, '0')).join('') : (opts.fgOn ? opts.fg : '#111111')}
+                    onChange={(e) => {
+                      const h = e.target.value;
+                      const rgb: [number, number, number] = [
+                        parseInt(h.slice(1, 3), 16),
+                        parseInt(h.slice(3, 5), 16),
+                        parseInt(h.slice(5, 7), 16),
+                      ];
+                      st({ fg_color: rgb });
+                    }}
+                    className="w-7 h-6 border rounded"
+                    title="warna teks blok ini"
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="text-neutral-500">Ukuran</span>
+                  <input
+                    type="number" min={0} max={200} placeholder="auto"
+                    value={b.fixed_size ?? ''}
+                    onChange={(e) => { const v = Number(e.target.value); st({ fixed_size: v > 0 ? v : null }); }}
+                    className="w-12 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    title="ukuran px tetap untuk blok ini (kosong = auto-fit)"
+                  />
+                  <span className="text-neutral-500">Regang</span>
+                  <input
+                    type="number" step={0.5} placeholder="0"
+                    value={typeof b.letter_spacing === 'number' ? b.letter_spacing : ''}
+                    onChange={(e) => { const v = Number(e.target.value); st({ letter_spacing: Number.isFinite(v) && v !== 0 ? v : null }); }}
+                    className="w-11 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    title="jarak antar huruf (px)"
+                  />
+                  <span className="text-neutral-500">Baris</span>
+                  <input
+                    type="number" step={0.05} min={0} placeholder="1.2"
+                    value={typeof b.line_height === 'number' ? b.line_height : ''}
+                    onChange={(e) => { const v = Number(e.target.value); st({ line_height: v > 0 ? v : null }); }}
+                    className="w-11 border rounded px-1 py-0.5 bg-white dark:bg-neutral-900"
+                    title="tinggi baris (rasio thd ukuran font)"
+                  />
+                </div>
+              </div>
+            );
+          })()}
           <div className="flex-1 min-h-0 overflow-y-auto p-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold mb-1.5">
               Layers
@@ -1211,8 +1414,10 @@ export default function PageEditor({
               <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
               <p className="mt-1">
                 Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Klik kurung →
-                teks bisa langsung diedit di tempatnya. Ctrl+scroll = zoom, drag tombol tengah =
-                geser kanvas.
+                teks bisa langsung diedit di tempatnya, panel &quot;Style blok&quot; di kanan membuka
+                font/warna/ukuran per blok, dan outline balon aslinya ikut di-highlight.
+                Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas
+                (di mode edit, drag di area kosong juga menggeser).
               </p>
             </details>
           </div>
@@ -1228,6 +1433,7 @@ function BlockBox({
   box,
   scale,
   opts,
+  spaceRef,
   selected,
   onSelect,
   onChange,
@@ -1237,6 +1443,7 @@ function BlockBox({
   box: Box;
   scale: number;
   opts: Opts;
+  spaceRef: React.MutableRefObject<boolean>;
   selected: boolean;
   onSelect: () => void;
   onChange: (b: Block) => void;
@@ -1255,13 +1462,15 @@ function BlockBox({
   const fsImg = engineFsForBlock(block, opts, box);
   const fontPx = Math.max(6, fsImg * scale);
   const insetPx = insetOf(box) * scale;
-  const fontCss = opts.font ? `"${opts.font}"` : 'sans-serif';
+  const ls = lsOf(block);
+  const fontCssStr = fontStrOf(fontPx, block, opts);
   const metrics = wrappedMetrics(
     block.text ?? '',
-    `${fontPx}px ${fontCss}`,
+    fontCssStr,
     Math.max(10, width - 2 * insetPx),
+    ls,
   );
-  const linesH = (metrics ? metrics.lines : 1) * fontPx * 1.2;
+  const linesH = (metrics ? metrics.lines : 1) * fontPx * lhOf(block);
 
   const drag = useRef<{
     mode: string;
@@ -1272,6 +1481,7 @@ function BlockBox({
   } | null>(null);
 
   const onPointerDown = (mode: string) => (e: React.PointerEvent) => {
+    if (spaceRef.current) return; // Space = pan passthrough, never bracket drag
     e.preventDefault();
     e.stopPropagation();
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -1314,15 +1524,19 @@ function BlockBox({
   // composite canvas (font, padding, centering, outline via text-shadow)
   const editStyle: React.CSSProperties = {
     fontSize: fontPx,
-    textAlign: 'center',
-    lineHeight: 1.2,
+    textAlign: alignOf(block),
+    lineHeight: lhOf(block),
     paddingLeft: insetPx,
     paddingRight: insetPx,
     paddingTop: Math.max(0, (height - linesH) / 2),
     caretColor: '#0ea5e9',
   };
-  if (opts.font) editStyle.fontFamily = fontCss;
-  editStyle.color = opts.fgOn ? opts.fg : '#111111';
+  const famCss = famOf(block, opts);
+  if (famCss) editStyle.fontFamily = `"${famCss}"`;
+  if (boldOf(block)) editStyle.fontWeight = 700;
+  if (block.italic) editStyle.fontStyle = 'italic';
+  if (ls) editStyle.letterSpacing = `${ls * scale}px`;
+  editStyle.color = fillOf(block, opts);
   if (opts.outOn) {
     const o = Math.max(1, (opts.outW || 2) * scale);
     editStyle.textShadow = [

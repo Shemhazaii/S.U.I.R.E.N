@@ -175,6 +175,26 @@ pub struct TextBlock {
     pub skip_translate: bool,
     pub language: Option<LanguageWrapper>,
     pub translations: HashMap<String, String>,
+    /// Editor per-block style overrides (Koharu TypeBar parity).
+    /// None = inherit the global render config.
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub weight: Option<u16>,
+    #[serde(default)]
+    pub letter_spacing: Option<f32>,
+    #[serde(default)]
+    pub line_height: Option<f32>,
+    /// "left" | "center" | "right"
+    #[serde(default)]
+    pub align: Option<String>,
+    /// Engine-computed bubble outline polygon in page pixels — the shape the
+    /// renderer actually fit the text into. Editor display only; the renderer
+    /// overwrites it per pass, so hand-edits never break rendering.
+    #[serde(default)]
+    pub bubble_polygon: Option<Vec<[f64; 2]>>,
 }
 
 impl TextBlock {
@@ -325,6 +345,13 @@ impl TextBlock {
                 lines,
                 language: None,
                 translations: translations.into_iter().collect(),
+                family: None,
+                italic: None,
+                weight: None,
+                letter_spacing: None,
+                line_height: None,
+                align: None,
+                bubble_polygon: None,
             },
             offset,
         ))
@@ -455,6 +482,13 @@ impl TextBlock {
             bg_color,
             translations: Default::default(),
             skip_translate: false,
+            family: None,
+            italic: None,
+            weight: None,
+            letter_spacing: None,
+            line_height: None,
+            align: None,
+            bubble_polygon: None,
         }
     }
 }
@@ -1000,6 +1034,13 @@ mod tests {
             skip_translate: false,
             language: None,
             translations: Default::default(),
+            family: None,
+            italic: None,
+            weight: None,
+            letter_spacing: None,
+            line_height: None,
+            align: None,
+            bubble_polygon: None,
         };
         let obb = block.obb().expect("obb");
         assert!(obb.w < obb.h, "tall box must keep w<h, got {}x{}", obb.w, obb.h);

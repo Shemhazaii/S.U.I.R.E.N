@@ -220,26 +220,34 @@ impl PngRenderer {
 
             let size = (inner_w as usize, inner_h as usize);
             let render_block = RenderTextBlock {
-                align: match config.align {
-                    MyAlign::Left => Align::Left,
-                    MyAlign::Center => Align::Center,
-                    MyAlign::Right => Align::Right,
+                // per-block style beats the global config (Koharu TypeBar parity);
+                // colors included — an explicit per-box color is narrower intent
+                // than a global render option
+                align: match block.align.as_deref() {
+                    Some("left") => Align::Left,
+                    Some("right") => Align::Right,
+                    Some("center") => Align::Center,
+                    _ => match config.align {
+                        MyAlign::Left => Align::Left,
+                        MyAlign::Center => Align::Center,
+                        MyAlign::Right => Align::Right,
+                    },
                 },
                 default_font_size: config.font_size,
-                default_line_height: config.line_height,
+                default_line_height: block.line_height.unwrap_or(config.line_height),
                 vertical: false,
                 size,
                 texts: vec![Text {
                     text: trans.clone(),
-                    letter_spacing: config.letter_spacing,
-                    color: config.fg_color.or(block.fg_color),
-                    bg_color: config.bg_color.or(block.bg_color),
+                    letter_spacing: block.letter_spacing.or(config.letter_spacing),
+                    color: block.fg_color.or(config.fg_color),
+                    bg_color: block.bg_color.or(config.bg_color),
                     stretch: None,
-                    style: Style::Normal,
-                    weight: None,
-                    family: config.family.clone(),
+                    style: if block.italic.unwrap_or(false) { Style::Italic } else { Style::Normal },
+                    weight: block.weight.map(Weight),
+                    family: block.family.clone().or_else(|| config.family.clone()),
                     font_size: config.font_size,
-                    line_height: config.line_height,
+                    line_height: block.line_height.unwrap_or(config.line_height),
                 }],
                 outline_color: config.outline_color,
                 outline_width: config.outline_width,
@@ -524,6 +532,170 @@ fn mask_box(labels: &Mat, stats: &Mat, cx: f64, cy: f64, ow: f64, oh: f64) -> Op
     Some(((x, y, bw, bh), best))
 }
 
+/// Outline polygon (page pixels) of the bubble region hosting each block,
+/// using the same enclosed-light-region detection + inpaint-mask fallback as
+/// `render()`. `None` = no enclosed region (panel/sign text). Editor display
+/// only — never read back by the render path.
+pub fn bubble_polygons(exp: &Export) -> Vec<Option<Vec<[f64; 2]>>> {
+    // same base composition as render(): scan + inpaint overlay
+    let mut img = exp.get_image();
+    let overlay = exp.get_overlay();
+    img.apply_filter(&overlay, |a, b| unsafe {
+        if *b.get_unchecked(3) > 128 {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), a.as_mut_ptr(), 3);
+        }
+    });
+    if img.channels == 3 {
+        let (w, h) = (img.width as usize, img.height as usize);
+        img = img.add_a(vec![255; w * h]);
+    }
+    let (region_labels, region_stats, region_lum) = light_components(&img);
+    let (mask_labels, mask_stats) = mask_components(&overlay);
+    exp.blocks
+        .iter()
+        .map(|block| {
+            let obb = match block.obb() {
+                Some(o) => o,
+                None => return None,
+            };
+            if let Some(((x, y, bw, bh), label)) =
+                region_box(&region_labels, &region_stats, &region_lum, obb.x, obb.y, obb.w, obb.h)
+            {
+                return polygon_for_label(&region_labels, label, x, y, bw, bh);
+            }
+            if let Some(((x, y, bw, bh), label)) =
+                mask_box(&mask_labels, &mask_stats, obb.x, obb.y, obb.w, obb.h)
+            {
+                return polygon_for_label(&mask_labels, label, x, y, bw, bh);
+            }
+            None
+        })
+        .collect()
+}
+
+/// Outer contour of one component label, cropped to its bbox window,
+/// simplified with Douglas-Peucker (the OpenCV 5.1 bindings on this host
+/// lack approx_poly_dp). Page-coordinate points.
+fn polygon_for_label(labels: &Mat, label: i32, x: f64, y: f64, bw: f64, bh: f64) -> Option<Vec<[f64; 2]>> {
+    let sz = labels.size().ok()?;
+    let pad = 2i32;
+    let x0 = (x.floor() as i32 - pad).max(0);
+    let y0 = (y.floor() as i32 - pad).max(0);
+    let x1 = (x.ceil() as i32 + bw as i32 + pad).min(sz.width - 1);
+    let y1 = (y.ceil() as i32 + bh as i32 + pad).min(sz.height - 1);
+    let (ww, wh) = (x1 - x0 + 1, y1 - y0 + 1);
+    if ww < 4 || wh < 4 {
+        return None;
+    }
+    let mut bin: Vec<u8> = Vec::with_capacity((ww as usize) * (wh as usize));
+    for wy in 0..wh {
+        for wx in 0..ww {
+            let l = *labels.at_2d::<i32>(y0 + wy, x0 + wx).ok()?;
+            bin.push(if l == label { 255 } else { 0 });
+        }
+    }
+    let flat = Mat::from_slice(&bin).ok()?;
+    let mask = flat.reshape(1, wh).ok()?.clone_pointee();
+    let mut contours = opencv::core::Vector::<opencv::core::Vector<Point>>::new();
+    imgproc::find_contours(
+        &mask,
+        &mut contours,
+        imgproc::RETR_EXTERNAL,
+        imgproc::CHAIN_APPROX_SIMPLE,
+        Point::default(),
+    )
+    .ok()?;
+    let best = contours
+        .iter()
+        .max_by(|a, b| poly_area(a).partial_cmp(&poly_area(b)).unwrap_or(std::cmp::Ordering::Equal))?;
+    if best.len() < 3 {
+        return None;
+    }
+    let pts: Vec<[f64; 2]> = best
+        .iter()
+        .map(|p| [(x0 + p.x) as f64, (y0 + p.y) as f64])
+        .collect();
+    let per = poly_perimeter(&pts);
+    let eps = (per * 0.004).clamp(1.5, 6.0);
+    Some(douglas_peucker(&pts, eps))
+}
+
+fn poly_area(c: &opencv::core::Vector<Point>) -> f64 {
+    let s = c.as_slice();
+    let n = s.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0f64;
+    for i in 0..n {
+        let p = s[i];
+        let q = s[(i + 1) % n];
+        a += p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64;
+    }
+    (a / 2.0f64).abs()
+}
+
+fn poly_perimeter(pts: &[[f64; 2]]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        s += ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    }
+    s
+}
+
+/// Recursive Douglas-Peucker on a closed polygon (first point re-appended
+/// internally, dropped from the result).
+fn douglas_peucker(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let n = pts.len();
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ax, ay) = (pts[a][0], pts[a][1]);
+        let (bx, by) = (pts[b][0], pts[b][1]);
+        let (dx, dy) = (bx - ax, by - ay);
+        let len = (dx * dx + dy * dy).sqrt();
+        let mut worst = 0.0f64;
+        let mut idx = a;
+        for i in (a + 1)..b {
+            let d = if len == 0.0 {
+                ((pts[i][0] - ax).powi(2) + (pts[i][1] - ay).powi(2)).sqrt()
+            } else {
+                ((pts[i][0] - ax) * dy - (pts[i][1] - ay) * dx).abs() / len
+            };
+            if d > worst {
+                worst = d;
+                idx = i;
+            }
+        }
+        if worst > eps {
+            keep[idx] = true;
+            stack.push((a, idx));
+            stack.push((idx, b));
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if keep[i] {
+            out.push(pts[i]);
+        }
+    }
+    // drop the duplicated closing point if the contour came closed
+    if out.len() > 3 && out[0] == out[out.len() - 1] {
+        out.pop();
+    }
+    out
+}
+
 impl Default for PngRenderConfig {
     fn default() -> Self {
         Self {
@@ -703,13 +875,19 @@ impl PngRenderer {
     /// family name is ever consulted, so lettering fonts that declare a
     /// non-400 weight in their OS/2 table (Anime Ace ships as Light/300)
     /// silently fall back to the default sans. Echo the registered face's
-    /// own weight into attrs when the caller didn't request one.
-    fn family_weight(&self, family: &str) -> Option<Weight> {
+    /// own weight into attrs — the one nearest the caller's request — so the
+    /// requested family actually matches; single-face display fonts cannot
+    /// synthesize bold, and a real comic font at its native weight beats a
+    /// synthetic-bold sans fallback.
+    fn family_weight(&self, family: &str, want: Option<Weight>) -> Option<Weight> {
+        let want = want.map(|w| w.0 as i32).unwrap_or(400);
         self.font_system
             .db()
             .faces()
-            .find(|f| f.families.iter().any(|(n, _)| n == family))
-            .map(|f| Weight(f.weight.0))
+            .filter(|f| f.families.iter().any(|(n, _)| n == family))
+            .map(|f| ((f.weight.0 as i32 - want).abs(), Weight(f.weight.0)))
+            .min_by_key(|(d, _)| *d)
+            .map(|(_, w)| w)
     }
 
     fn create_buffer(&mut self, text: &RenderTextBlock, color_map: &mut ColorMap) -> Buffer {
@@ -718,9 +896,9 @@ impl PngRenderer {
         let fam_weights: Vec<Option<Weight>> = text
             .texts
             .iter()
-            .map(|v| match (&v.family, v.weight) {
-                (Some(f), None) => self.family_weight(f),
-                _ => None,
+            .map(|v| match &v.family {
+                Some(f) => self.family_weight(f, v.weight),
+                None => None,
             })
             .collect();
         let attrs = Attrs::new();
