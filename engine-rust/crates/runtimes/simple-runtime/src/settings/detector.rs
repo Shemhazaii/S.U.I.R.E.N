@@ -23,5 +23,15 @@ pub struct DetectorSettings {
     pub preprocessor: PreprocessorOptions,
     /// Detector specific options
     pub options: DefaultOptions,
+    /// SFX fallback: when the primary pass finds NO text areas on a page,
+    /// rerun the same detector at lowered thresholds to catch hand-drawn
+    /// sound effects/onomatopoeia, keeping only dense-ink text-sized
+    /// candidates. Gated to zero-area pages, so normal pages pay nothing.
+    #[serde(default = "sfx_pass_default")]
+    pub sfx_pass: bool,
     // todo: skip mask generation
+}
+
+fn sfx_pass_default() -> bool {
+    true
 }
