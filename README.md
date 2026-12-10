@@ -59,7 +59,7 @@ skills/suiren/ drop-in skill for coding agents
 ## Quick start
 
 1. Grab the **AppImage** from the [latest release](../../releases) (also ships a `.deb`):
-   `chmod +x Suiren\ Translate_0.2.0_amd64.AppImage && ./Suiren\ Translate_0.2.0_amd64.AppImage`
+   `chmod +x Suiren\ Translate_0.3.0_amd64.AppImage && ./Suiren\ Translate_0.3.0_amd64.AppImage`
 2. First run downloads nothing except optional models — the pipeline starts with the bundled defaults. Use the in-app **Unduh model** buttons to fetch Hy-MT3 (~4.4 GB GGUF).
 3. Drop a CBZ. Done. Download the translated CBZ.
 
