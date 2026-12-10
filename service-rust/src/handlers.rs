@@ -953,21 +953,35 @@ pub async fn retry_page(
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
     }
     let job = match registry.get(&job_id) {
-        Some(job) if job.kind == "batch" => job,
+        Some(job) if job.kind == "batch" || job.kind == "single" => job,
         Some(_) => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
         None => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
     };
     if job.status != "COMPLETED" && job.status != "FAILED" {
         return Ok(error(
             StatusCode::CONFLICT,
-            "Cannot retry while the batch job is running",
+            "Cannot retry while the job is running",
         ));
     }
 
-    let in_root = storage.extracted(&job_id);
+    let is_single = job.kind == "single";
+    // batch keeps its source in uploads/<job>/extracted/; single keeps one
+    // input.<ext> in uploads/<job>/ (fallback: results/<job>/originals/)
+    let in_root = if is_single {
+        storage.uploads(&job_id)
+    } else {
+        storage.extracted(&job_id)
+    };
     let mut found: Option<PathBuf> = None;
-    if in_root.is_dir() {
-        let mut stack = vec![in_root.clone()];
+    let mut candidates = vec![in_root];
+    if is_single {
+        candidates.push(storage.results(&job_id).join("originals"));
+    }
+    for start in candidates {
+        if found.is_some() || !start.is_dir() {
+            continue;
+        }
+        let mut stack = vec![start.clone()];
         while let Some(dir) = stack.pop() {
             if found.is_some() {
                 break;
@@ -1011,7 +1025,11 @@ pub async fn retry_page(
         "translator": job.translator,
         "save_step_outputs": false,
         "persist_result": false,
-        "output_folder": format!("files/results/{job_id}/translated"),
+        "output_folder": if is_single {
+            format!("files/results/{job_id}")
+        } else {
+            format!("files/results/{job_id}/translated")
+        },
         "retry_page": page,
     });
     if let Some(f) = &job.font_family {
