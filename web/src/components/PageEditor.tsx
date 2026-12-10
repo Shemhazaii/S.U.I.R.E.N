@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
-import { Download, X } from 'lucide-react';
+import { ArrowLeft, Download } from 'lucide-react';
 
 type Pt = { x: number; y: number };
 
@@ -1004,12 +1004,11 @@ export default function PageEditor({
   const boxes = useMemo(() => blocks.map(bboxOf), [blocks]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-background" onClick={onClose}>
-      <div className="h-dvh flex flex-col" onClick={(e) => e.stopPropagation()}>
+    <div className="h-dvh flex flex-col bg-background">
         {/* editor toolbar, same shell as the rest of the app */}
         <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
-          <Button size="icon-sm" variant="ghost" aria-label="Tutup" onClick={onClose}>
-            <X className="size-4" />
+          <Button size="icon-sm" variant="ghost" aria-label="Kembali" title="kembali ke daftar job" onClick={onClose}>
+            <ArrowLeft className="size-4" />
           </Button>
           <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
           {onDownload && kind === 'batch' && (
@@ -1794,7 +1793,6 @@ export default function PageEditor({
         </div>
         </div>
       </div>
-    </div>
   );
 }
 

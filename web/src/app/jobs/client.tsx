@@ -42,9 +42,6 @@ export default function JobDetailClient() {
   const [status, setStatus] = useState<Status | null>(null);
   const [pages, setPages] = useState<Page[]>([]);
   const [editing, setEditing] = useState<Page | null>(null);
-  // once the user closes the editor we stop auto-reopening it and show the
-  // summary card instead
-  const [editorDismissed, setEditorDismissed] = useState(false);
   const [name, setName] = useState('');
   const [toast, setToast] = useState('');
 
@@ -158,14 +155,14 @@ export default function JobDetailClient() {
 
   const running = status && !['COMPLETED', 'FAILED'].includes(status.status);
 
-  // batch flow has no page grid anymore: when the job is done, go straight
-  // into the editor (all per-page actions — edit, retry, compare original —
-  // live inside it). Closing the editor lands on the summary card.
+  // batch flow has no page grid anymore: when the job is done, this route
+  // renders the editor directly (all per-page actions — edit, retry, compare
+  // original — live inside it).
   useEffect(() => {
-    if (editorDismissed || editing || running) return;
+    if (editing || running) return;
     const first = pages.find((p) => p.result);
     if (first) setEditing(first);
-  }, [pages, editing, editorDismissed, running]);
+  }, [pages, editing, running]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -181,6 +178,32 @@ export default function JobDetailClient() {
       ? Math.round(((status.completedImages + status.failedImages) / status.totalImages) * 100)
       : 0
     : 0;
+
+  // the editor is a full page now, not an overlay: as soon as the job has a
+  // result this route renders the editor directly (no job-detail wrapper
+  // behind it, no popup transition)
+  if (editing?.result) {
+    return (
+      <PageEditor
+        jobId={id}
+        page={editing.key}
+        resultPath={editing.result.name}
+        pageList={pages
+          .filter((p) => p.result)
+          .map((p) => ({ key: p.key, name: p.result!.name }))}
+        onSwitch={(item) => {
+          const pg = pages.find((p) => p.key === item.key);
+          if (pg) setEditing(pg);
+        }}
+        kind={kind === 'batch' ? 'batch' : 'single'}
+        onDownload={download}
+        onClose={() => router.push('/')}
+        onSaved={() => {
+          load();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="h-dvh flex flex-col">
@@ -253,35 +276,9 @@ export default function JobDetailClient() {
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
         <div className="h-full grid place-items-center">
-          {editorDismissed ? (
-            <div className="grid gap-3 justify-items-center text-center max-w-md">
-              <p className="text-sm text-muted-foreground">
-                {pages.filter((p) => p.result).length}/{pages.length} {t('detail.pages')} ·{' '}
-                {status?.status === 'COMPLETED' ? 'selesai' : status?.status}
-              </p>
-              <Button
-                onClick={() => {
-                  const first = pages.find((p) => p.result);
-                  if (first) {
-                    setEditorDismissed(false);
-                    setEditing(first);
-                  }
-                }}
-                disabled={!pages.some((p) => p.result)}
-              >
-                <Pencil className="size-3.5 mr-1.5" /> {t('page.edit')}
-              </Button>
-              <p className="text-xs text-muted-foreground">
-                {kind === 'batch'
-                  ? 'ZIP / CBZ ada di toolbar atas; di dalam editor ada ↻ terjemahkan ulang halaman dan 👁 lihat halaman asli.'
-                  : 'di dalam editor kamu bisa koreksi teks, gaya huruf, dan render ulang halaman.'}
-              </p>
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              {running ? t('detail.loading') : 'menyiapkan editor…'}
-            </p>
-          )}
+          <p className="text-sm text-muted-foreground">
+            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'job gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
+          </p>
         </div>
       </div>
 
@@ -291,32 +288,6 @@ export default function JobDetailClient() {
         {status && <span>· {status.status}</span>}
         <span className="ml-auto tabular-nums">{id.slice(0, 8)}</span>
       </footer>
-
-      {editing?.result && (
-        <PageEditor
-          jobId={id}
-          page={editing.key}
-          resultPath={editing.result.name}
-          pageList={pages
-            .filter((p) => p.result)
-            .map((p) => ({ key: p.key, name: p.result!.name }))}
-          onSwitch={(item) => {
-            const pg = pages.find((p) => p.key === item.key);
-            if (pg) setEditing(pg);
-          }}
-          kind={kind === 'batch' ? 'batch' : 'single'}
-          onDownload={download}
-          onClose={() => {
-            // keep the editor mounted while the route changes; clearing its
-            // state first flashes the job-detail wrapper behind the overlay
-            // for a split second before landing on the main menu
-            router.push('/');
-          }}
-          onSaved={() => {
-            load();
-          }}
-        />
-      )}
     </div>
   );
 }
