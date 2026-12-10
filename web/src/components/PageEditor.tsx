@@ -613,8 +613,16 @@ export default function PageEditor({
     try {
       const res = await fetch(`${apiUrl}/pages`);
       const d = await res.json().catch(() => null);
-      const e = (d?.pages || []).find((p: { name: string }) => p.name === resultPath);
-      return e?.modifiedAt ?? 0;
+      // Watch EVERY artifact of this page, not just one file: batch retries
+      // rewrite translated/<page>.png (+backgrounds/blocks), single retries
+      // rewrite the flat root <stem>.png while translated.png stays stale.
+      const stem = page.replace(/\.[^.]+$/, '');
+      const times: number[] = [];
+      for (const p of d?.pages || []) {
+        const base = (p.name.split('/').pop() || '').replace(/\.[^.]+$/, '');
+        if (base === stem) times.push(p.modifiedAt ?? 0);
+      }
+      return times.length ? Math.max(...times) : 0;
     } catch {
       return 0;
     }

@@ -1055,7 +1055,7 @@ pub async fn retry_page(
                 warn!("engine page retry failed: {job_id} {page}: {err}");
                 return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
             }
-            if registry.get(&job_id).is_some() {
+            if registry.get(&job_id).is_some() && !is_single {
                 if let Err(e) = storage.package_batch(&job_id) {
                     warn!("re-packaging after retry failed for {job_id}: {e}");
                 }
