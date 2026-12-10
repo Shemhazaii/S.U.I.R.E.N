@@ -39,9 +39,20 @@ struct Llama(Mutex<Option<std::process::Child>>);
 /// Where/how to (re)spawn llama-server; set once during setup so Tauri
 /// commands can restart it when the user flips GPU/CPU mode.
 struct LlamaCtx(std::sync::OnceLock<(std::path::PathBuf, String)>);
+/// Engine root, set once during setup so the EP toggle can respawn the engine.
+struct EngineCtx(std::sync::OnceLock<std::path::PathBuf>);
 
 fn llama_cpu_flag(data_dir: &Path) -> bool {
     std::fs::read_to_string(data_dir.join("llama-cpu"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// True when the engine's ONNX models (detector/OCR/inpainter) may run on the
+/// GPU. Default false: the translator GGUF usually fills the card, and an
+/// accidental OOM kills every sidecar. Opt-in via the UI toggle.
+fn engine_gpu_flag(data_dir: &Path) -> bool {
+    std::fs::read_to_string(data_dir.join("engine-gpu"))
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
 }
@@ -68,11 +79,20 @@ fn endpoint_live(base: &str) -> bool {
 
 /// Prefer the flagship model, then lighter ones; last resort: any GGUF in the
 /// models dir. SUIREN_GGUF overrides everything.
-fn find_gguf(engine_root: &Path) -> Option<PathBuf> {
+fn find_gguf(engine_root: &Path, preferred: Option<&str>) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SUIREN_GGUF") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    // Explicit pick from the settings dialog ('llama-model' flag file).
+    if let Some(name) = preferred.filter(|s| !s.trim().is_empty()) {
+        for dir in [engine_root.join("models"), engine_root.join("files/models")] {
+            let f = dir.join(name.trim());
+            if f.is_file() {
+                return Some(f);
+            }
         }
     }
     const PREF: [&str; 3] = [
@@ -152,7 +172,14 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     cmd.args(["ws", "--port", "30790"])
         .current_dir(engine_root)
         .env("ENGINE_ROOT", engine_root)
-        .env("ENGINE_EP", "cpu")
+        .env(
+            "ENGINE_EP",
+            if engine_gpu_flag(&app.path().app_data_dir().unwrap_or_default()) {
+                "cuda"
+            } else {
+                "cpu"
+            },
+        )
         .env("ORT_DYLIB_PATH", &ort)
         .env("LD_LIBRARY_PATH", &ort_dir)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
@@ -191,7 +218,14 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
         eprintln!("suiren: translator endpoint {base} already live, not starting llama-server");
         return true;
     }
-    let gguf = match find_gguf(engine_root) {
+    let preferred = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join("llama-model")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let gguf = match find_gguf(engine_root, preferred.as_deref()) {
         Some(g) => g,
         None => return false, // not downloaded yet — the watcher will retry
     };
@@ -254,6 +288,14 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
             "--port",
             &port,
         ])
+        // GPU mode: park the model in RAM after 2 idle minutes so the engine
+        // (or anything else) can use VRAM while the user edits; the next
+        // translate request wakes it back up automatically.
+        .args(if cpu {
+            Vec::new()
+        } else {
+            vec!["--sleep-idle-seconds", "120"]
+        })
         .env("LD_LIBRARY_PATH", &libpath)
         .spawn();
     match spawned {
@@ -353,6 +395,61 @@ fn set_llama_mode(app: tauri::AppHandle, cpu: bool) -> Result<bool, String> {
     Ok(cpu)
 }
 
+/// Filename of the GGUF llama-server loads ("" = auto: heuristics order).
+#[tauri::command]
+fn get_llama_model(app: tauri::AppHandle) -> String {
+    let path = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_default()
+        .join("llama-model");
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Pick the GGUF llama-server loads and restart it so the swap happens now.
+#[tauri::command]
+fn set_llama_model(app: tauri::AppHandle, filename: String) -> Result<String, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("llama-model"), filename.trim())
+        .map_err(|e| e.to_string())?;
+    if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
+        try_start_llama(&app, root, base);
+    }
+    Ok(filename)
+}
+
+/// true = engine ONNX models (detect/OCR/inpaint) run on the GPU.
+#[tauri::command]
+fn get_engine_mode(app: tauri::AppHandle) -> bool {
+    engine_gpu_flag(&app.path().app_data_dir().unwrap_or_default())
+}
+
+/// Flip the engine execution provider and restart the engine sidecar now.
+/// In-flight pages of a running job fail as ordinary page failures; the job
+/// can be retried once the engine dot is green again.
+#[tauri::command]
+fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("engine-gpu"), if gpu { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if let Some(root) = app.state::<EngineCtx>().0.get() {
+        start_engine(&app, root);
+    }
+    Ok(gpu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -368,33 +465,48 @@ pub fn run() {
         .manage(Engine(Mutex::new(None)))
         .manage(Llama(Mutex::new(None)))
         .manage(LlamaCtx(std::sync::OnceLock::new()))
-        .invoke_handler(tauri::generate_handler![get_llama_mode, set_llama_mode])
+        .manage(EngineCtx(std::sync::OnceLock::new()))
+        .invoke_handler(tauri::generate_handler![
+            get_llama_mode,
+            set_llama_mode,
+            get_llama_model,
+            set_llama_model,
+            get_engine_mode,
+            set_engine_mode
+        ])
         .setup(|app| {
-            // Native menu bar so the app behaves like a desktop app
-            // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
-            let open = tauri::menu::MenuItemBuilder::with_id("open", "Open file…")
-                .accelerator("CmdOrCtrl+O")
-                .build(app)?;
-            let quit = tauri::menu::PredefinedMenuItem::quit(app, None)?;
-            let file_menu = tauri::menu::SubmenuBuilder::new(app, "File")
-                .item(&open)
-                .separator()
-                .item(&quit)
-                .build()?;
-            let cut = tauri::menu::PredefinedMenuItem::cut(app, None)?;
-            let copy = tauri::menu::PredefinedMenuItem::copy(app, None)?;
-            let paste = tauri::menu::PredefinedMenuItem::paste(app, None)?;
-            let select_all = tauri::menu::PredefinedMenuItem::select_all(app, None)?;
-            let edit_menu = tauri::menu::SubmenuBuilder::new(app, "Edit")
-                .item(&cut)
-                .item(&copy)
-                .item(&paste)
-                .item(&select_all)
-                .build()?;
-            let menu = tauri::menu::MenuBuilder::new(app)
-                .items(&[&file_menu, &edit_menu])
-                .build()?;
-            app.set_menu(menu)?;
+            // On Linux: no native menu bar. tauri.linux.conf.json runs the
+            // window decorations-off (GNOME/Wayland's stock GTK headerbar and
+            // menubar cannot be themed per-app); the web UI renders its own
+            // themed titlebar instead, and GTK would otherwise show the menu
+            // as another un-themed gray strip.
+            if !cfg!(target_os = "linux") {
+                // Native menu bar so the app behaves like a desktop app
+                // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
+                let open = tauri::menu::MenuItemBuilder::with_id("open", "Open file…")
+                    .accelerator("CmdOrCtrl+O")
+                    .build(app)?;
+                let quit = tauri::menu::PredefinedMenuItem::quit(app, None)?;
+                let file_menu = tauri::menu::SubmenuBuilder::new(app, "File")
+                    .item(&open)
+                    .separator()
+                    .item(&quit)
+                    .build()?;
+                let cut = tauri::menu::PredefinedMenuItem::cut(app, None)?;
+                let copy = tauri::menu::PredefinedMenuItem::copy(app, None)?;
+                let paste = tauri::menu::PredefinedMenuItem::paste(app, None)?;
+                let select_all = tauri::menu::PredefinedMenuItem::select_all(app, None)?;
+                let edit_menu = tauri::menu::SubmenuBuilder::new(app, "Edit")
+                    .item(&cut)
+                    .item(&copy)
+                    .item(&paste)
+                    .item(&select_all)
+                    .build()?;
+                let menu = tauri::menu::MenuBuilder::new(app)
+                    .items(&[&file_menu, &edit_menu])
+                    .build()?;
+                app.set_menu(menu)?;
+            }
 
             let data_dir = app
                 .path()
@@ -451,6 +563,7 @@ pub fn run() {
             }
 
             // engine sidecar ------------------------------------------------
+            let _ = app.state::<EngineCtx>().0.set(engine_root.clone());
             let handle = app.handle().clone();
             let watch_engine = if std::env::var_os("SUIREN_NO_ENGINE").is_some() {
                 eprintln!("suiren: SUIREN_NO_ENGINE set, expecting engine on :30790");

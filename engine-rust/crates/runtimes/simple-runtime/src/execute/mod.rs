@@ -45,6 +45,17 @@ impl Models {
             save_json(&areas, &debug_path.join("1_quadrilateral.json"))?;
             render_bboxes(&img, &areas, debug_path)?;
         }
+        let (areas, mask) = if areas.is_empty() && config.detector.sfx_pass {
+            let (fb_areas, fb_mask) = self
+                .run_detector_sfx_fallback(&img, &config.detector, &ip)
+                .await?;
+            if let Some(debug_path) = &debug_path {
+                save_json(&fb_areas, &debug_path.join("1b_quadrilateral_sfx.json"))?;
+            }
+            (fb_areas, fb_mask)
+        } else {
+            (areas, mask)
+        };
         if areas.is_empty() {
             return Ok(None);
         }

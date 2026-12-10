@@ -838,7 +838,12 @@ export default function PageEditor({
   async function saveEngine() {
     setBusy(true);
     const options: Record<string, unknown> = {};
-    if (opts.font) options.font_family = opts.font;
+    if (opts.font) {
+      // Browser CSS family names differ from the family inside the shipped
+      // TTFs; the engine matches the TTF name (e.g. "Comic Shanns Regular").
+      const ENGINE_FAMILY: Record<string, string> = { 'Comic Shanns': 'Comic Shanns Regular' };
+      options.font_family = ENGINE_FAMILY[opts.font] ?? opts.font;
+    }
     if (opts.size > 0) options.font_size = opts.size;
     if (opts.fgOn) options.fg_color = opts.fg;
     if (opts.outOn) {
@@ -1082,7 +1087,7 @@ export default function PageEditor({
   const boxes = useMemo(() => blocks.map(bboxOf), [blocks]);
 
   return (
-    <div className="h-dvh flex flex-col bg-background">
+    <div className="flex-1 min-h-0 flex flex-col bg-background">
         {/* editor toolbar, same shell as the rest of the app */}
         <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
           <Button size="icon-sm" variant="ghost" aria-label="Kembali" title="kembali ke daftar job" onClick={onClose}>

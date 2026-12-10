@@ -12,7 +12,6 @@ import {
   Languages,
   Loader2,
   Send,
-  Cpu,
   Sparkles,
   Type,
   UploadCloud,
@@ -39,14 +38,11 @@ import { LangToggle } from '@/components/LangToggle';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import { SetupWizard } from '@/components/SetupWizard';
 import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
-import { getLlamaCpu, onNativeDrop, onNativeOpen, pickNativeFile, setLlamaCpu } from '@/lib/native';
+import { onNativeDrop, onNativeOpen, pickNativeFile } from '@/lib/native';
+import { FONTS, loadFontDefault } from '@/lib/fonts';
+import { SettingsDialog } from '@/components/SettingsDialog';
+import { loadByok, saveByok, type Byok } from '@/lib/byok';
 import type { BatchStatus, JobRecord } from '@/lib/jobs';
-
-const FONTS: { code: string; key: TKey; css?: string }[] = [
-  { code: 'none', key: 'form.font.default' },
-  { code: 'Anime Ace v05', key: 'form.font.manga', css: '300 15px "Anime Ace v05", sans-serif' },
-  { code: 'Comic Shanns', key: 'form.font.western', css: '15px "Comic Shanns", sans-serif' },
-];
 
 export default function Dashboard() {
   const { t, lang } = useI18n();
@@ -57,8 +53,16 @@ export default function Dashboard() {
   const [src, setSrc] = useState('ja');
   const [tgt, setTgt] = useState('id');
   const [trans, setTrans] = useState('custom_openai');
-  const [byok, setByok] = useState({ apiBase: '', apiKey: '', model: '' });
+  const [byok, setByok] = useState<Byok>(() => loadByok());
+  // The settings dialog writes BYOK to storage; re-read it when the form
+  // switches to BYOK so values typed in Settings appear without a reload.
+  useEffect(() => {
+    if (trans === 'byok') setByok(loadByok());
+  }, [trans]);
   const [font, setFont] = useState('none');
+  useEffect(() => {
+    setFont(loadFontDefault());
+  }, []);
   const [proofread, setProofread] = useState(false);
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
@@ -176,11 +180,7 @@ export default function Dashboard() {
           model: byok.model.trim(),
         }),
       );
-      try {
-        localStorage.setItem('suiren.byok', JSON.stringify(byok));
-      } catch {
-        /* non-fatal */
-      }
+      saveByok(byok);
     }
     if (font && font !== 'none') form.append('fontFamily', font);
     if (proofread) form.append('proofread', 'true');
@@ -234,7 +234,7 @@ export default function Dashboard() {
         !catalog.some((m) => !m.id.startsWith('engine-') && m.present)));
 
   return (
-    <div className="h-dvh flex flex-col">
+    <div className="flex-1 min-h-0 flex flex-col">
       {/* app toolbar (replaces the web hero header) */}
       <header className="h-12 shrink-0 border-b bg-card/50 px-4 flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -249,6 +249,7 @@ export default function Dashboard() {
             </span>
           )}
           <LangToggle />
+          <SettingsDialog models={catalog} />
         </div>
       </header>
 
@@ -388,7 +389,7 @@ export default function Dashboard() {
                   <SelectContent>
                     {FONTS.map((f) => (
                       <SelectItem key={f.code} value={f.code}>
-                        <span style={f.css ? { fontFamily: f.css } : undefined}>{t(f.key)}</span>
+                        <span style={f.css ? { fontFamily: f.css } : undefined}>{f.label ?? t(f.key!)}</span>
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -417,7 +418,6 @@ export default function Dashboard() {
           </form>
 
           <ModelCard show={trans !== 'byok' && !setupNeeded} models={catalog} reload={reloadCatalog} />
-          <DeviceToggle models={catalog} />
         </CardContent>
       </Card>
         </section>
@@ -518,62 +518,6 @@ function StatusBadge({ status }: { status: string }) {
       <Icon className={`size-3 ${spin ? 'animate-spin' : ''}`} />
       {status}
     </span>
-  );
-}
-
-// Desktop-only: pick the translator's inference device (llama-server
-// GPU layers vs CPU). Flipping it restarts the llama sidecar immediately.
-function DeviceToggle({ models }: { models: ModelInfo[] | null }) {
-  const { t } = useI18n();
-  const [cpu, setCpu] = useState(false);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (!isDesktop) return;
-    void getLlamaCpu().then(setCpu).catch(() => {});
-  }, []);
-  const hasGguf = !!models?.some((m) => !m.id.startsWith('engine-') && m.present);
-  if (!isDesktop || !hasGguf) return null;
-
-  async function pick(next: boolean) {
-    if (next === cpu || busy) return;
-    setBusy(true);
-    try {
-      await setLlamaCpu(next);
-      setCpu(next);
-    } catch {
-      /* status dots will show the translator going back up */
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="mt-4 rounded-lg border border-border/60 bg-muted/30 p-3 flex items-center justify-between gap-3">
-      <div className="min-w-0">
-        <div className="text-sm flex items-center gap-1.5">
-          <Cpu className="size-4 text-muted-foreground" /> {t('model.device')}
-        </div>
-        <p className="text-xs text-muted-foreground mt-0.5">{t('model.deviceHint')}</p>
-      </div>
-      <div className={`flex gap-0.5 rounded-md border p-0.5 shrink-0 ${busy ? 'opacity-60' : ''}`}>
-        {[
-          { on: false, label: t('model.gpu') },
-          { on: true, label: t('model.cpu') },
-        ].map((o) => (
-          <button
-            key={o.label}
-            type="button"
-            disabled={busy}
-            onClick={() => void pick(o.on)}
-            className={`px-3 py-1 rounded text-xs transition-colors ${
-              cpu === o.on ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-    </div>
   );
 }
 

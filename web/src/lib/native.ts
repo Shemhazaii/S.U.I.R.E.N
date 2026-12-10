@@ -47,11 +47,27 @@ export async function setLlamaCpu(cpu: boolean): Promise<void> {
   await invoke('set_llama_mode', { cpu });
 }
 
-/** Fires when the native menu bar's File → Open… item is clicked. */
+/** Engine ONNX inference device: true = CUDA GPU for detect/OCR/inpaint. */
+export async function getEngineGpu(): Promise<boolean> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<boolean>('get_engine_mode');
+}
+
+export async function setEngineGpu(gpu: boolean): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_engine_mode', { gpu });
+}
+
+/** Fires when the native menu bar's File → Open… item (Linux: titlebar Ctrl+O) is clicked. */
 export async function onNativeOpen(cb: () => void): Promise<() => void> {
+  const dom = () => cb();
+  window.addEventListener('suiren:open-file', dom);
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen('native:open-file', () => cb());
-  return unlisten;
+  return () => {
+    window.removeEventListener('suiren:open-file', dom);
+    unlisten();
+  };
 }
 
 /** Fires when a file is dropped onto the window. WebKitGTK never fills
@@ -73,4 +89,15 @@ export async function onNativeDrop(cb: (f: File) => void): Promise<() => void> {
       })
       .catch(() => undefined);
   });
+}
+
+/** GGUF filename llama-server loads; "" = auto (heuristics order). */
+export async function getLlamaModel(): Promise<string> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<string>('get_llama_model');
+}
+
+export async function setLlamaModel(filename: string): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_llama_model', { filename });
 }

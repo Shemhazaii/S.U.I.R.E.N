@@ -930,7 +930,10 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "options": {
                 "detect_size": 2048, "unclip_ratio": 2.3,
                 "text_threshold": 0.5, "box_threshold": 0.7
-            }
+            },
+            // lowered-threshold retry on zero-area pages (hand-drawn SFX);
+            // opt-out via WS cmd "sfx_pass": false
+            "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool()).unwrap_or(true)
         },
         "ocr": { "ocr": ocr, "use_mocr_merge": false, "min_text_length": 1,
                  "filter_text": [], "prob": 0.2 },
