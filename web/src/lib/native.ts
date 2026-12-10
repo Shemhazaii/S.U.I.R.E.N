@@ -58,11 +58,16 @@ export async function setEngineGpu(gpu: boolean): Promise<void> {
   await invoke('set_engine_mode', { gpu });
 }
 
-/** Fires when the native menu bar's File → Open… item is clicked. */
+/** Fires when the native menu bar's File → Open… item (Linux: titlebar Ctrl+O) is clicked. */
 export async function onNativeOpen(cb: () => void): Promise<() => void> {
+  const dom = () => cb();
+  window.addEventListener('suiren:open-file', dom);
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen('native:open-file', () => cb());
-  return unlisten;
+  return () => {
+    window.removeEventListener('suiren:open-file', dom);
+    unlisten();
+  };
 }
 
 /** Fires when a file is dropped onto the window. WebKitGTK never fills

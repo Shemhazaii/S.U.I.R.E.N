@@ -475,31 +475,41 @@ pub fn run() {
             set_engine_mode
         ])
         .setup(|app| {
-            // Native menu bar so the app behaves like a desktop app
-            // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
-            let open = tauri::menu::MenuItemBuilder::with_id("open", "Open file…")
-                .accelerator("CmdOrCtrl+O")
-                .build(app)?;
-            let quit = tauri::menu::PredefinedMenuItem::quit(app, None)?;
-            let file_menu = tauri::menu::SubmenuBuilder::new(app, "File")
-                .item(&open)
-                .separator()
-                .item(&quit)
-                .build()?;
-            let cut = tauri::menu::PredefinedMenuItem::cut(app, None)?;
-            let copy = tauri::menu::PredefinedMenuItem::copy(app, None)?;
-            let paste = tauri::menu::PredefinedMenuItem::paste(app, None)?;
-            let select_all = tauri::menu::PredefinedMenuItem::select_all(app, None)?;
-            let edit_menu = tauri::menu::SubmenuBuilder::new(app, "Edit")
-                .item(&cut)
-                .item(&copy)
-                .item(&paste)
-                .item(&select_all)
-                .build()?;
-            let menu = tauri::menu::MenuBuilder::new(app)
-                .items(&[&file_menu, &edit_menu])
-                .build()?;
-            app.set_menu(menu)?;
+            if cfg!(target_os = "linux") {
+                // GNOME/Wayland draws a stock GTK headerbar + menubar that no
+                // per-app CSS can restyle. Drop decorations entirely; the web
+                // UI renders its own themed titlebar (drag region + window
+                // buttons) that follows the app theme.
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.set_decorations(false);
+                }
+            } else {
+                // Native menu bar so the app behaves like a desktop app
+                // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
+                let open = tauri::menu::MenuItemBuilder::with_id("open", "Open file…")
+                    .accelerator("CmdOrCtrl+O")
+                    .build(app)?;
+                let quit = tauri::menu::PredefinedMenuItem::quit(app, None)?;
+                let file_menu = tauri::menu::SubmenuBuilder::new(app, "File")
+                    .item(&open)
+                    .separator()
+                    .item(&quit)
+                    .build()?;
+                let cut = tauri::menu::PredefinedMenuItem::cut(app, None)?;
+                let copy = tauri::menu::PredefinedMenuItem::copy(app, None)?;
+                let paste = tauri::menu::PredefinedMenuItem::paste(app, None)?;
+                let select_all = tauri::menu::PredefinedMenuItem::select_all(app, None)?;
+                let edit_menu = tauri::menu::SubmenuBuilder::new(app, "Edit")
+                    .item(&cut)
+                    .item(&copy)
+                    .item(&paste)
+                    .item(&select_all)
+                    .build()?;
+                let menu = tauri::menu::MenuBuilder::new(app)
+                    .items(&[&file_menu, &edit_menu])
+                    .build()?;
+                app.set_menu(menu)?;
+            }
 
             let data_dir = app
                 .path()
