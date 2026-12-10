@@ -1424,6 +1424,7 @@ export default function PageEditor({
                   onSelect={() => setSelected(i)}
                   onStyle={(p) => patchStyle(i, p)}
                   onChange={(next) => patch(i, next)}
+                  onEditStart={() => pushUndo()}
                   onDelete={() => deleteBlock(i)}
                 />
               )
@@ -1904,6 +1905,7 @@ function BlockBox({
   onSelect,
   onStyle,
   onChange,
+  onEditStart,
   onDelete,
 }: {
   block: Block;
@@ -1915,6 +1917,7 @@ function BlockBox({
   onSelect: () => void;
   onStyle: (p: Partial<Block>) => void;
   onChange: (b: Block) => void;
+  onEditStart: () => void; // push ONE undo snapshot before a gesture/typing burst
   onDelete: () => void;
 }) {
   const left = box.x * scale;
@@ -1946,7 +1949,19 @@ function BlockBox({
     y: number;
     box: Box;
     block: Block;
+    snapped?: boolean;
   } | null>(null);
+
+  // undo snapshot ONCE per gesture burst (first real move/keystroke), so a
+  // drag = one Ctrl+Z step and typing = one step per focus — not per pixel
+  const snapText = useRef(true);
+  const snapSize = useRef(true);
+  // textarea/number inputs STAY MOUNTED across re-selection (ref survives),
+  // so arm a fresh snapshot every time this block becomes selected; autoFocus
+  // alone is unreliable for firing React's onFocus on mount
+  useEffect(() => {
+    if (selected) { snapText.current = false; snapSize.current = false; }
+  }, [selected]);
 
   const onPointerDown = (mode: string) => (e: React.PointerEvent) => {
     if (spaceRef.current) return; // Space = pan passthrough, never bracket drag
@@ -1963,6 +1978,10 @@ function BlockBox({
     const d = drag.current;
     const mvx = (e.clientX - d.x) / scale;
     const mvy = (e.clientY - d.y) / scale;
+    if (!d.snapped && (mvx !== 0 || mvy !== 0)) {
+      d.snapped = true;
+      onEditStart(); // snapshot BEFORE the first applied move
+    }
     // always map from the snapshot taken at pointerdown — the `block` prop
     // is already moved by earlier moves and would cancel them out
     if (d.mode === 'movebr') {
@@ -2116,7 +2135,11 @@ function BlockBox({
           <textarea
             autoFocus
             value={block.text ?? ''}
-            onChange={(e) => onChange({ ...block, text: e.target.value })}
+            onFocus={() => { snapText.current = false; }}
+            onChange={(e) => {
+              if (!snapText.current) { snapText.current = true; onEditStart(); }
+              onChange({ ...block, text: e.target.value });
+            }}
             className="absolute inset-0 w-full h-full bg-transparent border-0 outline-none resize-none"
             style={{ ...editStyle, pointerEvents: 'auto', zIndex: 3 }}
             title="edit teks langsung — canvas WYSIWYG ikut ter-update"
@@ -2172,7 +2195,9 @@ function BlockBox({
               placeholder="auto"
               className="w-12 h-5 text-[10px] rounded bg-white/95 border border-sky-500/70 text-neutral-900 px-0.5"
               value={block.fixed_size ?? ''}
+              onFocus={() => { snapSize.current = false; }}
               onChange={(e) => {
+                if (!snapSize.current) { snapSize.current = true; onEditStart(); }
                 const v = Number(e.target.value);
                 onChange({ ...block, fixed_size: v > 0 ? v : null });
               }}
