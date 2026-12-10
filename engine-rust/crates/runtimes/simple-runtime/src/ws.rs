@@ -492,7 +492,7 @@ async fn run_extract_bubbles(cmd: &Value) {
 
 /// Manual brush inpainting (editor): the client paints a mask over the
 /// inpainted background; the model repaints just those pixels and the
-/// background artifact is replaced in place (after Koharu's canvas cleanup).
+/// background artifact is replaced in place.
 // Region re-OCR: user marquee-selects an area on the ORIGINAL scan in the
 // editor; we crop that rect out of the page's original image, run the same
 // detector -> OCR -> merge -> translator chain on the crop, and emit the

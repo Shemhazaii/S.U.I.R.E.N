@@ -180,7 +180,7 @@ pub struct TextBlock {
     pub skip_translate: bool,
     pub language: Option<LanguageWrapper>,
     pub translations: HashMap<String, String>,
-    /// Editor per-block style overrides (Koharu TypeBar parity).
+    /// Editor per-block style overrides (per-block typography).
     /// None = inherit the global render config.
     #[serde(default)]
     pub family: Option<String>,

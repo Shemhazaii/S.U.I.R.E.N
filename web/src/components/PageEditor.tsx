@@ -12,7 +12,7 @@ import {
 type Pt = { x: number; y: number };
 
 // engine TextBlock JSON (serde); we edit lines + text + fixed_size + per-block
-// style overrides (Koharu TypeBar parity), everything else round-trips
+// style overrides (per-block typography), everything else round-trips
 type Block = {
   lines: Pt[][];
   text: string;
@@ -217,7 +217,7 @@ export default function PageEditor({
   const [dirty, setDirty] = useState(false);
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
-  // canvas tools (Koharu-style): brush re-inpaint, marquee box, original toggle, undo
+  // canvas tools: brush re-inpaint, marquee box, original toggle, undo
   const [mode, setMode] = useState<'edit' | 'brush' | 'marquee' | 'ocr'>('edit');
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
@@ -234,12 +234,12 @@ export default function PageEditor({
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragPt = useRef<{ x: number; y: number } | null>(null);
-  // --- Koharu-style canvas UX: zoom/pan, layer rail, selection, hide ---
+  // --- canvas UX: zoom/pan, layer rail, selection, hide ---
   // zoom is an ABSOLUTE px scale (1 = 100%); 0 = not measured yet (fit-width)
   const [zoom, setZoom] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
-  // Space held = temporary pan (Koharu-style), also left-drag on empty canvas
+  // Space held = temporary pan, also left-drag on empty canvas
   const spaceRef = useRef(false);
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -436,7 +436,7 @@ export default function PageEditor({
     setRendered([]);
   }
 
-  // floating style bar (Koharu TypeBar-style): patch one block's style fields
+  // floating style bar: patch one block's style fields
   function patchStyle(i: number, p: Partial<Block>) {
     pushUndo();
     setBlocks((bs) => bs.map((b, k) => (k === i ? { ...b, ...p } : b)));
@@ -921,7 +921,7 @@ export default function PageEditor({
     }
   }
 
-  // layered PSD export (Koharu-style): background + one real layer per text
+  // layered PSD export: background + one real layer per text
   // block + flattened composite; opens in Photoshop/GIMP/Krita/Photopea
   async function exportPsd() {
     if (!natural) return;
@@ -1089,7 +1089,7 @@ export default function PageEditor({
             <ArrowLeft className="size-4" />
           </Button>
           <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
-          {/* zoom readout + slider (Koharu-style: % + pixel size) */}
+          {/* zoom readout + slider (% + fit) */}
           <div className="shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
             <button
               type="button"
@@ -1220,7 +1220,7 @@ export default function PageEditor({
         </div>
 
         <div className="flex-1 min-h-0 flex">
-        {/* page rail (Koharu-style: thumbnails + active accent) */}
+        {/* page rail (thumbnails + active accent) */}
         {pageList && pageList.length > 1 && onSwitch && (
           <div className="w-24 shrink-0 border-r overflow-y-auto p-1.5 flex flex-col gap-1.5 bg-neutral-50 dark:bg-neutral-950">
             {pageList.map((p) => (
@@ -1478,7 +1478,7 @@ export default function PageEditor({
         </div>
         </div>
         </div>
-        {/* floating tool strip (Koharu-style palette, active tool = pill) */}
+        {/* floating tool strip (palette, active tool = pill) */}
         <div className="absolute left-2 top-1/2 -translate-y-1/2 z-40 flex flex-col gap-1 bg-neutral-900/90 rounded-lg p-1.5 shadow-xl">
           <button
             type="button"
@@ -2071,7 +2071,7 @@ function BlockBox({
           onPointerUp={onPointerUp}
           title="geser area penempatan teks"
         />
-        {/* floating type bar (Koharu TypeBar-style): hovers right above the
+        {/* floating type bar: hovers right above the
             clicked text; flips below the block when there is no room on top */}
         {selected && (
           <div

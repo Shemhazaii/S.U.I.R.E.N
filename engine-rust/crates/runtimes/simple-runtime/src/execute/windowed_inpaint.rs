@@ -93,7 +93,7 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16) -> Vec<Window> {
         .collect();
 
     // Merge overlapping (or touching) windows until stable. Merging may exceed the
-    // cap; that is acceptable — merged windows share one model call, like Koharu's
+    // cap; that is acceptable — merged windows share one model call; the
     // merge while the overlap stays within about a megapixel.
     loop {
         let mut merged = false;

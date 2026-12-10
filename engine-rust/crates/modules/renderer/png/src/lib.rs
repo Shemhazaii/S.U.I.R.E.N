@@ -51,7 +51,7 @@ pub struct PngRenderConfig {
     /// notice-board skip, small-font skip, band-splitting) and draw each
     /// block at its own box — explicit user intent overrides the detector.
     pub manual: bool,
-    /// Koharu-style pre-wrap: rebalance the greedy line breaks so lines have
+    /// Balanced pre-wrap: rebalance the greedy line breaks so lines have
     /// similar widths (min-raggedness DP over measured word widths, same line
     /// count as greedy). Idea borrowed from Koharu (Apache-2.0).
     pub balanced_wrap: bool,
@@ -220,7 +220,7 @@ impl PngRenderer {
 
             let size = (inner_w as usize, inner_h as usize);
             let render_block = RenderTextBlock {
-                // per-block style beats the global config (Koharu TypeBar parity);
+                // per-block style beats the global config;
                 // colors included — an explicit per-box color is narrower intent
                 // than a global render option
                 align: match block.align.as_deref() {
@@ -914,7 +914,7 @@ impl PngRenderer {
                 a
             })
             .collect();
-        // Koharu-style balanced pre-wrap (idea borrowed from Koharu,
+        // balanced pre-wrap (idea credited in balance.rs,
         // Apache-2.0): insert explicit newlines so lines share width. The DP
         // keeps the greedy line COUNT, so font-size fitting stays consistent.
         let final_texts: Vec<String> =

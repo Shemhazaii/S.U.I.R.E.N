@@ -24,13 +24,13 @@ pub struct InpainterSettings {
     /// this is not the mask that is given to the inpainter, but what part of the inpainted image should be extracted(overlayed on the orignal image)
     pub mask: Mask,
     /// Fill lettering on flat paper or smooth gradients without the inpainting
-    /// model (tiered cleanup, after Koharu). Only regions whose surroundings
+    /// model (tiered cleanup). Only regions whose surroundings
     /// are busy still go to the model; a page whose every region is easy skips
     /// the model entirely.
     #[serde(default = "tiered_cleanup_default")]
     pub tiered_cleanup: bool,
     /// Run the inpainting model in page-scale windows around the masked regions
-    /// instead of one whole-page resized pass (after Koharu). Windows merge when
+    /// instead of one whole-page resized pass. Windows merge when
     /// they touch; if they would not be cheaper than a page pass, the page pass
     /// is used anyway.
     #[serde(default = "windowed_inpaint_default")]

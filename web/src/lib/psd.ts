@@ -1,4 +1,4 @@
-// Layered PSD export for the editor (Koharu-style).
+// Layered PSD export for the editor.
 // Delegates the actual Photoshop-format writing to ag-psd (MIT) — battle-tested
 // against real Photoshop files — we only assemble per-block transparent canvases.
 
