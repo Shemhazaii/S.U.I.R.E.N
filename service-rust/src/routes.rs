@@ -69,6 +69,10 @@ pub fn routes(route: &mut Router) {
                 handlers::render_page,
             )
             .middleware(LimitBody::megabytes(8));
+        route.post(
+            "/v1/translations/batch/{jobId}/bubbles/{page}",
+            handlers::extract_bubbles,
+        );
         route
             .post(
                 "/v1/translations/batch/{jobId}/inpaint/{page}",
