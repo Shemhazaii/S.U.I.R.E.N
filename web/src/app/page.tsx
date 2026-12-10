@@ -39,7 +39,7 @@ import { LangToggle } from '@/components/LangToggle';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import { SetupWizard } from '@/components/SetupWizard';
 import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
-import { getLlamaCpu, onNativeOpen, pickNativeFile, setLlamaCpu } from '@/lib/native';
+import { getLlamaCpu, onNativeDrop, onNativeOpen, pickNativeFile, setLlamaCpu } from '@/lib/native';
 import type { BatchStatus, JobRecord } from '@/lib/jobs';
 
 const FONTS: { code: string; key: TKey; css?: string }[] = [
@@ -122,6 +122,17 @@ export default function Dashboard() {
     if (!isDesktop) return;
     let un: (() => void) | undefined;
     void onNativeOpen(() => void openFilePicker()).then((u) => { un = u; });
+    return () => un?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // OS file drops: Tauri intercepts them (dragDropEnabled=true), so the
+  // HTML5 onDrop only ever works in the browser build; on desktop we get
+  // the file through Tauri's drag-drop event instead.
+  useEffect(() => {
+    if (!isDesktop) return;
+    let un: (() => void) | undefined;
+    void onNativeDrop((f) => pickFile(f)).then((u) => { un = u; });
     return () => un?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
