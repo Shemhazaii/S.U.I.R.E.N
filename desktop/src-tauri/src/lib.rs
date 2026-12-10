@@ -475,15 +475,12 @@ pub fn run() {
             set_engine_mode
         ])
         .setup(|app| {
-            if cfg!(target_os = "linux") {
-                // GNOME/Wayland draws a stock GTK headerbar + menubar that no
-                // per-app CSS can restyle. Drop decorations entirely; the web
-                // UI renders its own themed titlebar (drag region + window
-                // buttons) that follows the app theme.
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_decorations(false);
-                }
-            } else {
+            // On Linux: no native menu bar. tauri.linux.conf.json runs the
+            // window decorations-off (GNOME/Wayland's stock GTK headerbar and
+            // menubar cannot be themed per-app); the web UI renders its own
+            // themed titlebar instead, and GTK would otherwise show the menu
+            // as another un-themed gray strip.
+            if !cfg!(target_os = "linux") {
                 // Native menu bar so the app behaves like a desktop app
                 // (File -> Open... with Ctrl+O, standard Edit items, Ctrl+Q quit).
                 let open = tauri::menu::MenuItemBuilder::with_id("open", "Open file…")
