@@ -406,6 +406,7 @@ export default function Dashboard() {
                     <SelectItem value="auto">{t('form.ocr.auto')}</SelectItem>
                     <SelectItem value="mangaocr">{t('form.ocr.manga')}</SelectItem>
                     <SelectItem value="tesseract">{t('form.ocr.tesseract')}</SelectItem>
+                    <SelectItem value="master">{t('form.ocr.master')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

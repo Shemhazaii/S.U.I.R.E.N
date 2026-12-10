@@ -9,6 +9,7 @@ pub enum OCR {
     MangaOcr,
     Native,
     Tesseract,
+    Master,
     Ctc48px,
     #[default]
     Ocr48px,

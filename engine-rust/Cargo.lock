@@ -4443,6 +4443,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "master-ocr"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "image",
+ "interface-detector",
+ "interface-image",
+ "interface-model 0.12.2",
+ "interface-ocr",
+ "parking_lot",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "util",
+]
+
+[[package]]
 name = "match_token"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6192,6 +6210,7 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
+ "mime_guess",
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
@@ -6892,6 +6911,7 @@ dependencies = [
  "log",
  "manga-ocr",
  "mask-refinement",
+ "master-ocr",
  "native",
  "ocr-48px",
  "opencv",

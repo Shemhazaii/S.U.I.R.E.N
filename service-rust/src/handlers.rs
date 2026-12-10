@@ -231,6 +231,7 @@ fn ocr_choice(form_value: Option<String>) -> Option<String> {
     match v.as_str() {
         "" | "auto" => None,
         "tesseract" => Some("tesseract".into()),
+        "master" => Some("master".into()),
         "mangaocr" | "manga_ocr" | "mocr" => Some("mangaocr".into()),
         "ocr48px" => Some("ocr48px".into()),
         "ctc48px" => Some("ctc48px".into()),
