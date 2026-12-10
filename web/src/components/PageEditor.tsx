@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
-import { ArrowLeft, Download } from 'lucide-react';
+import {
+  ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
+  MousePointer2, Paintbrush, Plus, RefreshCw, RotateCcw, Save, ScanText, SquareDashed,
+  Trash2, Undo2, Wand2, X,
+} from 'lucide-react';
 
 type Pt = { x: number; y: number };
 
@@ -1011,46 +1015,8 @@ export default function PageEditor({
             <ArrowLeft className="size-4" />
           </Button>
           <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
-          {onDownload && kind === 'batch' && (
-            <>
-              <Button
-                size="sm"
-                variant="secondary"
-                className="ml-auto shrink-0"
-                onClick={() => onDownload(`/translations/batch/${jobId}/result`, `translated-${jobId.slice(0, 8)}.zip`)}
-                title="unduh semua halaman hasil (ZIP)"
-              >
-                <Download className="size-3.5 mr-1.5" /> ZIP
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                className="shrink-0"
-                onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
-                title="unduh semua halaman hasil (CBZ)"
-              >
-                <Download className="size-3.5 mr-1.5" /> CBZ
-              </Button>
-            </>
-          )}
-          {onDownload && kind === 'single' && (
-            <Button
-              size="sm"
-              variant="secondary"
-              className="ml-auto shrink-0"
-              onClick={() =>
-                onDownload(
-                  `/translations/batch/${jobId}/pages/${encodeURIComponent(resultPath)}`,
-                  `${page}-translated.png`,
-                )
-              }
-              title="unduh halaman hasil (PNG)"
-            >
-              <Download className="size-3.5 mr-1.5" /> PNG
-            </Button>
-          )}
           {/* zoom readout + slider (Koharu-style: % + pixel size) */}
-          <div className="ml-3 shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
+          <div className="shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
             <button
               type="button"
               className="px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
@@ -1076,9 +1042,6 @@ export default function PageEditor({
               +
             </button>
             <span className="tabular-nums w-11">{Math.round((zoom || 1) * 100)}%</span>
-            {natural && (
-              <span className="tabular-nums text-neutral-400">{natural.w} × {natural.h} px</span>
-            )}
             <button
               type="button"
               className="ml-1 px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
@@ -1091,30 +1054,93 @@ export default function PageEditor({
               fit
             </button>
           </div>
-          <div className="ml-auto flex gap-1.5">
-            <Button size="sm" variant="outline" onClick={addBlock}>+ Tambah teks</Button>
-            <Button size="sm" variant="outline" title="buang perubahan belum disimpan & muat ulang halaman dari server"
+          {/* one tidy action cluster on the right, groups divided by hairlines */}
+          <div className="ml-auto flex items-center gap-1.5 flex-wrap">
+            <Button size="sm" variant="outline" onClick={addBlock} title="tambah kotak teks baru">
+              <Plus className="size-3.5 mr-1.5" /> Teks
+            </Button>
+            <Button size="icon-sm" variant="outline" onClick={undo} disabled={undoN === 0} title="undo (Ctrl+Z)">
+              <Undo2 className="size-3.5" />
+            </Button>
+            <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+            <Button
+              size="icon-sm"
+              variant="outline"
+              title="buang perubahan belum disimpan & muat ulang halaman dari server"
               onClick={() => {
                 setRendered([]);
                 setDirty(false);
                 setImgV(Date.now()); // bust the base-bitmap cache: reload result+background fresh
                 void load();
-              }}>Reset</Button>
-            <Button size="sm" variant="outline" onClick={retryPage} disabled={busy || retrying}
-              title="terjemahkan ulang halaman ini dari asli (OCR + inpaint + translate + render oleh engine)">
-              {retrying ? '↻ menunggu engine…' : '↻ Ulangi'}
+              }}
+            >
+              <RotateCcw className="size-3.5" />
             </Button>
-            <Button size="sm" variant="outline" onClick={exportPsd} disabled={busy}
-              title="unduh PSD berlapis: background + 1 layer per teks + composite">
-              ⬇ PSD
+            <Button
+              size="icon-sm"
+              variant="outline"
+              onClick={retryPage}
+              disabled={busy || retrying}
+              title="terjemahkan ulang halaman ini dari asli (OCR + inpaint + translate + render oleh engine)"
+            >
+              <RefreshCw className="size-3.5" />
             </Button>
-            <Button size="sm" variant="secondary" onClick={saveEngine} disabled={busy}
-              title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview">
-              Render engine
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={saveEngine}
+              disabled={busy}
+              title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview"
+            >
+              <Wand2 className="size-3.5 mr-1.5" /> Render
             </Button>
-            <Button size="sm" onClick={save} disabled={busy}
-              title="unggah tampilan kanvas apa adanya (WYSIWYG) — tanpa render ulang">
-              {busy ? 'menyimpan…' : 'Simpan'}
+            <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+            <Button
+              size="icon-sm"
+              variant="outline"
+              onClick={exportPsd}
+              disabled={busy}
+              title="unduh PSD berlapis: background + 1 layer per teks + composite"
+            >
+              <Download className="size-3.5" />
+            </Button>
+            {onDownload && kind === 'batch' && (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onDownload(`/translations/batch/${jobId}/result`, `translated-${jobId.slice(0, 8)}.zip`)}
+                  title="unduh semua halaman hasil (ZIP)"
+                >
+                  ZIP
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
+                  title="unduh semua halaman hasil (CBZ)"
+                >
+                  CBZ
+                </Button>
+              </>
+            )}
+            {onDownload && kind === 'single' && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  onDownload(
+                    `/translations/batch/${jobId}/pages/${encodeURIComponent(resultPath)}`,
+                    `${page}-translated.png`,
+                  )
+                }
+                title="unduh halaman hasil (PNG)"
+              >
+                PNG
+              </Button>
+            )}
+            <Button size="sm" onClick={save} disabled={busy} title="unggah tampilan kanvas apa adanya (WYSIWYG) — tanpa render ulang">
+              <Save className="size-3.5 mr-1.5" /> {busy ? 'menyimpan…' : 'Simpan'}
             </Button>
           </div>
         </div>
@@ -1263,15 +1289,16 @@ export default function PageEditor({
               style={{ zIndex: 60 }}
             >
               <div className="flex items-center justify-between px-3 py-2 border-b border-neutral-700 sticky top-0 bg-neutral-900">
-                <span className="text-xs font-semibold">
-                  🔍 OCR area {ocrBusy ? '— memproses…' : ocrLines ? `— ${ocrLines.length} baris` : ''}
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <ScanText className="size-3.5" /> OCR area {ocrBusy ? '— memproses…' : ocrLines ? `— ${ocrLines.length} baris` : ''}
                 </span>
                 <button
                   type="button"
-                  className="text-neutral-400 hover:text-white text-sm"
+                  className="text-neutral-400 hover:text-white"
+                  title="tutup kartu OCR"
                   onClick={() => { setOcrLines(null); setOcrErr(''); }}
                 >
-                  ✕
+                  <X className="size-3.5" />
                 </button>
               </div>
               {ocrErr && <div className="px-3 py-2 text-xs text-rose-400">{ocrErr}</div>}
@@ -1295,7 +1322,7 @@ export default function PageEditor({
                       onClick={() => insertOcrLine(l)}
                       className="text-[11px] px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white"
                     >
-                      ＋ jadikan layer
+                      <span className="flex items-center gap-1"><Plus className="size-3.5" /> jadikan layer</span>
                     </button>
                     <button
                       type="button"
@@ -1386,7 +1413,7 @@ export default function PageEditor({
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="mode pilih/geser teks"
           >
-            ✹
+            <MousePointer2 className="size-4" />
           </button>
           <button
             type="button"
@@ -1394,7 +1421,7 @@ export default function PageEditor({
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="lukis area yang mau di-repaint model inpaint"
           >
-            🖌
+            <Paintbrush className="size-4" />
           </button>
           <button
             type="button"
@@ -1402,7 +1429,7 @@ export default function PageEditor({
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="tarik kotak untuk membuat kotak teks baru"
           >
-            ▭
+            <SquareDashed className="size-4" />
           </button>
           <button
             type="button"
@@ -1416,7 +1443,7 @@ export default function PageEditor({
             className={`w-8 h-8 rounded-md text-sm leading-none ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="seleksi area di scan asli → deteksi + terjemahkan area itu saja"
           >
-            🔍
+            <ScanText className="size-4" />
           </button>
           <div className="h-px bg-neutral-700 my-0.5" />
           <button
@@ -1426,7 +1453,7 @@ export default function PageEditor({
             className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
             title="undo"
           >
-            ↩
+            <Undo2 className="size-4" />
           </button>
           <button
             type="button"
@@ -1435,7 +1462,7 @@ export default function PageEditor({
             className={`w-8 h-8 rounded-md text-sm leading-none disabled:opacity-30 ${showOrig ? 'bg-amber-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="bandingkan dengan scan asli (tanpa inpaint/teks)"
           >
-            👁
+            <Eye className="size-4" />
           </button>
           {mode === 'brush' && (
             <>
@@ -1447,7 +1474,7 @@ export default function PageEditor({
                 className="w-8 h-8 rounded-md text-sm leading-none bg-emerald-600 text-white disabled:opacity-30"
                 title="terapkan inpaint pada coretan"
               >
-                {busy ? '…' : '✓'}
+                {busy ? '…' : <Check className="size-4" />}
               </button>
               <button
                 type="button"
@@ -1456,14 +1483,14 @@ export default function PageEditor({
                 className="w-8 h-8 rounded-md text-sm leading-none text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
                 title="bersihkan coretan"
               >
-                ✕
+                <X className="size-4" />
               </button>
             </>
           )}
         </div>
         {mode === 'brush' && (
           <div className="absolute left-14 bottom-3 z-40 text-[11px] text-neutral-500 bg-white/80 dark:bg-neutral-900/80 rounded px-2 py-1 pointer-events-none">
-            lukis coreng yang mau dihapus, lalu klik ✓
+            lukis coreng yang mau dihapus, lalu klik tombol centang hijau
           </div>
         )}
         </div>
@@ -1643,7 +1670,7 @@ export default function PageEditor({
               <p className="text-xs text-neutral-400 text-center mt-8">
                 Tidak ada layer di halaman ini.
                 <br />
-                pakai tool ▭ untuk menambah kotak teks.
+                pakai tool "kotak teks" (kotak putus-putus) di palet kiri untuk menambah kotak teks.
               </p>
             )}
             <div className="flex flex-col gap-1">
@@ -1678,7 +1705,7 @@ export default function PageEditor({
                     title={hidden.has(i) ? 'tampilkan layer' : 'sembunyikan layer'}
                     className="shrink-0 hover:text-sky-600"
                   >
-                    {hidden.has(i) ? '✖' : '👁'}
+                    {hidden.has(i) ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                   </button>
                   <button
                     type="button"
@@ -1687,7 +1714,7 @@ export default function PageEditor({
                     title="naik (urutan render)"
                     className="shrink-0 hover:text-sky-600 disabled:opacity-30"
                   >
-                    ↑
+                    <ChevronUp className="size-3.5" />
                   </button>
                   <button
                     type="button"
@@ -1696,7 +1723,7 @@ export default function PageEditor({
                     title="turun"
                     className="shrink-0 hover:text-sky-600 disabled:opacity-30"
                   >
-                    ↓
+                    <ChevronDown className="size-3.5" />
                   </button>
                   <button
                     type="button"
@@ -1710,7 +1737,7 @@ export default function PageEditor({
                     title="hapus layer"
                     className="shrink-0 hover:text-red-500"
                   >
-                    🗑
+                    <Trash2 className="size-3.5" />
                   </button>
                 </div>
               ))}
@@ -1726,11 +1753,11 @@ export default function PageEditor({
                     type="button"
                     onClick={() => setShowBubbles((v) => !v)}
                     title="tampilkan semua outline balon di kanvas"
-                    className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 ${
+                    className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 flex items-center gap-1 ${
                       showBubbles ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
                     }`}
                   >
-                    {showBubbles ? '👁 semua' : 'outline'}
+                    {showBubbles ? <><Eye className="size-3" /> semua</> : 'outline'}
                   </button>
                 </div>
                 <div className="flex flex-col gap-1">
@@ -1749,7 +1776,7 @@ export default function PageEditor({
                       >
                         <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
                         <span className="flex-1 truncate text-neutral-500">
-                          ⬭ balon — {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                          Balon — {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
                         </span>
                         <button
                           type="button"
@@ -1757,7 +1784,7 @@ export default function PageEditor({
                           title={bubblesOn.has(i) ? 'sembunyikan outline' : 'pin outline di kanvas'}
                           className={`shrink-0 hover:text-sky-600 ${bubblesOn.has(i) ? 'text-sky-600' : ''}`}
                         >
-                          {bubblesOn.has(i) ? '👁' : '⬭'}
+                          {bubblesOn.has(i) ? <Eye className="size-3" /> : <CircleOff className="size-3" />}
                         </button>
                       </div>
                     );
@@ -1784,7 +1811,7 @@ export default function PageEditor({
                 teks bisa langsung diedit di tempatnya, bar kecil melayang di atas teks membuka
                 font/bold/warna per blok (panel &quot;Style blok&quot; di kanan juga lengkap), dan
                 outline balon aslinya ikut di-highlight. Panel <b>Balon</b> di Layers menampilkan
-                tiap balon sebagai layer — klik barisnya untuk pin highlight, 👁 untuk pin outline.
+                tiap balon sebagai layer — klik barisnya untuk pin highlight, ikon mata untuk pin outline.
                 Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas (di mode
                 edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan).
               </p>
@@ -2081,11 +2108,11 @@ function BlockBox({
               title="ukuran font px untuk blok ini (kosong = auto / ikut Ukuran global)"
             />
             <button
-              className="h-5 px-1.5 text-[11px] rounded bg-white/95 border border-sky-500/70 text-red-600 hover:bg-red-50"
+              className="h-5 px-1.5 flex items-center rounded bg-white/95 border border-sky-500/70 text-red-600 hover:bg-red-50"
               onClick={onDelete}
               title="hapus blok"
             >
-              ✕
+              <Trash2 className="size-3" />
             </button>
           </div>
         )}
