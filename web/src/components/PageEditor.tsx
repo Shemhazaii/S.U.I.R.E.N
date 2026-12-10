@@ -1259,6 +1259,9 @@ export default function PageEditor({
             // edit mode (brackets stopPropagation, so a left-drag that reaches
             // here started on empty canvas)
             if (!(e.button === 1 || (e.button === 0 && (spaceRef.current || mode === 'edit')))) return;
+            // empty-canvas click = unselect (a click that turns into a pan still
+            // unselects, same as most editors)
+            if (mode === 'edit') setSelected(null);
             e.preventDefault();
             const el = scrollRef.current;
             if (!el) return;
