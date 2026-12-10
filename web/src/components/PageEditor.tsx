@@ -1963,6 +1963,19 @@ function BlockBox({
     if (selected) { snapText.current = false; snapSize.current = false; }
   }, [selected]);
 
+  // while the inline editor holds focus but NO text changed yet (the common
+  // case right after selecting/dragging a block), route Ctrl+Z/Y to the
+  // editor undo stack instead of the textarea's empty native text-undo
+  const routeUndoRedo = (changed: React.MutableRefObject<boolean>) => (e: React.KeyboardEvent) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod || changed.current) return; // after typing, keep native text undo
+    const k = e.key.toLowerCase();
+    if (k === 'z' || k === 'y') {
+      e.preventDefault();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, shiftKey: e.shiftKey }));
+    }
+  };
+
   const onPointerDown = (mode: string) => (e: React.PointerEvent) => {
     if (spaceRef.current) return; // Space = pan passthrough, never bracket drag
     e.preventDefault();
@@ -2136,6 +2149,7 @@ function BlockBox({
             autoFocus
             value={block.text ?? ''}
             onFocus={() => { snapText.current = false; }}
+            onKeyDown={routeUndoRedo(snapText)}
             onChange={(e) => {
               if (!snapText.current) { snapText.current = true; onEditStart(); }
               onChange({ ...block, text: e.target.value });
@@ -2196,6 +2210,7 @@ function BlockBox({
               className="w-12 h-5 text-[10px] rounded bg-white/95 border border-sky-500/70 text-neutral-900 px-0.5"
               value={block.fixed_size ?? ''}
               onFocus={() => { snapSize.current = false; }}
+              onKeyDown={routeUndoRedo(snapSize)}
               onChange={(e) => {
                 if (!snapSize.current) { snapSize.current = true; onEditStart(); }
                 const v = Number(e.target.value);
