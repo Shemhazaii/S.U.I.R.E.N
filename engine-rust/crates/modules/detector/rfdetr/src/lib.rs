@@ -7,12 +7,14 @@
 //! detector's quads are whole lettering blocks/lines the model reads as one
 //! unit) and union their masks into the inpaint text-mask.
 //!
-//! ONNX contract (exported via `rfdetr==1.7.0` from the HF safetensors):
-//!   input  [1, 3, 1920, 1920] f32, ImageNet-normalized (x/255 - mean)/std,
+//! ONNX contract (exported via `rfdetr==1.7.0` from the HF safetensors,
+//! resolution=1152 so ONNX Runtime CPU can run it without materializing the
+//! 1920-grid attention matrices):
+//!   input  [1, 3, 1152, 1152] f32, ImageNet-normalized (x/255 - mean)/std,
 //!          stretched (NOT letterboxed) to a square — matches rfdetr predict()
 //!   dets   [1, 300, 4] f32  normalized cx, cy, w, h
 //!   labels [1, 300, 5] f32  RAW LOGITS, classes 0..3 (4th slot unused/bg)
-//!   masks  [1, 300, 480, 480] f32 raw per-query mask logits (upsampled)
+//!   masks  [1, 300, 288, 288] f32 raw per-query mask logits (upsampled)
 
 use std::{ops::Deref, sync::Arc};
 
@@ -30,7 +32,7 @@ use ndarray::{s, stack, Array2, Axis};
 use ort::{session::RunOptions, value::Tensor};
 use ort_parallel::AsyncSessionPool;
 
-const RES: u16 = 1920;
+const RES: u16 = 1152;
 const MEANS: [f32; 3] = [0.485, 0.456, 0.406];
 const STDS: [f32; 3] = [0.229, 0.224, 0.225];
 /// Recommended per-class thresholds from the model card (sigmoid scores).
@@ -73,7 +75,7 @@ impl Model for RfDetrDetector {
             // before bundling. The engine only downloads on a cache miss.
             "model" => ModelSource {
                 url: "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
-                hash: "4ddd6b8f266134f5762872592d4a8c68a0363e72ef19b2ae8fe92a30c87c7f0a",
+                hash: "e1444c52a759692dd64d015389c1763d3409ca85ebed8189ca025f4b25e1606b",
             }
         }
     }
@@ -122,10 +124,11 @@ impl Detector for RfDetrDetector {
         let masks = masks.into_dimensionality::<ndarray::Ix4>()?;
         let dets = dets.index_axis(ndarray::Axis(0), 0); // [300, 4]
         let labels = labels.index_axis(ndarray::Axis(0), 0); // [300, 5]
-        let masks = masks.index_axis(ndarray::Axis(0), 0); // [300, 480, 480]
+        let masks = masks.index_axis(ndarray::Axis(0), 0); // [300, 288, 288]
 
         let mut quads = Vec::new();
-        let mut acc = Array2::<u8>::zeros((480, 480));
+        let (mh, mw) = (masks.shape()[1], masks.shape()[2]); // 288 at res=1152
+        let mut acc = Array2::<u8>::zeros((mh, mw));
         for i in 0..dets.shape()[0] {
             let l = labels.slice(s![i, ..]);
             // classes: 0 text, 1 onomatopoeia, 2 bubble, 3 panel; keep 0/1
