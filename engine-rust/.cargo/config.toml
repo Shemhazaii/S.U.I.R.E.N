@@ -1,0 +1,9 @@
+# llama-cpp-sys-2 links CUDA statically (cudart_static.o inside its rlib) by
+# default on Linux. The engine already ships ct2rs (git fork, ctranslate2 for
+# the Sugoi/NLLB translators), which embeds its own cudart_static.o — two
+# static CUDA runtimes in one binary = rust-lld duplicate-symbol failure.
+# LLAMA_BUILD_SHARED_LIBS=1 makes sys build llama/ggml as .so files that use
+# the dynamic libcudart instead. The run scripts must then expose the built
+# .so dir on LD_LIBRARY_PATH (target/release/build/llama-cpp-sys-2-*/lib).
+[env]
+LLAMA_BUILD_SHARED_LIBS = "1"

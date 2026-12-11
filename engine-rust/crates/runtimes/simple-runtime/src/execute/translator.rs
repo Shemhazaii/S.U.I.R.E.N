@@ -188,7 +188,8 @@ impl Models {
                 history.len()
             );
         }
-        custom_openai::set_page_context(history);
+        custom_openai::set_page_context(history.clone());
+        local_llama::set_page_context(history);
         // TODO: set fallback language in config
         let from = input.lang.ok_or(anyhow!("Failed to detect language"))?;
         let t = translator

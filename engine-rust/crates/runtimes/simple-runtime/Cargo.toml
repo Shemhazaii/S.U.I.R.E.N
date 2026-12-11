@@ -23,6 +23,7 @@ interface-image.workspace = true
 interface-ocr.workspace = true
 interface-translator.workspace = true
 custom-openai.workspace = true
+local-llama.workspace = true
 log.workspace = true
 semver.workspace = true
 ctc-48px.workspace = true

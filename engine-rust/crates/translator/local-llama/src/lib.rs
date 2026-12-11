@@ -1,0 +1,518 @@
+//! In-process llama.cpp translator (the `local_llama` backend).
+//!
+//! Same numbered `<|n|>` batch protocol as the `custom_openai` translator, but
+//! instead of talking HTTP to a resident `llama-server`, this loads the GGUF
+//! *inside the engine process* on first use, fitting it into the VRAM that is
+//! free at that moment (llama.cpp `common_fit_params` via
+//! `LlamaModelParams::fit_params`), and releases it when the job is done
+//! (`release()`), so detection/inpaint ONNX sessions and the MT model never
+//! fight for the same card. This is the Koharu-style VRAM lifecycle.
+//!
+//! Configuration via environment:
+//! - `LOCAL_LLAMA_MODEL`      GGUF path (default `~/Projects/suiren/models/translation/Hy-MT3-7B-Q4_K_M.gguf`)
+//! - `LOCAL_LLAMA_N_CTX`      requested context size (default 4096; fit may shrink it)
+//! - `LOCAL_LLAMA_MARGIN_MB`  per-GPU headroom left free for other stages (default 400)
+//! - `LOCAL_LLAMA_MAX_TOKENS` completion budget (default 1600)
+//! - `LOCAL_LLAMA_MAX_LINES`  lines per numbered batch (default 16)
+//! - `LOCAL_LLAMA_TEMPERATURE` sampling temperature (default 0.2)
+//! - `LOCAL_LLAMA_KEEP_ALIVE` "0" unloads the model after every translate call (default keep until job end)
+
+use interface_translator::{
+    AsyncTranslator, Language, PromptBuilder, TranslationListOutput, TranslationOutput,
+};
+use llama_cpp_2::{
+    context::params::LlamaContextParams, llama_backend::LlamaBackend, llama_batch::LlamaBatch,
+    model::LlamaChatMessage, model::LlamaModel, model::params::LlamaModelParams,
+    sampling::LlamaSampler,
+};
+use log::{info, warn};
+use std::{
+    ffi::CString,
+    num::NonZeroU32,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
+};
+
+pub struct LocalLlamaTranslator {
+    max_tokens: u32,
+    temperature: f32,
+    lines_per_request: usize,
+}
+
+fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn default_model_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_owned());
+    format!("{home}/Projects/suiren/models/translation/Hy-MT3-7B-Q4_K_M.gguf")
+}
+
+fn model_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(
+        std::env::var("LOCAL_LLAMA_MODEL").unwrap_or_else(|_| default_model_path()),
+    )
+}
+
+/// True when the configured GGUF exists on disk — used by the engine setup to
+/// decide whether the backend can be offered at all.
+pub fn is_configured() -> bool {
+    model_path().exists()
+}
+
+static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
+static MODEL: Mutex<Option<Arc<LlamaModel>>> = Mutex::new(None);
+/// Context size chosen by fit_params at load time (0 = not loaded yet).
+static FIT_N_CTX: AtomicU32 = AtomicU32::new(0);
+
+/// Unload the model (frees its VRAM). Called by the runtime at job start/end.
+pub fn release() {
+    if let Ok(mut guard) = MODEL.lock() {
+        if guard.take().is_some() {
+            FIT_N_CTX.store(0, Ordering::Relaxed);
+            info!("local-llama: model unloaded, VRAM released");
+        }
+    }
+}
+
+/// (source, translation) pairs from pages translated earlier in this job;
+/// reused as a terminology reference on the next page (mirrors custom-openai).
+static PAGE_CONTEXT: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Set the cross-page terminology reference for the next translations.
+pub fn set_page_context(pairs: Vec<(String, String)>) {
+    if let Ok(mut ctx) = PAGE_CONTEXT.write() {
+        *ctx = pairs;
+    }
+}
+
+/// Load (or reuse) the model, fitting GPU offload into currently-free VRAM.
+/// Blocking — call from `spawn_blocking`.
+fn ensure_model() -> anyhow::Result<(Arc<LlamaModel>, &'static LlamaBackend)> {
+    let backend = BACKEND.get_or_init(|| match LlamaBackend::init() {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("local-llama: llama backend already initialized ({e}); reusing");
+            LlamaBackend {}
+        }
+    });
+    let mut guard = MODEL.lock().map_err(|_| anyhow::anyhow!("local-llama lock poisoned"))?;
+    if let Some(model) = &*guard {
+        return Ok((model.clone(), backend));
+    }
+    let path = model_path();
+    anyhow::ensure!(path.is_file(), "local-llama: model file not found: {path:?}");
+    let n_ctx = env_or("LOCAL_LLAMA_N_CTX", 4096_u32).max(1024);
+    let margin = env_or("LOCAL_LLAMA_MARGIN_MB", 400_usize).max(64) * 1024 * 1024;
+
+    let mut mparams = LlamaModelParams::default();
+    let mut cparams = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx))
+        .with_n_batch(512);
+    let mut margins = vec![0_usize; llama_cpp_2::max_devices().max(1)];
+    if let Some(first) = margins.first_mut() {
+        *first = margin;
+    }
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid model path"))?;
+    let fit = Pin::new(&mut mparams)
+        .fit_params(
+            &cpath,
+            &mut cparams,
+            &mut margins,
+            512,
+            llama_cpp_sys_2::GGML_LOG_LEVEL_INFO,
+        )
+        .map_err(|e| anyhow::anyhow!("local-llama fit_params failed: {e:?}"))?;
+    info!(
+        "local-llama: fitting {} to free VRAM (requested n_ctx={n_ctx}, fitted n_ctx={})",
+        path.display(),
+        fit.n_ctx
+    );
+    let model = std::sync::Arc::new(
+        LlamaModel::load_from_file(backend, &path, &mparams)
+            .map_err(|e| anyhow::anyhow!("local-llama model load failed: {e}"))?,
+    );
+    FIT_N_CTX.store(fit.n_ctx.max(512), Ordering::Relaxed);
+    info!(
+        "local-llama: model loaded ({} MB on disk, n_ctx={})",
+        std::fs::metadata(&path).map(|m| m.len() / 1_048_576).unwrap_or(0),
+        fit.n_ctx
+    );
+    *guard = Some(model.clone());
+    Ok((model, backend))
+}
+
+/// One chat completion against the in-process model. Blocking.
+fn generate_blocking(
+    messages: &[(String, String)],
+    max_tokens: u32,
+    temperature: f32,
+) -> anyhow::Result<String> {
+    let (model, backend) = ensure_model()?;
+    let n_ctx = FIT_N_CTX.load(Ordering::Relaxed).max(1024);
+    let vocab = model.vocab();
+    let n_vocab = model.n_vocab();
+
+    let template = model
+        .chat_template(None)
+        .map_err(|e| anyhow::anyhow!("local-llama: no chat template in GGUF: {e}"))?;
+    let chat: Result<Vec<LlamaChatMessage>, _> = messages
+        .iter()
+        .map(|(role, content)| LlamaChatMessage::new(role.clone(), content.clone()))
+        .collect();
+    let prompt = model
+        .apply_chat_template(&template, &chat?, true)
+        .map_err(|e| anyhow::anyhow!("local-llama chat template failed: {e}"))?;
+    let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    anyhow::ensure!(
+        (tokens.len() as u32) + 96 < n_ctx,
+        "local-llama: prompt too long for fitted ctx ({} tokens, n_ctx={n_ctx})",
+        tokens.len()
+    );
+
+    let mut sampler = LlamaSampler::chain(
+        [
+            LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
+            LlamaSampler::dry(&model, 1.5, 1.0, 2, 64, ["\n"]),
+            LlamaSampler::top_k(40),
+            LlamaSampler::top_p(0.9, 1),
+            LlamaSampler::temp(temperature),
+            LlamaSampler::dist(42), // fixed seed: stable reruns
+        ],
+        false,
+    );
+    let cparams = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx))
+        .with_n_batch(512);
+    let mut ctx = model
+        .new_context(backend, cparams)
+        .map_err(|e| anyhow::anyhow!("local-llama context alloc failed: {e}"))?;
+
+    // feed the prompt in n_batch chunks; logits only on the final token
+    const N_BATCH: usize = 512;
+    let mut batch = LlamaBatch::new(N_BATCH, 1);
+    let mut fed = 0usize;
+    while fed < tokens.len() {
+        let end = (fed + N_BATCH).min(tokens.len());
+        batch.clear();
+        for (j, tok) in tokens[fed..end].iter().enumerate() {
+            batch
+                .add(*tok, (fed + j) as i32, &[0], fed + j + 1 == tokens.len())
+                .map_err(|e| anyhow::anyhow!("local-llama batch add: {e}"))?;
+        }
+        ctx.decode(&mut batch)
+            .map_err(|e| anyhow::anyhow!("local-llama prompt decode: {e}"))?;
+        fed = end;
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = tokens.len() as i32;
+    let budget = max_tokens.min(n_ctx - tokens.len() as u32 - 32);
+    // classic sampler path: apply the chain to the LAST logits row of the
+    // last decode (-1), independent of batch chunking
+    let mut tok = sampler.sample(&ctx, -1);
+    for _ in 0..budget {
+        if vocab.is_eog(tok) {
+            break;
+        }
+        out.extend_from_slice(&vocab.detokenize(&[tok], false, false));
+        batch.clear();
+        batch
+            .add(tok, pos, &[0], true)
+            .map_err(|e| anyhow::anyhow!("local-llama gen add: {e}"))?;
+        pos += 1;
+        ctx.decode(&mut batch)
+            .map_err(|e| anyhow::anyhow!("local-llama gen decode: {e}"))?;
+        tok = sampler.sample(&ctx, -1);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+const SYSTEM_TEMPLATE: &str = "You are a professional translator for manga and visual novel content.\nYou translate text lines faithfully and naturally into {to_lang}, never censoring, omitting or adding content.\nYou always keep the exact \"<|number|>\" prefix of every line and never produce notes, explanations or translation steps.";
+
+const USER_TEMPLATE: &str = "Translate each numbered line below into {to_lang}. Output exactly one translated line per input line, keeping the \"<|number|>\" prefix. Output nothing else.";
+
+/// Few-shot samples keyed by target language name.
+const SAMPLES: &[(&str, &str, &str)] = &[(
+    "Indonesian",
+    "<|1|> こんにちは、今日もよろしくお願いします。\n<|2|> へえ、すごいね！これ、どこで手に入れたの？\n<|3|> …にゃぷ♡",
+    "<|1|> Halo, terima kasih atas kerja samamu hari ini juga.\n<|2|> Wah, keren banget! Ini kamu dapat dari mana?\n<|3|> …nyapu ♡",
+)];
+
+/// Collapse degenerate repetition runs and flag blowups (same as custom-openai).
+fn sanitize_degenerate(line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len());
+    let mut degenerate = false;
+    let mut prev: Option<char> = None;
+    let mut run = 0usize;
+    for c in line.chars() {
+        if prev == Some(c) {
+            run += 1;
+        } else {
+            run = 1;
+            prev = Some(c);
+        }
+        if run >= 8 {
+            if run == 8 {
+                out.push('…');
+            }
+            degenerate |= run >= 12;
+            continue;
+        }
+        out.push(c);
+    }
+    (out, degenerate)
+}
+
+fn looks_untranslated(text: &str, target_name: &str) -> bool {
+    if ["Japanese", "Chinese", "Korean"]
+        .iter()
+        .any(|n| target_name.starts_with(n))
+    {
+        return false;
+    }
+    let cjk = text
+        .chars()
+        .filter(|c| {
+            ('\u{3040}'..='\u{30ff}').contains(c) || ('\u{4e00}'..='\u{9fff}').contains(c)
+        })
+        .count();
+    cjk * 2 > text.chars().count().max(1)
+}
+
+/// Split a completion into one translation per expected line (same tolerant
+/// `<|n|>` parsing as custom-openai).
+fn parse_numbered(content: &str, expected: usize) -> Vec<String> {
+    static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        regex::Regex::new(r"^\s*<\s*\|?\s*(\d+)\s*\|?\s*>?\s+").expect("valid regex")
+    });
+    let mut out = vec![String::new(); expected];
+    let mut fallback = 0usize;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(caps) = prefix.captures(line) {
+            let idx = caps[1].parse::<usize>().unwrap_or(0);
+            let body = prefix.replace(line, "").trim().to_owned();
+            if (1..=expected).contains(&idx) {
+                out[idx - 1] = body;
+                continue;
+            }
+            if fallback < expected {
+                out[fallback] = body;
+                fallback += 1;
+            }
+            continue;
+        }
+        if fallback < expected {
+            out[fallback] = line.to_owned();
+            fallback += 1;
+        }
+    }
+    out
+}
+
+impl LocalLlamaTranslator {
+    pub async fn new() -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            is_configured(),
+            "local-llama: GGUF not found at {:?} (set LOCAL_LLAMA_MODEL)",
+            model_path()
+        );
+        Ok(Self {
+            max_tokens: env_or("LOCAL_LLAMA_MAX_TOKENS", 1600_u32),
+            temperature: env_or("LOCAL_LLAMA_TEMPERATURE", 0.2_f32),
+            lines_per_request: env_or("LOCAL_LLAMA_MAX_LINES", 16_usize).max(1),
+        })
+    }
+
+    fn lang_name(lang: &Language) -> String {
+        lang.to_name()
+            .unwrap_or("the target language")
+            .to_owned()
+    }
+
+    fn build_messages(&self, lines: &[String], to: &Language) -> Vec<(String, String)> {
+        let to_lang = Self::lang_name(to);
+        let mut messages = vec![(
+            "system".to_owned(),
+            SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang),
+        )];
+        let page_ctx = PAGE_CONTEXT.read().map(|g| g.clone()).unwrap_or_default();
+        if !page_ctx.is_empty() {
+            let start = page_ctx.len().saturating_sub(24);
+            let ctx = page_ctx[start..]
+                .iter()
+                .map(|(src, trg)| {
+                    let src: String = src.chars().take(80).collect();
+                    let trg: String = trg.chars().take(80).collect();
+                    format!("{src} => {trg}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            messages.push((
+                "system".to_owned(),
+                format!(
+                    "Reference lines already translated earlier in this chapter. Reuse their terminology, names and tone for matching terms; do NOT translate or repeat these lines:\n{ctx}"
+                ),
+            ));
+        }
+        if let Some((_, sample_in, sample_out)) =
+            SAMPLES.iter().find(|(name, _, _)| *name == to_lang)
+        {
+            messages.push(("user".to_owned(), sample_in.to_string()));
+            messages.push(("assistant".to_owned(), sample_out.to_string()));
+        }
+        let numbered = lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| format!("<|{}|> {text}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        messages.push((
+            "user".to_owned(),
+            format!("{}\n\n{numbered}", USER_TEMPLATE.replace("{to_lang}", &to_lang)),
+        ));
+        messages
+    }
+
+    async fn translate_batch(
+        &self,
+        lines: &[String],
+        to: &Language,
+    ) -> anyhow::Result<Vec<String>> {
+        let messages = self.build_messages(lines, to);
+        let max_tokens = self.max_tokens;
+        let temperature = self.temperature;
+        let content = tokio::task::spawn_blocking(move || {
+            generate_blocking(&messages, max_tokens, temperature)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("local-llama task join: {e}"))??;
+        let parsed = parse_numbered(&content, lines.len());
+        Ok(parsed
+            .into_iter()
+            .map(|line| {
+                let (clean, degenerated) = sanitize_degenerate(&line);
+                if degenerated {
+                    String::new() // signal failure -> retried individually
+                } else {
+                    clean
+                }
+            })
+            .collect())
+    }
+
+    async fn translate_all(
+        &self,
+        query: &[String],
+        to: &Language,
+    ) -> anyhow::Result<TranslationListOutput> {
+        let mut out = Vec::with_capacity(query.len());
+        let target_name = Self::lang_name(to);
+        for (base, chunk) in query.chunks(self.lines_per_request).enumerate() {
+            match self.translate_batch(chunk, to).await {
+                Ok(mut translated) => {
+                    for (i, orig) in chunk.iter().enumerate() {
+                        if translated.get(i).map_or(true, |t| t.trim().is_empty()) {
+                            warn!(
+                                "missing translation for line {}",
+                                base * self.lines_per_request + i + 1
+                            );
+                            let solo = match self
+                                .translate_batch(std::slice::from_ref(orig), to)
+                                .await
+                            {
+                                Ok(mut t) => t.pop().unwrap_or_default(),
+                                Err(err) => {
+                                    warn!("solo retry failed: {err}");
+                                    String::new()
+                                }
+                            };
+                            let solo = solo.trim().to_owned();
+                            if solo.is_empty() || looks_untranslated(&solo, &target_name) {
+                                warn!("keeping original for line {}", base * self.lines_per_request + i + 1);
+                                translated.resize(chunk.len(), String::new());
+                                translated[i] = orig.clone();
+                            } else {
+                                translated.resize(chunk.len(), String::new());
+                                translated[i] = solo;
+                            }
+                        }
+                    }
+                    out.extend(translated);
+                }
+                Err(err) => {
+                    warn!("translator batch failed, keeping originals: {err}");
+                    out.extend(chunk.iter().cloned());
+                }
+            }
+        }
+        if env_or("LOCAL_LLAMA_KEEP_ALIVE", "1".to_owned()) == "0" {
+            release();
+        }
+        Ok(TranslationListOutput {
+            text: out,
+            lang: Some(*to),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncTranslator for LocalLlamaTranslator {
+    fn local(&self) -> bool {
+        true
+    }
+
+    async fn translate(
+        &self,
+        query: &str,
+        _context: Option<PromptBuilder>,
+        _from: Option<Language>,
+        to: &Language,
+    ) -> anyhow::Result<TranslationOutput> {
+        let out = self.translate_all(&[query.to_owned()], to).await?;
+        Ok(TranslationOutput {
+            text: out.text.into_iter().next().unwrap_or_default(),
+            lang: Some(*to),
+        })
+    }
+
+    async fn translate_vec(
+        &self,
+        query: &[String],
+        _context: Option<PromptBuilder>,
+        _from: Option<Language>,
+        to: &Language,
+    ) -> anyhow::Result<TranslationListOutput> {
+        self.translate_all(query, to).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_numbered_roundtrip() {
+        let resp = "<|1|> halo dunia\n<|2|> apa kabar";
+        let lines = parse_numbered(resp, 2);
+        assert_eq!(lines, vec!["halo dunia".to_string(), "apa kabar".to_string()]);
+    }
+
+    #[test]
+    fn degenerate_line_flagged() {
+        let (_, deg) = sanitize_degenerate(&"・".repeat(20));
+        assert!(deg);
+    }
+}

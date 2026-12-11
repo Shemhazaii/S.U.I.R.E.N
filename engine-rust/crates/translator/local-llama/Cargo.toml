@@ -1,0 +1,19 @@
+[package]
+name = "local-llama"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+interface-translator.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+log.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time", "rt"] }
+llama-cpp-2 = { version = "0.1.161", features = ["cuda", "common"] }
+llama-cpp-sys-2 = { version = "0.1.161", features = ["cuda", "common"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

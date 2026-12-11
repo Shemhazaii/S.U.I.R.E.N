@@ -840,7 +840,7 @@ fn root() -> PathBuf {
         .unwrap_or_default()
 }
 
-const SUPPORTED_BACKENDS: [&str; 3] = ["offline", "google", "custom_openai"];
+const SUPPORTED_BACKENDS: [&str; 4] = ["offline", "google", "custom_openai", "local_llama"];
 
 /// BYOK + self-heal: if the submit carries `custom_openai` overrides, rebuild
 /// the translator with them; otherwise recreate from env when the instance is
@@ -977,7 +977,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "translator": {
             "target": {
-                "translator": "CustomOpenAi",
+                "translator": if backend == "local_llama" { "LocalLlama" } else { "CustomOpenAi" },
                 "target": target
             },
             "filter_lang": [],
@@ -995,6 +995,9 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
 
 async fn run_single(models: &mut Models, cmd: &Value) {
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    // Free any llama VRAM left over from a previous job before this page's
+    // detect/inpaint stages run (local_llama reloads lazily at translate).
+    local_llama::release();
     mark_backend_active(
         cmd.get("translator")
             .and_then(|v| v.as_str())
@@ -1127,6 +1130,8 @@ async fn run_single(models: &mut Models, cmd: &Value) {
         ev["page"] = json!(p);
     }
     emit(&ev);
+    // done with this page: hand the VRAM back to the GPU for other stages
+    local_llama::release();
     info!("single job done: {job_id}");
     emit_status_idle();
 }
@@ -1170,6 +1175,7 @@ fn parse_render_opts(cmd: &Value) -> png::PngRenderConfig {
 async fn run_folder(models: &mut Models, cmd: &Value) {
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
     info!("folder job start: {job_id}");
+    local_llama::release();
     mark_backend_active(
         cmd.get("translator")
             .and_then(|v| v.as_str())
@@ -1330,6 +1336,7 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
         "failed": failed,
         "output_folder": out_rel,
     }));
+    local_llama::release();
     info!("folder job done: {job_id} ok={succeeded} fail={failed}");
     emit_status_idle();
 }

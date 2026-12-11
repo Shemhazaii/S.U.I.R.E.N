@@ -18,6 +18,10 @@ pub enum Translator {
     Baidu,
     Caiyun,
     CustomOpenAi,
+    /// GGUF translation model loaded in-process (llama.cpp), fitted to the
+    /// VRAM that is free when a job's translate stage runs; see the
+    /// `local-llama` crate and `LOCAL_LLAMA_*` env vars.
+    LocalLlama,
     Deepl,
     Google,
     M2M100Small,

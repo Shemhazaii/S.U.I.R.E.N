@@ -58,6 +58,7 @@ interface-ocr = { path = "crates/interface/ocr" }
 interface-upscaler = { path = "crates/interface/upscaler" }
 interface-translator = { path = "crates/interface/translator" }
 custom-openai = { path = "crates/translator/custom-openai" }
+local-llama = { path = "crates/translator/local-llama" }
 waifu2x = { path = "crates/modules/upscaler/waifu2x" }
 anime4k = { path = "crates/modules/upscaler/anime4k" }
 esrgan = { path = "crates/modules/upscaler/esrgan" }

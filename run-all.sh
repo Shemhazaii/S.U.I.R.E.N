@@ -16,7 +16,12 @@ up() { (echo >/dev/tcp/127.0.0.1/"$1") 2>/dev/null; }
 start_pid() { printf '%s\n' "$1" > "$LOGS/$2.pid"; }
 
 # 1. translator ---------------------------------------------------------
-if up 8180; then echo "llama-server :8180 already up"
+# RUN_LLAMA=0 skips llama-server entirely: submit jobs with
+# translator=local_llama and the engine loads Hy-MT3 in-process, fitting it
+# into free VRAM only during the translate stage (see crates/translator/local-llama).
+if [ "${RUN_LLAMA:-1}" = "0" ]; then
+  echo "llama-server skipped (RUN_LLAMA=0 — use translator=local_llama)"
+elif up 8180; then echo "llama-server :8180 already up"
 else
   echo "starting llama-server (Hy-MT3)…"
   "$LLAMA_BIN" -m "$LLAMA_MODEL" -c 4096 -ngl 99 -fa on \
@@ -30,8 +35,11 @@ fi
 if up 30790; then echo "rust engine :30790 already up"
 else
   echo "starting simple-runtime ws (:30790)…"
+  # llama/ggml are built as shared libs (LLAMA_BUILD_SHARED_LIBS=1, see
+  # .cargo/config.toml); expose their cmake output dir to the loader.
+  LLAMA_LIBS="$(ls -d "$ROOT/engine-rust/target/release/build"/llama-cpp-sys-2-*/out/build/bin 2>/dev/null | tr '\n' ':')"
   ( cd "$ROOT/engine-rust" && ORT_DYLIB_PATH="$PWD/ort-dylib/libonnxruntime.so.1.32.0" \
-      LD_LIBRARY_PATH="$PWD/ort-dylib" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
+      LD_LIBRARY_PATH="$PWD/ort-dylib:${LLAMA_LIBS%:}" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
       CUSTOM_OPENAI_API_BASE=http://localhost:8180/v1 \
       nohup ./target/release/simple-runtime ws --port 30790 >> "$LOGS/engine-rust.log" 2>&1 & \
     start_pid $! engine-rust )

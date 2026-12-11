@@ -166,6 +166,15 @@ impl Translators {
                         }
                     }
                 }
+                Translator::LocalLlama => {
+                    match local_llama::LocalLlamaTranslator::new().await {
+                        Ok(t) => Some(Box::new(t) as TranslatorType),
+                        Err(err) => {
+                            warn!("LocalLlama translator unavailable: {err}");
+                            None
+                        }
+                    }
+                }
                 Translator::Deepl => create_deepl_translator(),
                 Translator::Google => create_google_translator(),
                 Translator::M2M100Small => {
