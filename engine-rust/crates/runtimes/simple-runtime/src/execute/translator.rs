@@ -22,6 +22,7 @@ impl Models {
                     items.as_slice(),
                     config.page_context,
                     config.proofread,
+                    config.inject_prompt.clone(),
                 )
                 .await
             }
@@ -35,6 +36,7 @@ impl Models {
         translators: &[Translation],
         page_context: bool,
         proofread: bool,
+        inject_prompt: Option<String>,
     ) -> anyhow::Result<Vec<TextBlock>> {
         assert!(!textblocks.is_empty());
         let mut textblocks_use = textblocks
@@ -57,7 +59,7 @@ impl Models {
 
         for translator in translators {
             let out = self
-                .run_translator_item(texts, translator, page_context)
+                .run_translator_item(texts, translator, page_context, inject_prompt.clone())
                 .await?;
             let lang_str = out.lang.map(|v| v.to_name().unwrap()).unwrap_or("unknown");
             for (i, item) in out.text.iter().enumerate() {
@@ -163,6 +165,7 @@ impl Models {
         input: TranslationListOutput,
         translator_info: &Translation,
         page_context: bool,
+        inject_prompt: Option<String>,
     ) -> anyhow::Result<TranslationListOutput> {
         info!("Run Translator: {:?}", translator_info.translator);
         let to = translator_info.target.0;
@@ -190,6 +193,11 @@ impl Models {
         }
         custom_openai::set_page_context(history.clone());
         local_llama::set_page_context(history);
+        custom_openai::set_injected_prompt(inject_prompt.clone());
+        local_llama::set_injected_prompt(inject_prompt.clone());
+        if let Some(p) = &inject_prompt {
+            info!("Inject prompt active ({} chars)", p.chars().count());
+        }
         // TODO: set fallback language in config
         let from = input.lang.ok_or(anyhow!("Failed to detect language"))?;
         let t = translator

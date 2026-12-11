@@ -29,6 +29,10 @@ pub struct InpainterSettings {
     /// the model entirely.
     #[serde(default = "tiered_cleanup_default")]
     pub tiered_cleanup: bool,
+    /// Extra text instruction for prompt-capable (diffusion) inpainters;
+    /// LaMa variants ignore it.
+    #[serde(default)]
+    pub prompt: Option<String>,
     /// Run the inpainting model in page-scale windows around the masked regions
     /// instead of one whole-page resized pass. Windows merge when
     /// they touch; if they would not be cheaper than a page pass, the page pass
@@ -62,6 +66,7 @@ impl Default for InpainterSettings {
             inpainting_size: 2048,
             inpaint_color: [255; 3],
             mask: Default::default(),
+            prompt: None,
             tiered_cleanup: true,
             windowed_inpaint: true,
         }

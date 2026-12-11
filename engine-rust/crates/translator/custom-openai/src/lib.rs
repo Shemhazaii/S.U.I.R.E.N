@@ -43,6 +43,17 @@ pub fn set_page_context(pairs: Vec<(String, String)>) {
     }
 }
 
+/// User-supplied extra instructions injected into the translator system
+/// prompt ("inject prompt" pipeline setting); None/empty = template only.
+static INJECTED_PROMPT: std::sync::RwLock<Option<String>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_injected_prompt(prompt: Option<String>) {
+    if let Ok(mut p) = INJECTED_PROMPT.write() {
+        *p = prompt.filter(|s| !s.trim().is_empty());
+    }
+}
+
 const PROOFREAD_SYSTEM: &str = "You are a meticulous manga proofreader.\n\
 You compare each numbered source line with its translation and fix two kinds of mistakes:\n\
 - source OCR errors (missing or extra characters, wrong kana or kanji, merged or split words);\n\
@@ -185,9 +196,14 @@ impl CustomOpenAiTranslator {
 
     fn build_messages(&self, lines: &[String], to: &Language) -> Vec<Value> {
         let to_lang = Self::lang_name(to);
+        let mut system = SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang);
+        if let Ok(Some(p)) = INJECTED_PROMPT.read().map(|g| g.clone()) {
+            system.push_str("\nAdditional user instructions (follow them): ");
+            system.push_str(&p);
+        }
         let mut messages = vec![json!({
             "role": "system",
-            "content": SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang),
+            "content": system,
         })];
         let page_ctx = PAGE_CONTEXT.read().map(|g| g.clone()).unwrap_or_default();
         if !page_ctx.is_empty() {

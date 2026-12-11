@@ -978,7 +978,9 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "inpainter": {
             "inpainter": "LamaAot", "inpainting_size": 1024,
-            "inpaint_color": [255, 255, 255], "mask": "RefinedMask"
+            "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
+            // consumed by prompt-capable (diffusion) inpainters; LaMa ignores it
+            "prompt": cmd.get("inject_prompt").and_then(|v| v.as_str())
         },
         "translator": {
             "target": {
@@ -990,7 +992,8 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "proofread": cmd
                 .get("proofread")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+                .unwrap_or(false),
+            "inject_prompt": cmd.get("inject_prompt").and_then(|v| v.as_str())
         },
         "render": { "renderer": "Png" }
     }))

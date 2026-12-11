@@ -85,6 +85,15 @@ pub fn release() {
 /// reused as a terminology reference on the next page (mirrors custom-openai).
 static PAGE_CONTEXT: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
+/// User-supplied extra instructions injected into the system prompt.
+static INJECTED_PROMPT: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn set_injected_prompt(prompt: Option<String>) {
+    if let Ok(mut p) = INJECTED_PROMPT.write() {
+        *p = prompt.filter(|s| !s.trim().is_empty());
+    }
+}
+
 /// Set the cross-page terminology reference for the next translations.
 pub fn set_page_context(pairs: Vec<(String, String)>) {
     if let Ok(mut ctx) = PAGE_CONTEXT.write() {
@@ -344,10 +353,12 @@ impl LocalLlamaTranslator {
 
     fn build_messages(&self, lines: &[String], to: &Language) -> Vec<(String, String)> {
         let to_lang = Self::lang_name(to);
-        let mut messages = vec![(
-            "system".to_owned(),
-            SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang),
-        )];
+        let mut system = SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang);
+        if let Ok(Some(p)) = INJECTED_PROMPT.read().map(|g| g.clone()) {
+            system.push_str("\nAdditional user instructions (follow them): ");
+            system.push_str(&p);
+        }
+        let mut messages = vec![("system".to_owned(), system)];
         let page_ctx = PAGE_CONTEXT.read().map(|g| g.clone()).unwrap_or_default();
         if !page_ctx.is_empty() {
             let start = page_ctx.len().saturating_sub(24);

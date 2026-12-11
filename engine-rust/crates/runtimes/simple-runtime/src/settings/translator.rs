@@ -57,6 +57,10 @@ pub struct TranslatorSettings {
     /// batch and only the prompt-capable backend (CustomOpenAi) runs it.
     #[serde(default)]
     pub proofread: bool,
+    /// Extra user instructions injected into the translator system prompt
+    /// (upload-form "inject prompt"). Only prompt-capable backends consume it.
+    #[serde(default)]
+    pub inject_prompt: Option<String>,
 }
 
 fn page_context_default() -> bool {
@@ -73,6 +77,7 @@ impl Default for TranslatorSettings {
             filter_lang: vec![],
             pre_dict: None,
             post_dict: None,
+            inject_prompt: None,
             page_context: true,
             proofread: false,
         }

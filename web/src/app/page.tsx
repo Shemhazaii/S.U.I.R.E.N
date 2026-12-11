@@ -14,6 +14,7 @@ import {
   Send,
   Sparkles,
   ScanText,
+  MessageSquareText,
   Frame,
   Type,
   UploadCloud,
@@ -66,6 +67,7 @@ export default function Dashboard() {
     setFont(loadFontDefault());
   }, []);
   const [proofread, setProofread] = useState(false);
+  const [injectPrompt, setInjectPrompt] = useState('');
   const [ocr, setOcr] = useState('auto');
   const [detector, setDetector] = useState('auto');
   const [reviewGate, setReviewGate] = useState(false);
@@ -192,6 +194,7 @@ export default function Dashboard() {
     if (ocr !== 'auto') form.append('ocr', ocr);
     if (detector !== 'auto') form.append('detector', detector);
     if (reviewGate) form.append('reviewBelow', 'true');
+    if (injectPrompt.trim()) form.append('injectPrompt', injectPrompt.trim());
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
@@ -443,6 +446,16 @@ export default function Dashboard() {
                 />
                 {t('form.reviewGate')}
               </label>
+              <div className="grid gap-1.5 sm:col-span-2">
+                <Label className="flex items-center gap-1.5"><MessageSquareText className="size-3.5 text-muted-foreground" /> {t('form.injectPrompt')}</Label>
+                <textarea
+                  value={injectPrompt}
+                  onChange={(e) => setInjectPrompt(e.target.value)}
+                  rows={2}
+                  placeholder={t('form.injectPrompt.ph')}
+                  className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                />
+              </div>
             </div>
 
             <div className="flex items-center gap-3">
