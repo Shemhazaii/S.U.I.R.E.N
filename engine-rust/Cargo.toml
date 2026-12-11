@@ -65,6 +65,7 @@ esrgan = { path = "crates/modules/upscaler/esrgan" }
 lama_aot = { path = "crates/modules/inpainter/lama_aot" }
 lama_large = { path = "crates/modules/inpainter/lama_large" }
 lama_mpe = { path = "crates/modules/inpainter/lama_mpe" }
+qwen_edit = { path = "crates/modules/inpainter/qwen_edit" }
 manga-ocr = { path = "crates/modules/ocr/manga-ocr" }
 mask-refinement = { path = "crates/mask-refinement" }
 export = { path = "crates/modules/renderer/export" }

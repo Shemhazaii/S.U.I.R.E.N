@@ -29,6 +29,9 @@ impl Inpainters {
                     // allow:clone
                     Box::new(lama_mpe::LamaLargeInpainter::new(providers.clone())) as InpainterType
                 }
+                Inpainter::QwenEdit => {
+                    Box::new(qwen_edit::QwenEditInpainter::new()) as InpainterType
+                }
             };
             items.insert(key, inpainter);
         }

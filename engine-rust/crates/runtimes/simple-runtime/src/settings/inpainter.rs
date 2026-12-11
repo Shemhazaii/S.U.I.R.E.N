@@ -10,6 +10,8 @@ pub enum Inpainter {
     LamaAot,
     LamaLarge,
     LamaMpe,
+    /// Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)
+    QwenEdit,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

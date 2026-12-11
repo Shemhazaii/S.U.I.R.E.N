@@ -167,6 +167,11 @@ pub struct BatchForm {
     /// Extra instructions injected into the translator (and future prompt-
     /// capable inpainters) system prompt. Free text, optional.
     pub injectPrompt: Option<String>,
+    /// Inpainter backend: null/"lama" (default) or "diffusion"
+    /// (Qwen-Image-2.1 via ComfyUI sidecar; requires setup_diffusion.sh)
+    pub inpainter: Option<String>,
+    /// Instruction for the diffusion inpainter (ignored by LaMa)
+    pub inpaintPrompt: Option<String>,
     /// Koharu-style review gate: detector confidence bar (0..1); areas below
     /// it stay un-inpainted as manual-edit stubs. Empty/off = disabled.
     pub reviewBelow: Option<String>,
@@ -187,6 +192,8 @@ pub struct SingleForm {
     pub ocr: Option<String>,
     pub detector: Option<String>,
     pub injectPrompt: Option<String>,
+    pub inpainter: Option<String>,
+    pub inpaintPrompt: Option<String>,
     pub reviewBelow: Option<String>,
 }
 
@@ -320,6 +327,8 @@ pub async fn submit_single(
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
+        inpainter: form.inpainter.filter(|s| s == "diffusion"),
+        inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
         status: "QUEUED".into(),
         created_at: created.clone(),
@@ -378,6 +387,12 @@ pub async fn submit_single(
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
+    }
+    if let Some(i) = &job.inpainter {
+        cmd["inpainter"] = json!(i);
+    }
+    if let Some(p) = &job.inpaint_prompt {
+        cmd["inpaint_prompt"] = json!(p);
     }
     match suiren.send(cmd) {
         Ok(()) => {
@@ -524,6 +539,8 @@ pub async fn submit_batch(
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
+        inpainter: form.inpainter.filter(|s| s == "diffusion"),
+        inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
         status: "QUEUED".into(),
         created_at: created.clone(),
@@ -577,6 +594,12 @@ pub async fn submit_batch(
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
+    }
+    if let Some(i) = &job.inpainter {
+        cmd["inpainter"] = json!(i);
+    }
+    if let Some(p) = &job.inpaint_prompt {
+        cmd["inpaint_prompt"] = json!(p);
     }
             suiren.send(cmd)
         }
@@ -1211,6 +1234,12 @@ pub async fn retry_page(
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
+    }
+    if let Some(i) = &job.inpainter {
+        cmd["inpainter"] = json!(i);
+    }
+    if let Some(p) = &job.inpaint_prompt {
+        cmd["inpaint_prompt"] = json!(p);
     }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);

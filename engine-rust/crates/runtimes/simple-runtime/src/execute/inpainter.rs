@@ -61,10 +61,13 @@ impl Models {
         let opts = || InpainterOptions {
             inpainting_size: config.inpainting_size,
             color: config.inpaint_color,
+            prompt: config.prompt.clone(),
         };
 
         let mut windowed = false;
-        if config.windowed_inpaint {
+        // Diffusion sidecars cost minutes per call; always one pass on the
+        // mask crop instead of per-window calls.
+        if config.windowed_inpaint && !matches!(config.inpainter, settings::Inpainter::QwenEdit) {
             let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
                 &model_mask,
                 config.inpainting_size

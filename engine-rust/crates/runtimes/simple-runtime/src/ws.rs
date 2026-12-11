@@ -977,10 +977,13 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "furigana": false, "method": "FitText"
         },
         "inpainter": {
-            "inpainter": "LamaAot", "inpainting_size": 1024,
+            "inpainter": if cmd.get("inpainter").and_then(|v| v.as_str()) == Some("diffusion") { "QwenEdit" } else { "LamaAot" },
+            "inpainting_size": 1024,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
+            // per-window passes make no sense for the diffusion sidecar
+            "windowed_inpaint": cmd.get("inpainter").and_then(|v| v.as_str()) != Some("diffusion"),
             // consumed by prompt-capable (diffusion) inpainters; LaMa ignores it
-            "prompt": cmd.get("inject_prompt").and_then(|v| v.as_str())
+            "prompt": cmd.get("inpaint_prompt").and_then(|v| v.as_str())
         },
         "translator": {
             "target": {

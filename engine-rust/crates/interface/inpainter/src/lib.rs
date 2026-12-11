@@ -6,6 +6,9 @@ use interface_model::Model;
 pub struct InpainterOptions {
     pub inpainting_size: u16,
     pub color: [u8; 3],
+    /// Extra instruction for prompt-capable (diffusion) inpainters;
+    /// LaMa / color ignore it.
+    pub prompt: Option<String>,
 }
 
 impl Default for InpainterOptions {
@@ -13,6 +16,7 @@ impl Default for InpainterOptions {
         Self {
             color: [255; 3],
             inpainting_size: 2048,
+            prompt: None,
         }
     }
 }

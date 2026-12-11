@@ -48,6 +48,11 @@ pub struct JobView {
     /// for page retries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject_prompt: Option<String>,
+    /// "diffusion" => QwenEdit sidecar; None => engine default LaMa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inpainter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inpaint_prompt: Option<String>,
     /// Koharu-style review gate: detector-confidence bar below which areas
     /// are kept un-inpainted as manual-edit stubs. Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]

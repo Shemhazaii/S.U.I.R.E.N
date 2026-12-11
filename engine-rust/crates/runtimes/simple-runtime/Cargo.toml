@@ -54,6 +54,7 @@ paddle.workspace = true
 lama_aot.workspace = true
 lama_large.workspace = true
 lama_mpe.workspace = true
+qwen_edit.workspace = true
 manga-ocr.workspace = true
 image.workspace = true
 textline-merge.workspace = true
