@@ -30,4 +30,17 @@ rm -rf src-tauri/llama && mkdir -p src-tauri/llama
   done
   cp libllama-server-impl.so libllama-server-impl.so.1 "$OLDPWD/src-tauri/llama/" 2>/dev/null || cp libllama-server-impl.so "$OLDPWD/src-tauri/llama/"
   cp llama-server "$OLDPWD/src-tauri/llama/" )
+
+# engine-local-llama runtime: simple-runtime links the llama-cpp-2 vendored
+# SHARED build (SONAME .so.0) — bundle those too; distinct filenames from the
+# llama-server set above, resolved via the same LD_LIBRARY_PATH resource dir.
+VEND="$(ls -d ../engine-rust/target/release/build/llama-cpp-sys-2-*/out/build/bin | head -1)"
+echo "vendored llama libs: $VEND"
+( cd "$VEND"
+  for f in libggml-base.so.0.* libggml-cpu.so.0.* libggml-cuda.so.0.* \
+           libggml.so.0.* libllama-common.so.0.* libllama.so.0.*; do
+    [ -L "$f" ] && continue            # skip the symlink aliases
+    base="${f%%.so.0.*}"
+    cp "$f" "$OLDPWD/src-tauri/llama/$base.so.0"
+  done )
 echo "sidecars ready ($T; llama from $LLAMA_BIN)"

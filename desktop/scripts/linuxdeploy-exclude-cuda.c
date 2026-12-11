@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <glob.h>
 
 #define CACHE_DIR "/home/shemhazai/.cache/tauri/linuxdeploy-07333c6-x86_64"
 
@@ -74,6 +75,27 @@ int main(int argc, char **argv) {
     }
     if (!appdir[0]) { fprintf(stderr, "wrapper: no --appdir found\n"); return 2; }
 
+    // Make tauri's nested resource dirs (usr/lib/<product>/llama, /ort)
+    // visible to linuxdeploy + the gtk plugin's dependency scan, else the
+    // scan aborts on the sidecars' llama links ("Could not find dependency").
+    {
+        const char *pats[] = { "/usr/lib/*/llama", "/usr/lib/*/ort" };
+        for (int k = 0; k < 2; k++) {
+            char pat[4300];
+            snprintf(pat, sizeof(pat), "%s%s", appdir, pats[k]);
+            glob_t g;
+            if (glob(pat, 0, NULL, &g) == 0) {
+                for (size_t i = 0; i < g.gl_pathc; i++) {
+                    const char *cur = getenv("LD_LIBRARY_PATH");
+                    char buf[9000];
+                    snprintf(buf, sizeof(buf), "%s%s%s", cur ? cur : "", cur ? ":" : "", g.gl_pathv[i]);
+                    setenv("LD_LIBRARY_PATH", buf, 1);
+                }
+                globfree(&g);
+            }
+        }
+    }
+
     // Build payload command: all original args EXCEPT "--output appimage"
     // (we run the appimage plugin ourselves after cleanup), + excludes.
     char cmd[16384] = "";
@@ -90,8 +112,14 @@ int main(int argc, char **argv) {
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libggml*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libllama*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libmtmd*");
+    // ldd reports unresolvable deps as bare names (no slash) — the
+    // path-style patterns above miss them, making the libdep pass abort
+    // on our sidecar's llama links (they ship as tauri resources instead).
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libggml*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libllama*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libmtmd*");
     int rc = system(cmd);
-    if (rc != 0) { fprintf(stderr, "wrapper: payload rc=%d\n", rc); return rc; }
+    if (rc != 0) { fprintf(stderr, "wrapper: payload rc=%d\n", rc); return (rc >> 8) ? (rc >> 8) : 1; }
 
     // Strip whatever input plugins still deployed of the CUDA stack and the
     // system duplicates of the bundled llama libs (runtime keeps its own set
@@ -105,9 +133,15 @@ int main(int argc, char **argv) {
              appdir, appdir, appdir, appdir, appdir, appdir, appdir, appdir);
     if (system(clean) != 0) { fprintf(stderr, "wrapper: cleanup failed\n"); return 3; }
 
+    // tauri copies the AppDir tree with restrictive modes (0770); appimagetool
+    // then refuses (exit 2, output swallowed) — normalize perms first.
+    char fix[5000];
+    snprintf(fix, sizeof(fix), "chmod -R a+rX '%s' 2>/dev/null; true", appdir);
+    if (system(fix) != 0) { fprintf(stderr, "wrapper: chmod failed\n"); return 4; }
+
     // Produce the AppImage ourselves.
     char plug[9000];
     snprintf(plug, sizeof(plug), "'%s/linuxdeploy-plugin-appimage.AppImage' --appdir '%s'", dir, appdir);
     rc = system(plug);
-    return rc;
+    return (rc >> 8) ? (rc >> 8) : (rc ? 1 : 0);
 }

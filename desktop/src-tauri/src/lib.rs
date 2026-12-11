@@ -168,6 +168,18 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
         }
     }
     // ONNX models + native DLLs are loaded via absolute paths / PATH below
+    // The engine (local-llama translator) links the vendored llama.cpp shared
+    // build (libllama*.so.0) — its LD path must cover the llama resource dir
+    // too, not just ORT.
+    let llama_res_dir = app
+        .path()
+        .resolve("llama", tauri::path::BaseDirectory::Resource)
+        .unwrap_or_default();
+    let ld_path = if llama_res_dir.is_dir() {
+        format!("{}:{}", llama_res_dir.display(), ort_dir.display())
+    } else {
+        ort_dir.display().to_string()
+    };
     let mut cmd = std::process::Command::new(sidecar_bin("simple-runtime"));
     cmd.args(["ws", "--port", "30790"])
         .current_dir(engine_root)
@@ -181,7 +193,7 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
             },
         )
         .env("ORT_DYLIB_PATH", &ort)
-        .env("LD_LIBRARY_PATH", &ort_dir)
+        .env("LD_LIBRARY_PATH", &ld_path)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
         .env("RUST_LOG", "info");
     // Windows: the engine's load-time DLL deps (opencv_world, ctranslate2,
