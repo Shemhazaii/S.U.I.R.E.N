@@ -963,7 +963,10 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             },
             // lowered-threshold retry on zero-area pages (hand-drawn SFX);
             // opt-out via WS cmd "sfx_pass": false
-            "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool()).unwrap_or(true)
+            "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool()).unwrap_or(true),
+            // Koharu-style review gate: detected areas scoring below this
+            // stay un-inpainted as manual-edit stubs; 0 = disabled
+            "review_below": cmd.get("review_below").and_then(|v| v.as_f64()).unwrap_or(0.0)
         },
         "ocr": { "ocr": ocr, "use_mocr_merge": false, "min_text_length": 1,
                  "filter_text": [], "prob": 0.2 },

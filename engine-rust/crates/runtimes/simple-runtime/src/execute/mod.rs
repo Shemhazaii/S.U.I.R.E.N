@@ -14,7 +14,10 @@ use std::{path::PathBuf, ptr, sync::Arc};
 use export::Export;
 use image::DynamicImage;
 use interface_image::{CpuImageProcessor, ImageOp, RawImage};
+use log::info;
+use ::textline_merge::TextBlock;
 
+use crate::execute::detector::erase_quad_from_mask;
 use crate::{
     debug::{bbox::render_bboxes, save_img, save_json, save_mask, textblocks::render_textblocks},
     settings::Settings,
@@ -39,13 +42,13 @@ impl Models {
             save_img(&img, &debug_path.join("0_input.png"))?;
         }
 
-        let (areas, mask) = self.run_detector(&img, &config.detector, &ip).await?;
+        let (areas, mut mask) = self.run_detector(&img, &config.detector, &ip).await?;
         if let Some(debug_path) = &debug_path {
             save_mask(&mask, &debug_path.join("1_mask_raw.png"))?;
             save_json(&areas, &debug_path.join("1_quadrilateral.json"))?;
             render_bboxes(&img, &areas, debug_path)?;
         }
-        let (areas, mask) = if areas.is_empty() && config.detector.sfx_pass {
+        let (areas, mut mask) = if areas.is_empty() && config.detector.sfx_pass {
             let (fb_areas, fb_mask) = self
                 .run_detector_sfx_fallback(&img, &config.detector, &ip)
                 .await?;
@@ -56,18 +59,41 @@ impl Models {
         } else {
             (areas, mask)
         };
-        if areas.is_empty() {
+        // Koharu-style review gate: areas the detector is unsure about never
+        // reach OCR/inpaint — their mask footprint is punched out (original
+        // art survives) and they are re-emitted later as editor stub blocks.
+        let (areas, mut mask, gated) = if config.detector.review_below > 0.0 {
+            let (keep, low): (Vec<_>, Vec<_>) = areas
+                .into_iter()
+                .partition(|q| q.score() >= config.detector.review_below as f64);
+            for q in &low {
+                erase_quad_from_mask(&mut mask, q);
+            }
+            if !low.is_empty() {
+                info!(
+                    "Review gate: {} low-confidence area(s) left untouched for manual editing",
+                    low.len()
+                );
+            }
+            (keep, mask, low)
+        } else {
+            (areas, mask, Vec::new())
+        };
+        if areas.is_empty() && gated.is_empty() {
             return Ok(None);
         }
 
         let areas = areas.into_iter().map(to_mutex).collect::<Vec<_>>();
         let upscaled_img = img;
 
-        let textlines = self
-            .run_ocr(&upscaled_img, &areas, &config.ocr, &debug_path, &ip)
-            .await?;
+        let textlines = if areas.is_empty() {
+            Vec::new()
+        } else {
+            self.run_ocr(&upscaled_img, &areas, &config.ocr, &debug_path, &ip)
+                .await?
+        };
 
-        if textlines.is_empty() {
+        if textlines.is_empty() && gated.is_empty() {
             return Ok(None);
         }
 
@@ -75,13 +101,26 @@ impl Models {
             save_json(&textlines, &debug_path.join("2_quadrilateral.json"))?;
         }
 
-        let textblocks = self.run_textline_merge(
-            &textlines,
-            upscaled_img.width,
-            upscaled_img.height,
-            &config.ocr,
-            &config.translator,
-        )?;
+        let mut textblocks = if textlines.is_empty() {
+            Vec::new()
+        } else {
+            self.run_textline_merge(
+                &textlines,
+                upscaled_img.width,
+                upscaled_img.height,
+                &config.ocr,
+                &config.translator,
+            )?
+        };
+        for q in &gated {
+            let pts = q.pts();
+            if pts.len() == 4 {
+                textblocks.push(TextBlock::review_stub(
+                    [pts[0], pts[1], pts[2], pts[3]],
+                    q.score() as f64,
+                ));
+            }
+        }
         if textblocks.is_empty() {
             return Ok(None);
         }
@@ -112,13 +151,20 @@ impl Models {
 
         let textblocks = self.run_post_dict(textblocks, &config.translator)?;
 
-        let mask_refined = Models::run_mask_refinement(
+        let mut mask_refined = Models::run_mask_refinement(
             &upscaled_img,
             &mask,
             &textblocks,
             &config.mask_refinement,
             &ip,
         )?;
+
+        // mask refinement reshapes masks around block lines — punch gated
+        // quads out of both generations so the inpainter never sees them
+        for q in &gated {
+            erase_quad_from_mask(&mut mask, q);
+            erase_quad_from_mask(&mut mask_refined, q);
+        }
 
         if let Some(debug_path) = &debug_path {
             save_mask(&mask_refined, &debug_path.join("4_mask_refined.png"))?;

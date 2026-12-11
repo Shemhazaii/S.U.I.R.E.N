@@ -32,6 +32,13 @@ pub struct DetectorSettings {
     /// candidates. Gated to zero-area pages, so normal pages pay nothing.
     #[serde(default = "sfx_pass_default")]
     pub sfx_pass: bool,
+    /// Koharu-style review gate: detected areas whose detector confidence
+    /// sits BELOW this value are not masked/OCR'd/translated — the original
+    /// art survives and the area is emitted as a placeholder TextBlock
+    /// (skip_translate, empty text) so a human can handle it in the editor.
+    /// 0.0 = disabled (everything auto-lettered, legacy behavior).
+    #[serde(default)]
+    pub review_below: f32,
     // todo: skip mask generation
 }
 

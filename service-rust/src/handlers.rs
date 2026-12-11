@@ -164,6 +164,9 @@ pub struct BatchForm {
     pub ocr: Option<String>,
     /// Detector backend: "auto"|"rfdetr"|"paddle"|"ctd" (default DBNet)
     pub detector: Option<String>,
+    /// Koharu-style review gate: detector confidence bar (0..1); areas below
+    /// it stay un-inpainted as manual-edit stubs. Empty/off = disabled.
+    pub reviewBelow: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -180,6 +183,22 @@ pub struct SingleForm {
     pub proofread: Option<String>,
     pub ocr: Option<String>,
     pub detector: Option<String>,
+    pub reviewBelow: Option<String>,
+}
+
+/// Parse the review-gate form field into a detector-confidence bar; None or
+/// unparseable = disabled.
+fn review_gate_choice(form_value: Option<String>) -> Option<f64> {
+    let raw = form_value?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    // bare "1"/"true"/"on" from simple toggles = a sane default bar
+    if matches!(raw.as_str(), "true" | "on" | "yes") {
+        return Some(0.45);
+    }
+    let v: f64 = raw.parse().ok()?;
+    (v > 0.0 && v < 1.0).then_some(v)
 }
 
 /// Parse the BYOK form field (JSON string) into the engine cmd shape
@@ -294,6 +313,7 @@ pub async fn submit_single(
         proofread: truthy(form.proofread),
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
+        review_below: review_gate_choice(form.reviewBelow),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -345,6 +365,9 @@ pub async fn submit_single(
     }
     if let Some(d) = &job.detector {
         cmd["detector"] = json!(d);
+    }
+    if let Some(rb) = job.review_below {
+        cmd["review_below"] = json!(rb);
     }
     match suiren.send(cmd) {
         Ok(()) => {
@@ -490,6 +513,7 @@ pub async fn submit_batch(
         proofread: truthy(form.proofread),
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
+        review_below: review_gate_choice(form.reviewBelow),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -536,6 +560,9 @@ pub async fn submit_batch(
     }
     if let Some(d) = &job.detector {
         cmd["detector"] = json!(d);
+    }
+    if let Some(rb) = job.review_below {
+        cmd["review_below"] = json!(rb);
     }
             suiren.send(cmd)
         }
@@ -1164,6 +1191,9 @@ pub async fn retry_page(
     }
     if let Some(d) = &job.detector {
         cmd["detector"] = json!(d);
+    }
+    if let Some(rb) = job.review_below {
+        cmd["review_below"] = json!(rb);
     }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);

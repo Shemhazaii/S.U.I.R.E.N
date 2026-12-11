@@ -203,6 +203,33 @@ pub struct TextBlock {
 }
 
 impl TextBlock {
+    /// Review-gate placeholder: an area the detector found with too little
+    /// confidence to auto-letter. Not OCR'd, not translated, not inpainted —
+    /// kept in the layer list (skip_translate, empty text, detector score in
+    /// `prob`) so a human can handle it in the editor.
+    pub fn review_stub(quad: [MyPoint; 4], score: f64) -> Self {
+        Self {
+            lines: vec![quad],
+            text: String::new(),
+            source_text: None,
+            font_size: 0,
+            fixed_size: None,
+            angle: 0.0,
+            prob: score,
+            fg_color: None,
+            bg_color: None,
+            skip_translate: true,
+            language: None,
+            translations: Default::default(),
+            family: None,
+            italic: None,
+            weight: None,
+            letter_spacing: None,
+            line_height: None,
+            align: None,
+            bubble_polygon: None,
+        }
+    }
     pub fn load(data: &[u8]) -> Option<(Self, usize)> {
         use std::convert::TryInto;
         let mut offset = 0;

@@ -44,6 +44,10 @@ pub struct JobView {
     /// default (DBNet textline detection). Persisted for page retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
+    /// Koharu-style review gate: detector-confidence bar below which areas
+    /// are kept un-inpainted as manual-edit stubs. Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_below: Option<f64>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

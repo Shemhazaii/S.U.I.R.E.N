@@ -66,6 +66,7 @@ export default function Dashboard() {
   }, []);
   const [proofread, setProofread] = useState(false);
   const [ocr, setOcr] = useState('auto');
+  const [reviewGate, setReviewGate] = useState(false);
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
@@ -187,6 +188,7 @@ export default function Dashboard() {
     if (font && font !== 'none') form.append('fontFamily', font);
     if (proofread) form.append('proofread', 'true');
     if (ocr !== 'auto') form.append('ocr', ocr);
+    if (reviewGate) form.append('reviewBelow', 'true');
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
@@ -417,6 +419,14 @@ export default function Dashboard() {
                   onChange={(e) => setProofread(e.target.checked)}
                 />
                 {t('form.proofread')}
+              </label>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={reviewGate}
+                  onChange={(e) => setReviewGate(e.target.checked)}
+                />
+                {t('form.reviewGate')}
               </label>
             </div>
 

@@ -121,6 +121,57 @@ fn fill_quad_in_mask(mask: &mut Mask, q: &Quadrilateral) {
     }
 }
 
+/// Inverse of `fill_quad_in_mask`: punch a quad (padded 12% around its
+/// centroid, matching the detector's mask dilation fringe) out of the mask.
+/// Used by the review gate so low-confidence areas never reach the inpainter.
+pub(crate) fn erase_quad_from_mask(mask: &mut Mask, q: &Quadrilateral) {
+    let src = q.pts();
+    if src.len() < 3 {
+        return;
+    }
+    let cx = src.iter().map(|p| p.x as f64).sum::<f64>() / src.len() as f64;
+    let cy = src.iter().map(|p| p.y as f64).sum::<f64>() / src.len() as f64;
+    let pts: Vec<MyPoint> = src
+        .iter()
+        .map(|p| MyPoint {
+            x: (cx + (p.x as f64 - cx) * 1.12).round() as i64,
+            y: (cy + (p.y as f64 - cy) * 1.12).round() as i64,
+        })
+        .collect();
+    let xs = pts.iter().map(|p| p.x);
+    let ys = pts.iter().map(|p| p.y);
+    let (min_x, max_x) = (xs.clone().min().unwrap(), xs.max().unwrap());
+    let (min_y, max_y) = (ys.clone().min().unwrap(), ys.max().unwrap());
+    let (min_x, min_y) = (min_x.max(0), min_y.max(0));
+    let (max_x, max_y) = (
+        max_x.min(mask.width as i64 - 1),
+        max_y.min(mask.height as i64 - 1),
+    );
+    if max_x < min_x || max_y < min_y {
+        return;
+    }
+    let cross = |a: &MyPoint, b: &MyPoint, px: i64, py: i64| {
+        (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+    };
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let mut pos = 0;
+            let mut neg = 0;
+            for i in 0..pts.len() {
+                let c = cross(&pts[i], &pts[(i + 1) % pts.len()], x, y);
+                if c > 0 {
+                    pos += 1;
+                } else if c < 0 {
+                    neg += 1;
+                }
+            }
+            if pos == 0 || neg == 0 {
+                mask.data[(y * mask.width as i64 + x) as usize] = 0;
+            }
+        }
+    }
+}
+
 /// SFX strokes are thick solid ink. Line-art blobs and gradients that slip
 /// through a lowered threshold are either sparse-ink or absurdly large.
 /// Sample the AABB on a coarse grid and keep text-sized, ink-dense boxes.
