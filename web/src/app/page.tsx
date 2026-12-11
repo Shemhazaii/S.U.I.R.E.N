@@ -14,7 +14,6 @@ import {
   Send,
   Sparkles,
   ScanText,
-  MessageSquareText,
   Frame,
   Type,
   UploadCloud,
@@ -44,8 +43,19 @@ import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
 import { onNativeDrop, onNativeOpen, pickNativeFile } from '@/lib/native';
 import { FONTS, loadFontDefault } from '@/lib/fonts';
 import { SettingsDialog } from '@/components/SettingsDialog';
+import { loadPipeline, type Pipeline } from '@/lib/pipeline';
 import { loadByok, saveByok, type Byok } from '@/lib/byok';
 import type { BatchStatus, JobRecord } from '@/lib/jobs';
+
+// value -> i18n label for the OCR badge on the composer
+const OCR_KEYS: Record<string, TKey> = {
+  auto: 'form.ocr.auto',
+  mangaocr: 'form.ocr.manga',
+  baberu: 'form.ocr.baberu',
+  hayai: 'form.ocr.hayai',
+  tesseract: 'form.ocr.tesseract',
+  master: 'form.ocr.master',
+};
 
 export default function Dashboard() {
   const { t, lang } = useI18n();
@@ -66,13 +76,8 @@ export default function Dashboard() {
   useEffect(() => {
     setFont(loadFontDefault());
   }, []);
-  const [proofread, setProofread] = useState(false);
-  const [injectPrompt, setInjectPrompt] = useState('');
-  const [inpainter, setInpainter] = useState('lama');
-  const [inpaintPrompt, setInpaintPrompt] = useState('');
-  const [ocr, setOcr] = useState('auto');
-  const [detector, setDetector] = useState('auto');
-  const [reviewGate, setReviewGate] = useState(false);
+  // pipeline model picks + options live in the Settings dialog (Koharu-style)
+  const [pipe, setPipe] = useState<Pipeline>(() => loadPipeline());
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
@@ -192,13 +197,13 @@ export default function Dashboard() {
       saveByok(byok);
     }
     if (font && font !== 'none') form.append('fontFamily', font);
-    if (proofread) form.append('proofread', 'true');
-    if (ocr !== 'auto') form.append('ocr', ocr);
-    if (detector !== 'auto') form.append('detector', detector);
-    if (reviewGate) form.append('reviewBelow', 'true');
-    if (injectPrompt.trim()) form.append('injectPrompt', injectPrompt.trim());
-    if (inpainter === 'diffusion') form.append('inpainter', 'diffusion');
-    if (inpaintPrompt.trim()) form.append('inpaintPrompt', inpaintPrompt.trim());
+    if (pipe.proofread) form.append('proofread', 'true');
+    if (pipe.ocr !== 'auto') form.append('ocr', pipe.ocr);
+    if (pipe.detector !== 'auto') form.append('detector', pipe.detector);
+    if (pipe.reviewGate) form.append('reviewBelow', 'true');
+    if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
+    if (pipe.inpainter === 'diffusion') form.append('inpainter', 'diffusion');
+    if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
@@ -264,7 +269,7 @@ export default function Dashboard() {
             </span>
           )}
           <LangToggle />
-          <SettingsDialog models={catalog} />
+          <SettingsDialog models={catalog} pipe={pipe} setPipe={setPipe} />
         </div>
       </header>
 
@@ -397,91 +402,23 @@ export default function Dashboard() {
                   </div>
                 )}
               </div>
-              <div className="grid gap-1.5">
-                <Label className="flex items-center gap-1.5"><Type className="size-3.5 text-muted-foreground" /> {t("form.font")}</Label>
-                <Select value={font} onValueChange={setFont}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {FONTS.map((f) => (
-                      <SelectItem key={f.code} value={f.code}>
-                        <span style={f.css ? { fontFamily: f.css } : undefined}>{f.label ?? t(f.key!)}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              {/* pipeline model picks live in the Settings dialog (gear icon);
+                  the composer only shows what the current defaults are. */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge variant="secondary" className="text-[11px] font-normal">
+                  <Frame className="size-3 mr-1" />
+                  {pipe.detector === 'auto' ? t('form.detector.auto') : t('form.detector.rfdetr')}
+                </Badge>
+                <Badge variant="secondary" className="text-[11px] font-normal">
+                  <ScanText className="size-3 mr-1" />
+                  {t(OCR_KEYS[pipe.ocr] ?? 'form.ocr.auto')}
+                </Badge>
+                <Badge variant="secondary" className="text-[11px] font-normal">
+                  <Sparkles className="size-3 mr-1" />
+                  {pipe.inpainter === 'diffusion' ? t('form.inpainter.diffusion') : t('form.inpainter.lama')}
+                </Badge>
+                <span className="text-[11px] text-muted-foreground">{t('form.pipeline.summary')}</span>
               </div>
-              <div className="grid gap-1.5">
-                <Label className="flex items-center gap-1.5"><Frame className="size-3.5 text-muted-foreground" /> {t("form.detector")}</Label>
-                <Select value={detector} onValueChange={setDetector}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">{t('form.detector.auto')}</SelectItem>
-                    <SelectItem value="rfdetr">{t('form.detector.rfdetr')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="grid gap-1.5">
-                <Label className="flex items-center gap-1.5"><ScanText className="size-3.5 text-muted-foreground" /> {t("form.ocr")}</Label>
-                <Select value={ocr} onValueChange={setOcr}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">{t('form.ocr.auto')}</SelectItem>
-                    <SelectItem value="mangaocr">{t('form.ocr.manga')}</SelectItem>
-                    <SelectItem value="baberu">{t('form.ocr.baberu')}</SelectItem>
-                    <SelectItem value="hayai">{t('form.ocr.hayai')}</SelectItem>
-                    <SelectItem value="tesseract">{t('form.ocr.tesseract')}</SelectItem>
-                    <SelectItem value="master">{t('form.ocr.master')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <label className="flex items-center gap-2 text-sm text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={proofread}
-                  onChange={(e) => setProofread(e.target.checked)}
-                />
-                {t('form.proofread')}
-              </label>
-              <label className="flex items-center gap-2 text-sm text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={reviewGate}
-                  onChange={(e) => setReviewGate(e.target.checked)}
-                />
-                {t('form.reviewGate')}
-              </label>
-              <div className="grid gap-1.5 sm:col-span-2">
-                <Label className="flex items-center gap-1.5"><MessageSquareText className="size-3.5 text-muted-foreground" /> {t('form.injectPrompt')}</Label>
-                <textarea
-                  value={injectPrompt}
-                  onChange={(e) => setInjectPrompt(e.target.value)}
-                  rows={2}
-                  placeholder={t('form.injectPrompt.ph')}
-                  className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
-                />
-              </div>
-              <div className="grid gap-1.5">
-                <Label className="flex items-center gap-1.5"><ScanText className="size-3.5 text-muted-foreground" /> {t('form.inpainter')}</Label>
-                <Select value={inpainter} onValueChange={setInpainter}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="lama">{t('form.inpainter.lama')}</SelectItem>
-                    <SelectItem value="diffusion">{t('form.inpainter.diffusion')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              {inpainter === 'diffusion' ? (
-                <div className="grid gap-1.5 sm:col-span-2">
-                  <Label className="flex items-center gap-1.5"><MessageSquareText className="size-3.5 text-muted-foreground" /> {t('form.inpaintPrompt')}</Label>
-                  <textarea
-                    value={inpaintPrompt}
-                    onChange={(e) => setInpaintPrompt(e.target.value)}
-                    rows={2}
-                    placeholder={t('form.inpaintPrompt.ph')}
-                    className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
-                  />
-                </div>
-              ) : null}
             </div>
 
             <div className="flex items-center gap-3">

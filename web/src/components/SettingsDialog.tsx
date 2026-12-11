@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Bot, Cpu, Languages, Palette, Settings, Type } from 'lucide-react';
+import { Cpu, Languages, Palette, ScanText, Settings, Sparkles, Type } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -31,17 +31,25 @@ import {
 } from '@/lib/native';
 import { EMPTY_BYOK, loadByok, saveByok, type Byok } from '@/lib/byok';
 import { FONTS, loadFontDefault, saveFontDefault } from '@/lib/fonts';
+import { savePipeline, type Pipeline } from '@/lib/pipeline';
 import { THEMES, applyTheme, loadTheme, saveTheme, type Theme } from '@/lib/themes';
 
 /**
- * App settings: default lettering font, per-step model picks, BYOK endpoint
- * and the inference-device toggles (desktop only). The engine steps currently
- * ship exactly one ONNX model each — the dropdowns exist so swapping in
- * alternatives later is a settings change, not a code change. The GGUF pick
- * (which translation model llama-server loads) restarts the translator
- * immediately on desktop.
+ * App settings, Koharu-style: model picks and pipeline options live here in
+ * per-stage cards (Pipeline / Translator), NOT on the main composer form.
+ * Pipeline picks persist to localStorage and every submit reads them; the
+ * GGUF pick (which translation model llama-server loads) restarts the
+ * translator immediately on desktop.
  */
-export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
+export function SettingsDialog({
+  models,
+  pipe,
+  setPipe,
+}: {
+  models: ModelInfo[] | null;
+  pipe: Pipeline;
+  setPipe: (p: Pipeline) => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [llamaCpu, setLlamaCpuState] = useState(false);
@@ -124,6 +132,12 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
     });
   }
 
+  function patchPipe(part: Partial<Pipeline>) {
+    const next = { ...pipe, ...part };
+    setPipe(next);
+    savePipeline(next);
+  }
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -131,7 +145,7 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
           <Settings className="size-4" />
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-w-md max-h-[85vh] overflow-y-auto">
+      <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="text-base flex items-center gap-2">
             <Settings className="size-4 text-muted-foreground" /> {t('settings.title')}
@@ -177,25 +191,89 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
           </div>
 
           <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
-            <div className="text-sm mb-2 flex items-center gap-1.5">
-              <Bot className="size-4 text-muted-foreground" /> {t('settings.steps')}
+            <div className="text-sm mb-0.5 flex items-center gap-1.5">
+              <ScanText className="size-4 text-muted-foreground" /> {t('settings.pipeline')}
             </div>
+            <p className="text-xs text-muted-foreground mb-2">{t('settings.pipelineHint')}</p>
             <div className="grid gap-2">
               <StepRow
-                label={t('settings.step.detector')}
-                value="DBNet"
-                options={[{ value: 'DBNet', label: 'DBNet' }]}
+                label={t('form.detector')}
+                value={pipe.detector}
+                options={[
+                  { value: 'auto', label: t('form.detector.auto') },
+                  { value: 'rfdetr', label: t('form.detector.rfdetr') },
+                ]}
+                onPick={(v) => patchPipe({ detector: v })}
               />
               <StepRow
-                label={t('settings.step.ocr')}
-                value="MangaOcr"
-                options={[{ value: 'MangaOcr', label: t('settings.model.mangaOcr') }]}
+                label={t('form.ocr')}
+                value={pipe.ocr}
+                options={[
+                  { value: 'auto', label: t('form.ocr.auto') },
+                  { value: 'mangaocr', label: t('form.ocr.manga') },
+                  { value: 'baberu', label: t('form.ocr.baberu') },
+                  { value: 'hayai', label: t('form.ocr.hayai') },
+                  { value: 'tesseract', label: t('form.ocr.tesseract') },
+                  { value: 'master', label: t('form.ocr.master') },
+                ]}
+                onPick={(v) => patchPipe({ ocr: v })}
               />
               <StepRow
-                label={t('settings.step.inpaint')}
-                value="LamaAot"
-                options={[{ value: 'LamaAot', label: 'Lama AOT' }]}
+                label={t('form.inpainter')}
+                value={pipe.inpainter}
+                options={[
+                  { value: 'lama', label: t('form.inpainter.lama') },
+                  { value: 'diffusion', label: t('form.inpainter.diffusion') },
+                ]}
+                onPick={(v) => patchPipe({ inpainter: v })}
               />
+              {pipe.inpainter === 'diffusion' && (
+                <div className="grid gap-1">
+                  <span className="text-xs text-muted-foreground">{t('form.inpaintPrompt')}</span>
+                  <textarea
+                    value={pipe.inpaintPrompt}
+                    onChange={(e) => patchPipe({ inpaintPrompt: e.target.value })}
+                    rows={2}
+                    placeholder={t('form.inpaintPrompt.ph')}
+                    className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                  />
+                  <p className="text-[11px] text-muted-foreground">{t('settings.inpaintPromptHint')}</p>
+                </div>
+              )}
+              <div className="grid gap-1 pt-1 border-t border-border/40">
+                <span className="text-xs text-muted-foreground">{t('form.injectPrompt')}</span>
+                <textarea
+                  value={pipe.injectPrompt}
+                  onChange={(e) => patchPipe({ injectPrompt: e.target.value })}
+                  rows={2}
+                  placeholder={t('form.injectPrompt.ph')}
+                  className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground pt-1 border-t border-border/40">
+                <input
+                  type="checkbox"
+                  checked={pipe.proofread}
+                  onChange={(e) => patchPipe({ proofread: e.target.checked })}
+                />
+                {t('form.proofread')}
+              </label>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={pipe.reviewGate}
+                  onChange={(e) => patchPipe({ reviewGate: e.target.checked })}
+                />
+                {t('form.reviewGate')}
+              </label>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
+            <div className="text-sm mb-1 flex items-center gap-1.5">
+              <Sparkles className="size-4 text-muted-foreground" /> {t('settings.translator')}
+            </div>
+            <div className="grid gap-2">
               {isDesktop && hasGguf && (
                 <StepRow
                   label={t('settings.step.gguf')}
@@ -208,23 +286,8 @@ export function SettingsDialog({ models }: { models: ModelInfo[] | null }) {
                   onPick={(v) => void pickGguf(v)}
                 />
               )}
-              <StepRow
-                label={t('settings.step.proofread')}
-                value="same"
-                options={[{ value: 'same', label: t('settings.model.proofreadSame') }]}
-              />
-              <StepRow
-                label={t('settings.step.render')}
-                value="Png"
-                options={[{ value: 'Png', label: 'PNG' }]}
-              />
-            </div>
-          </div>
-
-          <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
-            <div className="text-sm mb-1">{t('settings.byok')}</div>
-            <p className="text-xs text-muted-foreground mb-2">{t('settings.byokHint')}</p>
-            <div className="grid gap-2">
+              <div className="text-xs text-muted-foreground pt-1 border-t border-border/40">{t('settings.byok')}</div>
+              <p className="text-xs text-muted-foreground">{t('settings.byokHint')}</p>
               <Input
                 placeholder={t('form.byok.base')}
                 value={byok.apiBase}
