@@ -46,6 +46,7 @@ esrgan.workspace = true
 anime4k.workspace = true
 dbnet.workspace = true
 ctd.workspace = true
+rfdetr.workspace = true
 paddle.workspace = true
 lama_aot.workspace = true
 lama_large.workspace = true

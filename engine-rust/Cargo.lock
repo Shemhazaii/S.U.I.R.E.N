@@ -6273,6 +6273,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfdetr"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base-util 0.12.2",
+ "interface-detector",
+ "interface-image",
+ "interface-model 0.12.2",
+ "log",
+ "maplit",
+ "ndarray",
+ "ort",
+ "ort-parallel",
+ "tokio",
+]
+
+[[package]]
 name = "rgb"
 version = "0.8.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6922,6 +6940,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rfd",
+ "rfdetr",
  "schemars",
  "semver",
  "serde",

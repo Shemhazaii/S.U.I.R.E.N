@@ -935,10 +935,25 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         }
     };
 
+    // Per-job detector: "rfdetr" switches to the RF-DETR comic-layout model
+    // (whole text blocks + bubbles, strong on Western lettering); default
+    // stays DBNet textline detection.
+    let detector: Value = match cmd.get("detector").and_then(|v| v.as_str()).unwrap_or("") {
+        s if s.is_empty() => json!("DBNet"),
+        "rfdetr" => json!("RfDetr"),
+        "dbnet" => json!("DBNet"),
+        "paddle" => json!("Paddle"),
+        "ctd" => json!("Ctd"),
+        other => {
+            warn!("unknown detector={other:?} — falling back to DBNet");
+            json!("DBNet")
+        }
+    };
+
     let settings: Settings = serde_json::from_value(json!({
         "upscaler": { "upscaler": null, "patch_size": null, "padding": 0 },
         "detector": {
-            "detector": "DBNet",
+            "detector": detector,
             "preprocessor": {
                 "invert": false, "gamma_correct": false, "rotate": false, "auto_rotate": false
             },

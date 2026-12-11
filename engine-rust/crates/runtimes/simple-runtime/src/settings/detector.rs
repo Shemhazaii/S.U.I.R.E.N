@@ -12,6 +12,9 @@ pub enum Detector {
     // DBNetConvNext,
     Paddle,
     Ctd,
+    /// RF-DETR comic-layout model: whole-object text/onomatopoeia/bubble/
+    /// panel detection (Apache-2.0 koharu-layout-highres ONNX).
+    RfDetr,
 }
 
 #[derive(Serialize, Deserialize, Default, JsonSchema)]

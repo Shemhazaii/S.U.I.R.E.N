@@ -162,6 +162,8 @@ pub struct BatchForm {
     pub proofread: Option<String>,
     /// OCR backend: "auto"|"mangaocr"|"tesseract"|"ocr48px"|"ctc48px"|"native"
     pub ocr: Option<String>,
+    /// Detector backend: "auto"|"rfdetr"|"paddle"|"ctd" (default DBNet)
+    pub detector: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -177,6 +179,7 @@ pub struct SingleForm {
     pub customOpenAi: Option<String>,
     pub proofread: Option<String>,
     pub ocr: Option<String>,
+    pub detector: Option<String>,
 }
 
 /// Parse the BYOK form field (JSON string) into the engine cmd shape
@@ -240,6 +243,19 @@ fn ocr_choice(form_value: Option<String>) -> Option<String> {
     }
 }
 
+/// Normalize the multipart "detector" field to the engine's token;
+/// empty/"auto"/unrecognized becomes None (engine default: DBNet).
+fn detector_choice(form_value: Option<String>) -> Option<String> {
+    let v = form_value?.trim().to_lowercase();
+    match v.as_str() {
+        "" | "auto" | "dbnet" => None,
+        "rfdetr" => Some("rfdetr".into()),
+        "paddle" => Some("paddle".into()),
+        "ctd" => Some("ctd".into()),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- single
 
 #[laravel::routing::debug_handler]
@@ -277,6 +293,7 @@ pub async fn submit_single(
         custom_openai: byok(form.customOpenAi),
         proofread: truthy(form.proofread),
         ocr: ocr_choice(form.ocr),
+        detector: detector_choice(form.detector),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -325,6 +342,9 @@ pub async fn submit_single(
     cmd["proofread"] = json!(job.proofread);
     if let Some(o) = &job.ocr {
         cmd["ocr"] = json!(o);
+    }
+    if let Some(d) = &job.detector {
+        cmd["detector"] = json!(d);
     }
     match suiren.send(cmd) {
         Ok(()) => {
@@ -469,6 +489,7 @@ pub async fn submit_batch(
         custom_openai: byok(form.customOpenAi),
         proofread: truthy(form.proofread),
         ocr: ocr_choice(form.ocr),
+        detector: detector_choice(form.detector),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -512,6 +533,9 @@ pub async fn submit_batch(
             cmd["proofread"] = json!(job.proofread);
     if let Some(o) = &job.ocr {
         cmd["ocr"] = json!(o);
+    }
+    if let Some(d) = &job.detector {
+        cmd["detector"] = json!(d);
     }
             suiren.send(cmd)
         }
@@ -1137,6 +1161,9 @@ pub async fn retry_page(
     cmd["proofread"] = json!(job.proofread);
     if let Some(o) = &job.ocr {
         cmd["ocr"] = json!(o);
+    }
+    if let Some(d) = &job.detector {
+        cmd["detector"] = json!(d);
     }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);

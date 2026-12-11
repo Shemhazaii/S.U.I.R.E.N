@@ -41,6 +41,7 @@ tiny-skia = "0.11.4"
 geo = "0.31"
 dbnet = { path = "crates/modules/detector/dbnet" }
 ctd = { path = "crates/modules/detector/ctd" }
+rfdetr = { path = "crates/modules/detector/rfdetr" }
 paddle = { path = "crates/modules/detector/paddle" }
 textline-merge = { path = "crates/textline-merge" }
 ureq = "3.1"

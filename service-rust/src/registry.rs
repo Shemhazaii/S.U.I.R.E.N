@@ -40,6 +40,10 @@ pub struct JobView {
     /// retries reuse the same backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr: Option<String>,
+    /// Detector backend override ("rfdetr"|"paddle"|"ctd"); None = engine
+    /// default (DBNet textline detection). Persisted for page retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

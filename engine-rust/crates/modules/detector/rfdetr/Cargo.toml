@@ -1,0 +1,20 @@
+[package]
+name = "rfdetr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+interface-model.workspace = true
+interface-detector.workspace = true
+interface-image.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+base-util.workspace = true
+anyhow.workspace = true
+maplit.workspace = true
+ort-parallel.workspace = true
+async-trait.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

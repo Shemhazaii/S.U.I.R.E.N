@@ -27,6 +27,10 @@ impl Detectors {
                 }
                 // allow:clone[arc]
                 Detector::Ctd => Box::new(ctd::CtdDetector::new(providers.clone())) as DetectorType,
+                // allow:clone[arc]
+                Detector::RfDetr => {
+                    Box::new(rfdetr::RfDetrDetector::new(providers.clone())) as DetectorType
+                }
             };
             items.insert(detector_key, detector);
         }
