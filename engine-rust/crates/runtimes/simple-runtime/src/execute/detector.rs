@@ -35,12 +35,21 @@ impl Models {
     ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
         // sketch-style pages have thin strokes: keep the generous default
         // unclip and detect at full-ish res; thresholds sit just under the
-        // scores real SFX lettering reaches (~0.5 in testing).
+        // scores real SFX lettering reaches (~0.5 in testing). The user's
+        // onomatopoeia threshold (0 = built-in 0.4) sets the box bar; the
+        // text bar trails it by 0.1 as tuned.
+        let t = if config.options.onomatopoeia_threshold > 0.0 {
+            config.options.onomatopoeia_threshold
+        } else {
+            0.4
+        };
         let opts = DefaultOptions {
             detect_size: 2048,
             unclip_ratio: 2.3,
-            text_threshold: 0.3,
-            box_threshold: 0.4,
+            text_threshold: (t - 0.1).max(0.05),
+            box_threshold: t,
+            onomatopoeia: true,
+            onomatopoeia_threshold: config.options.onomatopoeia_threshold,
         };
         let pre = PreprocessorOptions {
             auto_rotate: true,

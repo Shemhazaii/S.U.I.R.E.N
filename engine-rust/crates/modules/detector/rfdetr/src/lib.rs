@@ -100,7 +100,7 @@ impl Detector for RfDetrDetector {
     async fn infer(
         &self,
         img: RawImageCow<'_>,
-        _: DefaultOptions,
+        opts: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
     ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
         let view = img.view();
@@ -136,15 +136,25 @@ impl Detector for RfDetrDetector {
         let masks = masks.index_axis(ndarray::Axis(0), 0); // [300, 288, 288]
 
         let mut quads = Vec::new();
+        // Koharu-style onomatopoeia controls: class gate + own threshold
+        let th_ono = if opts.onomatopoeia_threshold > 0.0 {
+            opts.onomatopoeia_threshold as f32
+        } else {
+            TH_ONO
+        };
         let (mh, mw) = (masks.shape()[1], masks.shape()[2]); // 288 at res=1152
         let mut acc = Array2::<u8>::zeros((mh, mw));
         for i in 0..dets.shape()[0] {
             let l = labels.slice(s![i, ..]);
             // classes: 0 text, 1 onomatopoeia, 2 bubble, 3 panel; keep 0/1
-            let (c_text, s_text) = (0usize, sigmoid(l[0]));
+            let s_text = sigmoid(l[0]);
             let s_ono = sigmoid(l[1]);
-            let (cls, score) = if s_ono > s_text { (1, s_ono) } else { (c_text, s_text) };
-            let thr = if cls == 1 { TH_ONO } else { TH_TEXT };
+            let (cls, score) = if opts.onomatopoeia && s_ono > s_text {
+                (1usize, s_ono)
+            } else {
+                (0usize, s_text)
+            };
+            let thr = if cls == 1 { th_ono } else { TH_TEXT };
             if score <= thr {
                 continue;
             }

@@ -57,6 +57,12 @@ pub struct JobView {
     /// are kept un-inpainted as manual-edit stubs. Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_below: Option<f64>,
+    /// Onomatopoeia/SFX detection toggle (None = engine default on). Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onomatopoeia: Option<bool>,
+    /// Onomatopoeia acceptance bar; None = detector built-in default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onomatopoeia_threshold: Option<f64>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

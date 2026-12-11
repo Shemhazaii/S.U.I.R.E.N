@@ -972,11 +972,17 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
                 // columns near artwork were missed at 0.5/0.7 and left glyph
                 // remnants; 0.4/0.6 caught them with no extra false masks
                 "text_threshold": if is_diff { 0.4 } else { 0.5 },
-                "box_threshold": if is_diff { 0.6 } else { 0.7 }
+                "box_threshold": if is_diff { 0.6 } else { 0.7 },
+                // Koharu-style onomatopoeia controls (Settings → Pipeline):
+                // RF-DETR gates its manga109 onomatopoeia class with these;
+                // DBNet uses them for the zero-area SFX retry below
+                "onomatopoeia": cmd.get("onomatopoeia").and_then(|v| v.as_bool()).unwrap_or(true),
+                "onomatopoeia_threshold": cmd.get("onomatopoeia_threshold").and_then(|v| v.as_f64()).unwrap_or(0.0)
             },
             // lowered-threshold retry on zero-area pages (hand-drawn SFX);
-            // opt-out via WS cmd "sfx_pass": false
-            "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool()).unwrap_or(true),
+            // follows the onomatopoeia toggle, explicit "sfx_pass" still wins
+            "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool())
+                .unwrap_or_else(|| cmd.get("onomatopoeia").and_then(|v| v.as_bool()).unwrap_or(true)),
             // Koharu-style review gate: detected areas scoring below this
             // stay un-inpainted as manual-edit stubs; 0 = disabled
             "review_below": cmd.get("review_below").and_then(|v| v.as_f64()).unwrap_or(0.0)

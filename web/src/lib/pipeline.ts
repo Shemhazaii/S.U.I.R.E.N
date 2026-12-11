@@ -11,6 +11,8 @@ export type Pipeline = {
   injectPrompt: string;
   proofread: boolean;
   reviewGate: boolean;
+  onomatopoeia: boolean;
+  onomatopoeiaThreshold: string; // '' = detector built-in default
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -21,6 +23,8 @@ export const DEFAULT_PIPELINE: Pipeline = {
   injectPrompt: '',
   proofread: false,
   reviewGate: false,
+  onomatopoeia: true,
+  onomatopoeiaThreshold: '',
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

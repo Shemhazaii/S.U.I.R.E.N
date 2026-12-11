@@ -163,6 +163,15 @@ pub struct DefaultOptions {
     /// to big = false negatives/ actual text that had slightly lower confidence is discarded.
     /// allowed range is from 0.0 to 1.0
     pub box_threshold: f64,
+    /// Onomatopoeia/SFX detection master switch. For class-aware detectors
+    /// (RF-DETR: manga109 `onomatopoeia` class) this gates the class itself;
+    /// for pixel detectors (DBNet) it enables the lowered-threshold SFX
+    /// retry on zero-area pages. Default on.
+    pub onomatopoeia: bool,
+    /// Acceptance threshold for onomatopoeia detections (0.0 = detector
+    /// built-in: RF-DETR 0.30, DBNet SFX retry box 0.40). Lower = more SFX
+    /// caught but more line-art false positives.
+    pub onomatopoeia_threshold: f64,
 }
 
 impl RawSerializable for DefaultOptions {}
@@ -173,6 +182,8 @@ impl Default for DefaultOptions {
             unclip_ratio: 2.3,
             text_threshold: 0.5,
             box_threshold: 0.7,
+            onomatopoeia: true,
+            onomatopoeia_threshold: 0.0,
         }
     }
 }

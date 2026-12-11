@@ -205,6 +205,32 @@ export function SettingsDialog({
                 ]}
                 onPick={(v) => patchPipe({ detector: v })}
               />
+              <div className="grid gap-1">
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={pipe.onomatopoeia}
+                    onChange={(e) => patchPipe({ onomatopoeia: e.target.checked })}
+                  />
+                  {t('settings.onomatopoeia')}
+                </label>
+                <p className="text-[11px] text-muted-foreground">{t('settings.onomatopoeiaHint')}</p>
+                {pipe.onomatopoeia && (
+                  <div className="flex items-center gap-2 pl-6 pt-0.5">
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={0.95}
+                      step={0.05}
+                      value={pipe.onomatopoeiaThreshold}
+                      onChange={(e) => patchPipe({ onomatopoeiaThreshold: e.target.value })}
+                      placeholder={t('settings.onomatopoeiaDefault')}
+                      className="w-24 rounded-md border border-input bg-transparent px-2 py-1 text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                    />
+                    <span className="text-[11px] text-muted-foreground">{t('settings.onomatopoeiaThreshold')}</span>
+                  </div>
+                )}
+              </div>
               <StepRow
                 label={t('form.ocr')}
                 value={pipe.ocr}

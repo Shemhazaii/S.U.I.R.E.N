@@ -200,6 +200,9 @@ export default function Dashboard() {
     if (pipe.proofread) form.append('proofread', 'true');
     if (pipe.ocr !== 'auto') form.append('ocr', pipe.ocr);
     if (pipe.detector !== 'auto') form.append('detector', pipe.detector);
+    if (!pipe.onomatopoeia) form.append('onomatopoeia', '0');
+    if (pipe.onomatopoeia && pipe.onomatopoeiaThreshold.trim())
+      form.append('onomatopoeiaThreshold', pipe.onomatopoeiaThreshold.trim());
     if (pipe.reviewGate) form.append('reviewBelow', 'true');
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter === 'diffusion') form.append('inpainter', 'diffusion');

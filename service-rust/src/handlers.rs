@@ -175,6 +175,11 @@ pub struct BatchForm {
     /// Koharu-style review gate: detector confidence bar (0..1); areas below
     /// it stay un-inpainted as manual-edit stubs. Empty/off = disabled.
     pub reviewBelow: Option<String>,
+    /// Onomatopoeia/SFX detection: "0"/"false"/"off" = skip; anything else
+    /// (or empty) = on. Gates the RF-DETR onomatopoeia class + DBNet SFX retry.
+    pub onomatopoeia: Option<String>,
+    /// Onomatopoeia acceptance bar (0..1); empty = detector built-in default.
+    pub onomatopoeiaThreshold: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -195,6 +200,8 @@ pub struct SingleForm {
     pub inpainter: Option<String>,
     pub inpaintPrompt: Option<String>,
     pub reviewBelow: Option<String>,
+    pub onomatopoeia: Option<String>,
+    pub onomatopoeiaThreshold: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -207,6 +214,26 @@ fn review_gate_choice(form_value: Option<String>) -> Option<f64> {
     // bare "1"/"true"/"on" from simple toggles = a sane default bar
     if matches!(raw.as_str(), "true" | "on" | "yes") {
         return Some(0.45);
+    }
+    let v: f64 = raw.parse().ok()?;
+    (v > 0.0 && v < 1.0).then_some(v)
+}
+
+/// Parse the onomatopoeia toggle form field; empty = engine default (on).
+fn onomatopoeia_choice(form_value: Option<String>) -> Option<bool> {
+    let raw = form_value?.trim().to_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(!matches!(raw.as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Parse the onomatopoeia acceptance bar; empty/unparseable/out-of-range =
+/// None = detector built-in default.
+fn onomatopoeia_threshold_choice(form_value: Option<String>) -> Option<f64> {
+    let raw = form_value?.trim().to_string();
+    if raw.is_empty() {
+        return None;
     }
     let v: f64 = raw.parse().ok()?;
     (v > 0.0 && v < 1.0).then_some(v)
@@ -330,6 +357,8 @@ pub async fn submit_single(
         inpainter: form.inpainter.filter(|s| s == "diffusion"),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
+        onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
+        onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -384,6 +413,12 @@ pub async fn submit_single(
     }
     if let Some(rb) = job.review_below {
         cmd["review_below"] = json!(rb);
+    }
+    if let Some(o) = job.onomatopoeia {
+        cmd["onomatopoeia"] = json!(o);
+    }
+    if let Some(t) = job.onomatopoeia_threshold {
+        cmd["onomatopoeia_threshold"] = json!(t);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
@@ -542,6 +577,8 @@ pub async fn submit_batch(
         inpainter: form.inpainter.filter(|s| s == "diffusion"),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
+        onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
+        onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -591,6 +628,12 @@ pub async fn submit_batch(
     }
     if let Some(rb) = job.review_below {
         cmd["review_below"] = json!(rb);
+    }
+    if let Some(o) = job.onomatopoeia {
+        cmd["onomatopoeia"] = json!(o);
+    }
+    if let Some(t) = job.onomatopoeia_threshold {
+        cmd["onomatopoeia_threshold"] = json!(t);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
@@ -1231,6 +1274,12 @@ pub async fn retry_page(
     }
     if let Some(rb) = job.review_below {
         cmd["review_below"] = json!(rb);
+    }
+    if let Some(o) = job.onomatopoeia {
+        cmd["onomatopoeia"] = json!(o);
+    }
+    if let Some(t) = job.onomatopoeia_threshold {
+        cmd["onomatopoeia_threshold"] = json!(t);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
