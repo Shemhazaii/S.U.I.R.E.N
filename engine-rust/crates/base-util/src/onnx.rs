@@ -57,7 +57,38 @@ pub fn gpu_providers() -> Vec<Providers> {
 }
 
 pub fn new_session(providers: &[Providers]) -> anyhow::Result<SessionBuilder> {
+    prewarm(providers);
     Ok(new_session_(Session::builder()?, providers)?)
+}
+
+/// Burn the "first ORT session" CUDA-registration quirk on a throwaway
+/// session: ort's CUDA EP registration runs before the first session's
+/// logger is installed, so ORT's C++ aborts it with "Attempt to use
+/// DefaultLogger but none has been registered" and that session silently
+/// lands on CPU. Registering once on an empty model makes every real
+/// session (usually the detector — the heaviest one) get CUDA.
+fn prewarm(providers: &[Providers]) {
+    // 71-byte Identity ONNX model (opset 17) — just enough for a real
+    // session to initialize and register the GPU EP once.
+    const MINI_ONNX: &[u8] = &[
+        8, 14, 58, 61, 10, 19, 10, 2, 105, 110, 18, 3, 111, 117, 116, 34, 8, 73, 100, 101, 110,
+        116, 105, 116, 121, 18, 1, 112, 90, 16, 10, 2, 105, 110, 18, 10, 10, 8, 8, 1, 18, 4, 10,
+        2, 8, 1, 98, 17, 10, 3, 111, 117, 116, 18, 10, 10, 8, 8, 1, 18, 4, 10, 2, 8, 1, 66, 4,
+        10, 0, 16, 17,
+    ];
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        if providers.is_empty() {
+            return;
+        }
+        match Session::builder()
+            .and_then(|b| new_session_(b, providers))
+            .and_then(|b| b.commit_from_memory(MINI_ONNX))
+        {
+            Ok(_) => info!("ORT prewarm done (first-session EP quirk absorbed)"),
+            Err(e) => warn!("ORT prewarm failed ({e:#}); first session may fall back to CPU"),
+        }
+    });
 }
 
 pub fn new_session_(

@@ -19,7 +19,7 @@ start_pid() { printf '%s\n' "$1" > "$LOGS/$2.pid"; }
 if up 8180; then echo "llama-server :8180 already up"
 else
   echo "starting llama-server (Hy-MT3)…"
-  "$LLAMA_BIN" -m "$LLAMA_MODEL" -c 4096 -ngl 99 -fa on --fit on \
+  "$LLAMA_BIN" -m "$LLAMA_MODEL" -c 4096 -ngl 99 -fa on \
     --host 127.0.0.1 --port 8180 > "$LOGS/llama.log" 2>&1 &
   start_pid $! llama
   for i in $(seq 1 60); do up 8180 && break; sleep 1; done
@@ -31,7 +31,7 @@ if up 30790; then echo "rust engine :30790 already up"
 else
   echo "starting simple-runtime ws (:30790)…"
   ( cd "$ROOT/engine-rust" && ORT_DYLIB_PATH="$PWD/ort-dylib/libonnxruntime.so.1.32.0" \
-      LD_LIBRARY_PATH="$PWD/ort-dylib" ENGINE_ROOT="$PWD" ENGINE_EP=cpu \
+      LD_LIBRARY_PATH="$PWD/ort-dylib" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
       CUSTOM_OPENAI_API_BASE=http://localhost:8180/v1 \
       nohup ./target/release/simple-runtime ws --port 30790 >> "$LOGS/engine-rust.log" 2>&1 & \
     start_pid $! engine-rust )

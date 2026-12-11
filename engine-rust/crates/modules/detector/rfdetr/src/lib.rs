@@ -59,7 +59,11 @@ impl ModelLoad for RfDetrDetector {
 
     async fn reload(&self) -> anyhow::Result<interface_model::ModelRead<'_, Self::T>> {
         let p = self.download_model("model", "model.onnx").await?;
-        let s = AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &p, 2)?;
+        // CPU sessions on purpose: the exported graph decomposes SDPA into
+        // QK^T matmuls, so on CUDA the 1152px attention alone costs ~6 GB
+        // VRAM — it cannot coexist with a resident 7B translator on an 8 GB
+        // card. CPU keeps VRAM at zero (peak RSS ~3.5 GB, ~140 s/page).
+        let s = AsyncSessionPool::commit_from_file(new_session(&[])?, &p, 2)?;
         *self.model.write().await = Some(s);
         Ok(self.get_model().await.expect("set before"))
     }
