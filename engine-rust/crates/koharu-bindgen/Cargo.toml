@@ -1,0 +1,13 @@
+[package]
+name = "koharu-bindgen"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bindgen = { version = "0.73.2", default-features = false, features = ["logging", "runtime"] }
+fs-err = "3.3.2"
+prettyplease = "0.3.0"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }

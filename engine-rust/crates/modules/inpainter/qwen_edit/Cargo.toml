@@ -3,15 +3,21 @@ name = "qwen_edit"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Build against the Vulkan sd.cpp prebuilt instead of CUDA (dev fallback only).
+vulkan = []
+
 [dependencies]
 interface-model.workspace = true
 interface-inpainter.workspace = true
 interface-image.workspace = true
+koharu-diffusion.workspace = true
+koharu-diffusion-sys.workspace = true
+libloading.workspace = true
 anyhow.workspace = true
 log.workspace = true
 async-trait.workspace = true
 image.workspace = true
-reqwest = { workspace = true, features = ["json", "multipart"] }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 util.workspace = true

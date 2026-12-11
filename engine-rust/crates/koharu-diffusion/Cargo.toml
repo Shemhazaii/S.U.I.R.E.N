@@ -1,0 +1,11 @@
+[package]
+name = "koharu-diffusion"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+image = { workspace = true }
+koharu-diffusion-sys = { path = "../koharu-diffusion-sys" }
+thiserror = { workspace = true }
+tracing = { workspace = true }

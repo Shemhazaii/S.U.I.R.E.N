@@ -4,6 +4,9 @@ members = [
     "crates/base-util",
     "crates/densecrf",
     "crates/interface/*",
+    "crates/koharu-bindgen",
+    "crates/koharu-diffusion",
+    "crates/koharu-diffusion-sys",
     "crates/kumiko",
     "crates/mask-refinement",
     "crates/modules/detector/*",
@@ -66,6 +69,9 @@ lama_aot = { path = "crates/modules/inpainter/lama_aot" }
 lama_large = { path = "crates/modules/inpainter/lama_large" }
 lama_mpe = { path = "crates/modules/inpainter/lama_mpe" }
 qwen_edit = { path = "crates/modules/inpainter/qwen_edit" }
+koharu-diffusion = { path = "crates/koharu-diffusion" }
+koharu-diffusion-sys = { path = "crates/koharu-diffusion-sys" }
+libloading = "0.9.0"
 manga-ocr = { path = "crates/modules/ocr/manga-ocr" }
 mask-refinement = { path = "crates/mask-refinement" }
 export = { path = "crates/modules/renderer/export" }
