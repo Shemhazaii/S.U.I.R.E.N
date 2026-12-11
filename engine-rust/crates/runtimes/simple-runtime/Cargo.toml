@@ -31,6 +31,7 @@ native.workspace = true
 parking_lot.workspace = true
 tesseract.workspace = true
 master-ocr.workspace = true
+baberu-ocr.workspace = true
 schemars.workspace = true
 ocr-48px.workspace = true
 html.workspace = true

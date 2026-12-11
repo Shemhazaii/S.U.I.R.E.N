@@ -71,6 +71,7 @@ export = { path = "crates/modules/renderer/export" }
 png = { path = "crates/modules/renderer/png" }
 tesseract = { path = "crates/modules/ocr/tesseract" }
 master-ocr = { path = "crates/modules/ocr/master" }
+baberu-ocr = { path = "crates/modules/ocr/baberu" }
 native = { path = "crates/modules/ocr/native" }
 ctc-48px = { path = "crates/modules/ocr/ctc-48px" }
 ocr-48px = { path = "crates/modules/ocr/ocr-48px" }

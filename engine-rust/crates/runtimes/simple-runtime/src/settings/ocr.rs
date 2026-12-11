@@ -11,6 +11,7 @@ pub enum OCR {
     Tesseract,
     Master,
     Ctc48px,
+    Baberu,
     #[default]
     Ocr48px,
 }

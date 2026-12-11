@@ -28,6 +28,8 @@ impl OCRs {
                 // allow:clone
                 OCR::Master => Box::new(master_ocr::MasterOcr::default()) as OcrType,
                 // allow:clone
+                OCR::Baberu => Box::new(baberu_ocr::BaberuOCR::new(providers.clone())) as OcrType,
+                // allow:clone
                 OCR::Ctc48px => {
                     Box::new(ctc_48px::Ctc48pxOcr::new(providers.clone(), max_batch_size))
                         as OcrType

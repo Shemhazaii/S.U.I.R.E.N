@@ -926,6 +926,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         "tesseract" => json!("Tesseract"),
         "master" => json!("Master"),
         "mangaocr" | "manga_ocr" | "mocr" => json!("MangaOcr"),
+        "baberu" => json!("Baberu"),
         "ocr48px" => json!("Ocr48px"),
         "ctc48px" => json!("Ctc48px"),
         "native" => json!("Native"),
