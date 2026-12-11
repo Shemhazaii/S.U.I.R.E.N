@@ -1,0 +1,12 @@
+[package]
+name = "sdtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+koharu-diffusion = { path = "../koharu-diffusion" }
+koharu-diffusion-sys = { path = "../koharu-diffusion-sys" }
+local-llama = { path = "../translator/local-llama" }
+interface-translator = { path = "../interface/translator" }
+image = "0.25"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

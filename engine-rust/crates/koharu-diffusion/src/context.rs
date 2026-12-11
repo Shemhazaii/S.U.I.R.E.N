@@ -39,7 +39,7 @@ thread_local! {
 /// A loaded model. sd.cpp keeps its last few prompt encodings
 /// (`conditioning_cache_size`, 4 by default), so the same prompt for every
 /// crop is encoded once.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Context {
     context: Arc<Raw>,
 }
@@ -118,6 +118,15 @@ impl Context {
                 stopped: AtomicBool::new(false),
             }),
         };
+        // Log every stage/step: without this a wedged generation is invisible.
+        unsafe {
+            sys::sd_ctx_set_progress_callback(
+                context.context.pointer.as_ptr(),
+                Some(progress),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+        }
         if !unsafe { sys::sd_ctx_supports_image_generation(context.context.pointer.as_ptr()) } {
             return Err(LoadError::NoImages);
         }
@@ -219,6 +228,28 @@ fn copied(tensor: *const sys::sd_tensor_t) -> Option<DynamicImage> {
         4 => RgbaImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgba8),
         _ => None,
     }
+}
+
+unsafe extern "C" fn progress(progress: *const sys::sd_generation_progress_t, _: *mut c_void) {
+    // A panic never unwinds into C.
+    let _ = std::panic::catch_unwind(|| {
+        if progress.is_null() {
+            return;
+        }
+        let progress = unsafe { &*progress };
+        let stage = unsafe { CStr::from_ptr(progress.stage) }.to_string_lossy();
+        let detail = if progress.detail.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(progress.detail) }.to_string_lossy().into_owned()
+        };
+        tracing::info!(
+            target: "stable-diffusion.cpp",
+            "progress: {stage} {detail} {}/{}",
+            progress.completed,
+            progress.total,
+        );
+    });
 }
 
 unsafe extern "C" fn log(level: sys::sd_log_level_t, text: *const c_char, _: *mut c_void) {

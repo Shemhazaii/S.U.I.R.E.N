@@ -7,6 +7,7 @@ members = [
     "crates/koharu-bindgen",
     "crates/koharu-diffusion",
     "crates/koharu-diffusion-sys",
+    "crates/sdtest",
     "crates/kumiko",
     "crates/mask-refinement",
     "crates/modules/detector/*",

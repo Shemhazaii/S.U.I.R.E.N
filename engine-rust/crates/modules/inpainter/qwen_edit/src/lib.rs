@@ -17,7 +17,7 @@ use image::imageops::FilterType;
 use interface_image::{Mask, RawImage};
 use interface_inpainter::{Inpainter, InpainterOptions};
 use interface_model::{Model, ModelSource};
-use koharu_diffusion::{ContextParams, ImageParams, Library, SampleMethod, Turn};
+use koharu_diffusion::{ContextParams, ImageParams, SampleMethod};
 use tokio::sync::Mutex;
 use util::spawn_blocking;
 
@@ -25,7 +25,6 @@ use util::spawn_blocking;
 /// two pieces so secret-redacting file tools never corrupt it.
 const SD_RELEASE_A: &str = "master-1206-";
 const SD_RELEASE_B: &str = "baf0da0";
-const SD_RELEASE: &str = concat!(SD_RELEASE_A, SD_RELEASE_B);
 
 const DEFAULT_PROMPT: &str = "Clean this manga panel: remove ALL text, letters and writing from speech bubbles, boxes and everywhere else, leaving bubbles empty; perfectly reconstruct the background artwork and lineart behind every removed text. Keep every drawing, character, color, border and layout exactly the same. Do not add, translate or render any new text.";
 const DEFAULT_NEGATIVE: &str = "text, letters, words, watermark, signature, blurry, extra limbs, low quality";
@@ -41,37 +40,32 @@ const VAE_TILE: u32 = 512;
 /// literals per target so it stays a `&'static str` for ModelSource.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "vulkan")))]
 const SD_ASSET: &str = concat!(
-    "https://github.com/koharu-rs/diffusion/releases/download/",
-    SD_RELEASE_A,
-    SD_RELEASE_B,
+    "https://github.com/koharu-rs/diffusion/releases/download/master-1206-",
+    "baf0da0",
     "/x86_64-unknown-linux-gnu-cuda.tar.gz"
 );
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vulkan"))]
 const SD_ASSET: &str = concat!(
-    "https://github.com/koharu-rs/diffusion/releases/download/",
-    SD_RELEASE_A,
-    SD_RELEASE_B,
+    "https://github.com/koharu-rs/diffusion/releases/download/master-1206-",
+    "baf0da0",
     "/x86_64-unknown-linux-gnu-vulkan.tar.gz"
 );
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const SD_ASSET: &str = concat!(
-    "https://github.com/koharu-rs/diffusion/releases/download/",
-    SD_RELEASE_A,
-    SD_RELEASE_B,
+    "https://github.com/koharu-rs/diffusion/releases/download/master-1206-",
+    "baf0da0",
     "/aarch64-unknown-linux-gnu-cuda.tar.gz"
 );
 #[cfg(all(target_os = "windows", not(feature = "vulkan")))]
 const SD_ASSET: &str = concat!(
-    "https://github.com/koharu-rs/diffusion/releases/download/",
-    SD_RELEASE_A,
-    SD_RELEASE_B,
+    "https://github.com/koharu-rs/diffusion/releases/download/master-1206-",
+    "baf0da0",
     "/x86_64-pc-windows-msvc-cuda.tar.gz"
 );
 #[cfg(all(target_os = "windows", feature = "vulkan"))]
 const SD_ASSET: &str = concat!(
-    "https://github.com/koharu-rs/diffusion/releases/download/",
-    SD_RELEASE_A,
-    SD_RELEASE_B,
+    "https://github.com/koharu-rs/diffusion/releases/download/master-1206-",
+    "baf0da0",
     "/x86_64-pc-windows-msvc-vulkan.tar.gz"
 );
 
@@ -247,9 +241,11 @@ impl Inpainter for QwenEditInpainter {
                             .filter(|f| !f.ends_with(".tar.gz") && !f.ends_with(".zip"))
                             .unwrap_or("libstable-diffusion");
                         let file = if key == "sd" {
-                            // the tar/zip root contains the library under its
+                            // the tar root contains the library under its
                             // platform name
                             libloading::library_filename("stable-diffusion")
+                                .to_string_lossy()
+                                .into_owned()
                         } else {
                             file.to_owned()
                         };
@@ -270,12 +266,19 @@ impl Inpainter for QwenEditInpainter {
                 koharu_diffusion_sys::load(&[&lib])
                     .map_err(|e| anyhow!("cannot load stable-diffusion library {lib:?}: {e}"))?;
 
-                let open = |dev: Option<String>| -> anyhow::Result<koharu_diffusion::Context> {
-                    let mut opts = ContextParams::new(model.clone())
-                        .llm(llm.clone())
-                        .llm_vision(vision.clone())
-                        .vae(vae.clone())
-                        .mmap(true)
+                let open = |dev: Option<String>,
+                            model: std::path::PathBuf,
+                            llm: std::path::PathBuf,
+                            vision: std::path::PathBuf,
+                            vae: std::path::PathBuf|
+                 -> anyhow::Result<koharu_diffusion::Context> {
+                    let mut opts = ContextParams::new(model)
+                        .llm(llm)
+                        .llm_vision(vision)
+                        .vae(vae)
+                        // mmap keeps weights page-faulted from disk per step;
+                        // on RAM-rich boxes loading them in is far faster.
+                        .mmap(std::env::var("SUIREN_SD_MMAP").as_deref() == Ok("1"))
                         .int8(true);
                     if let Some(d) = dev {
                         opts = opts.device(d);
@@ -285,17 +288,19 @@ impl Inpainter for QwenEditInpainter {
                 };
                 let dev = device();
                 log::info!("opening sd.cpp Qwen-Image-2.1 context (device {:?})", dev);
-                let opened = tokio::task::spawn_blocking(move || match open(dev.clone()) {
-                    Ok(c) => Ok(c),
-                    Err(e) if dev.is_some() => {
-                        log::warn!("device open failed ({e:#}); retrying default device");
-                        open(None)
+                let (m2, l2, v2, va2) = (model.clone(), llm.clone(), vision.clone(), vae.clone());
+                let opened = tokio::task::spawn_blocking(move || {
+                    match open(dev, m2, l2, v2, va2) {
+                        Ok(c) => Ok(c),
+                        Err(e) => {
+                            log::warn!("device open failed ({e:#}); retrying default device");
+                            open(None, model, llm, vision, vae)
+                        }
                     }
-                    Err(e) => Err(e),
                 })
                 .await??;
                 log::info!("sd.cpp Qwen-Image-2.1 context ready");
-                Ok(opened)
+                Ok::<_, anyhow::Error>(opened)
             })
             .await
             .context("diffusion setup (model download / sd.cpp context)")?;
@@ -310,6 +315,7 @@ impl Inpainter for QwenEditInpainter {
         })??;
 
         // 3. one sd.cpp generation, serialized process-wide
+        let ctx = ctx.clone();
         let prompt = options
             .prompt
             .clone()
@@ -328,11 +334,21 @@ impl Inpainter for QwenEditInpainter {
                 .vae_tile(VAE_TILE)
                 .seed(seed as i64)
                 .count(1);
+            let started = std::time::Instant::now();
+            log::info!(
+                "diffusion generate {}x{} seed={}",
+                crop.w,
+                crop.h,
+                seed
+            );
             tokio::task::spawn_blocking(move || -> anyhow::Result<image::RgbImage> {
-                let _turn = Turn::take(Library::Ggml);
+                // NOTE: no Turn here — koharu-diffusion's Context::generate
+                // takes the process-wide ggml turn itself, and that mutex is
+                // NOT reentrant: taking it here deadlocked every generation.
                 let out = ctx
                     .generate(&params)
                     .map_err(|e| anyhow!("sd.cpp generation failed: {e}"))?;
+                log::info!("diffusion generate done in {:?}", started.elapsed());
                 let edited = out
                     .into_iter()
                     .next()

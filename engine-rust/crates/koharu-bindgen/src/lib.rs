@@ -131,11 +131,20 @@ fn rewrite(file: syn::File) -> String {
         }
 
         // Symbols stay local, so libraries with the same symbols don't resolve
-        // into each other.
+        // into each other. DEEPBIND additionally makes the opened library's
+        // OWN calls prefer its own definitions over the global scope: the
+        // engine links llama.cpp's libggml-base.so, and without it
+        // stable-diffusion.cpp's statically-linked ggml calls interpose onto
+        // that other ggml (mismatched backend registry -> GGML_ASSERT).
         #[cfg(unix)]
         unsafe fn __open(path: &::std::path::Path) -> ::std::result::Result<::libloading::Library, ::libloading::Error> {
             use ::libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-            unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(::std::convert::Into::into)
+            // glibc/musl value; libloading doesn't bind this non-posix extension.
+            const RTLD_DEEPBIND: ::std::os::raw::c_int = 8;
+            unsafe {
+                Library::open(Some(path), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND)
+            }
+            .map(::std::convert::Into::into)
         }
     };
 

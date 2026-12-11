@@ -982,6 +982,9 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
             // per-window passes make no sense for the diffusion sidecar
             "windowed_inpaint": cmd.get("inpainter").and_then(|v| v.as_str()) != Some("diffusion"),
+            // user opted into the diffusion model: never bypass it with the
+            // cheap flat-region fill
+            "tiered_cleanup": cmd.get("inpainter").and_then(|v| v.as_str()) != Some("diffusion"),
             // consumed by prompt-capable (diffusion) inpainters; LaMa ignores it
             "prompt": cmd.get("inpaint_prompt").and_then(|v| v.as_str())
         },
