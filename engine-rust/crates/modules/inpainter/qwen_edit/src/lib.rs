@@ -30,6 +30,10 @@ const DEFAULT_PROMPT: &str = "Clean this manga panel: remove ALL text, letters a
 const DEFAULT_NEGATIVE: &str = "text, letters, words, watermark, signature, blurry, extra limbs, low quality";
 /// Denoise window long side; Turbo is happy at 1024 and 8 GB cards cope.
 const WINDOW: u32 = 1024;
+/// Page-space context kept around each mask component's window.
+const CONTEXT: u32 = 128;
+/// More components than this: fall back to one union pass (cost ceiling).
+const MAX_WINDOWS: usize = 12;
 const STEPS: u32 = 8;
 const SIGMAS: [f32; STEPS as usize] = [
     1.0, 0.84623112, 0.75270081, 0.67449503, 0.58189548, 0.44359053, 0.24747601, 0.0,
@@ -161,42 +165,140 @@ struct Crop {
     h: u32,
 }
 
-/// Union bbox of mask pixels, padded and clamped, snapped down to /16 so the
-/// latent grid is exact. Returns None for an empty mask.
-fn mask_crop(mask: &Mask, iw: u32, ih: u32) -> Option<Crop> {
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    for (i, &v) in mask.data.iter().enumerate() {
-        if v > 127 {
-            let y = (i / mask.width as usize) as u32;
-            let x = (i % mask.width as usize) as u32;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+/// One generation window per mask component: inflate by CONTEXT, merge
+/// overlaps, cap component count (else one union box). Each window keeps its
+/// own scale later — a whole-page mask union must never be crushed into one
+/// 1024px latent, that turned faces into blank hallucinations at page scale.
+fn mask_windows(mask: &Mask, iw: u32, ih: u32) -> Vec<Crop> {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let mut seen = vec![false; w * h];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new(); // x0,y0,x1,y1
+    for sy in 0..h {
+        for sx in 0..w {
+            let si = sy * w + sx;
+            if seen[si] || mask.data[si] <= 127 {
+                continue;
+            }
+            seen[si] = true;
+            stack.push((sx, sy));
+            let mut min_x = sx as u32;
+            let mut min_y = sy as u32;
+            let mut max_x = sx as u32;
+            let mut max_y = sy as u32;
+            while let Some((cx, cy)) = stack.pop() {
+                min_x = min_x.min(cx as u32);
+                min_y = min_y.min(cy as u32);
+                max_x = max_x.max(cx as u32);
+                max_y = max_y.max(cy as u32);
+                for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                        continue;
+                    }
+                    let ni = ny as usize * w + nx as usize;
+                    if !seen[ni] && mask.data[ni] > 127 {
+                        seen[ni] = true;
+                        stack.push((nx as usize, ny as usize));
+                    }
+                }
+            }
+            boxes.push((
+                min_x.saturating_sub(CONTEXT),
+                min_y.saturating_sub(CONTEXT),
+                (max_x + CONTEXT + 1).min(iw),
+                (max_y + CONTEXT + 1).min(ih),
+            ));
         }
     }
-    if max_x < min_x {
-        return None;
+    if boxes.is_empty() {
+        return Vec::new();
     }
-    let pad = 24u32;
-    let x0 = min_x.saturating_sub(pad);
-    let y0 = min_y.saturating_sub(pad);
-    let x1 = (max_x + pad + 1).min(iw);
-    let y1 = (max_y + pad + 1).min(ih);
-    let mut w = x1 - x0;
-    let mut h = y1 - y0;
-    // cap the window for 8 GB VRAM
-    let scale = (WINDOW as f64 / w.max(h) as f64).min(1.0);
-    w = ((w as f64 * scale) as u32).max(64);
-    h = ((h as f64 * scale) as u32).max(64);
-    let w = w - (w % 16);
-    let h = h - (h % 16);
-    let x0 = x0.min(iw.saturating_sub(w));
-    let y0 = y0.min(ih.saturating_sub(h));
-    Some(Crop { x: x0, y: y0, w, h })
+    // merge overlapping windows, but only while the merged box still fits one
+    // generation window — unbounded chaining re-merged the whole page into a
+    // single 1200px crop, defeating the per-component strategy
+    loop {
+        let mut merged: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut changed = false;
+        for b in boxes.drain(..) {
+            let mut b = b;
+            let mut i = 0;
+            while i < merged.len() {
+                let o = merged[i];
+                if b.0 < o.2 && o.0 < b.2 && b.1 < o.3 && o.1 < b.3 {
+                    let nb = (b.0.min(o.0), b.1.min(o.1), b.2.max(o.2), b.3.max(o.3));
+                    if (nb.2 - nb.0).max(nb.3 - nb.1) <= WINDOW {
+                        b = nb;
+                        merged.remove(i);
+                        changed = true;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            merged.push(b);
+        }
+        boxes = merged;
+        if !changed {
+            break;
+        }
+    }
+    if boxes.len() > MAX_WINDOWS {
+        boxes = vec![boxes.iter().fold(
+            (u32::MAX, u32::MAX, 0, 0),
+            |a, &b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+        )];
+    }
+    boxes
+        .into_iter()
+        .map(|(x, y, x1, y1)| {
+            let x = x.min(iw.saturating_sub(1));
+            let y = y.min(ih.saturating_sub(1));
+            Crop {
+                x,
+                y,
+                w: (x1.saturating_sub(x)).max(16).min(iw - x),
+                h: (y1.saturating_sub(y)).max(16).min(ih - y),
+            }
+        })
+        .collect()
+}
+
+/// Separable 3x3 average; used to feather a window's paste alpha.
+fn box_blur(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut tmp = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut s, mut n) = (0f32, 0f32);
+            for dx in [-1isize, 0, 1] {
+                let xx = x as isize + dx;
+                if xx >= 0 && (xx as usize) < w {
+                    s += src[y * w + xx as usize];
+                    n += 1.0;
+                }
+            }
+            tmp[y * w + x] = s / n;
+        }
+    }
+    let mut dst = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut s, mut n) = (0f32, 0f32);
+            for dy in [-1isize, 0, 1] {
+                let yy = y as isize + dy;
+                if yy >= 0 && (yy as usize) < h {
+                    s += tmp[yy as usize * w + x];
+                    n += 1.0;
+                }
+            }
+            dst[y * w + x] = s / n;
+        }
+    }
+    dst
 }
 
 /// Pick the ggml device; override with SUIREN_SD_DEVICE, "cpu" to force CPU.
@@ -219,8 +321,10 @@ impl Inpainter for QwenEditInpainter {
     ) -> anyhow::Result<RawImage> {
         let iw = image.width as u32;
         let ih = image.height as u32;
-        let crop = mask_crop(&mask, iw, ih)
-            .ok_or_else(|| anyhow!("empty mask for diffusion inpaint"))?;
+        let windows = mask_windows(&mask, iw, ih);
+        if windows.is_empty() {
+            return Err(anyhow!("empty mask for diffusion inpaint"));
+        }
 
         // 1. Resolve (and lazily download) every file, then open the context
         //    exactly once per process.
@@ -305,27 +409,38 @@ impl Inpainter for QwenEditInpainter {
             .await
             .context("diffusion setup (model download / sd.cpp context)")?;
 
-        // 2. crop the masked region (CPU)
-        let img = image.clone();
-        let crop2 = crop;
-        let reference = spawn_blocking!(move || -> anyhow::Result<image::RgbImage> {
-            let full = img.to_image()?;
-            let region = full.crop_imm(crop2.x, crop2.y, crop2.w, crop2.h);
-            Ok(region.to_rgb8())
-        })??;
-
-        // 3. one sd.cpp generation, serialized process-wide
+        // 2. per-window loop: each window keeps its own scale (small regions
+        //    stay near 1:1), references the CURRENT output (earlier windows'
+        //    repairs included as context), and pastes back only inside its
+        //    mask with a feathered alpha so edges stop reading as jagged cuts.
         let ctx = ctx.clone();
         let prompt = options
             .prompt
             .clone()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_PROMPT.to_owned());
-        let seed = rand_seed();
-        let edited = {
-            let params = ImageParams::new(prompt)
+        let seed_base = rand_seed();
+        let m = std::sync::Arc::new(mask);
+        let n_windows = windows.len();
+        log::info!("diffusion inpaint: {n_windows} window(s)");
+        let mut out = image.clone();
+        for (n, crop) in windows.into_iter().enumerate() {
+            let scale = (WINDOW as f64 / crop.w.max(crop.h) as f64).min(1.0);
+            let gw = (((crop.w as f64 * scale) as u32) / 16 * 16).max(64);
+            let gh = (((crop.h as f64 * scale) as u32) / 16 * 16).max(64);
+
+            let img = out.clone();
+            let reference = spawn_blocking!(move || -> anyhow::Result<image::RgbImage> {
+                let full = img.to_image()?;
+                let region = full.crop_imm(crop.x, crop.y, crop.w, crop.h);
+                Ok(region.to_rgb8())
+            })??;
+
+            // sd.cpp generation, serialized process-wide
+            let seed = seed_base.wrapping_add(n as u32);
+            let params = ImageParams::new(prompt.clone())
                 .negative_prompt(DEFAULT_NEGATIVE)
-                .size(crop.w, crop.h)
+                .size(gw, gh)
                 .references(vec![reference])
                 .cfg(1.0)
                 .sample_method(SampleMethod::Euler)
@@ -336,68 +451,100 @@ impl Inpainter for QwenEditInpainter {
                 .count(1);
             let started = std::time::Instant::now();
             log::info!(
-                "diffusion generate {}x{} seed={}",
+                "diffusion generate {}/{}: {}x{} (crop {}x{} @ {},{}) seed={}",
+                n + 1,
+                n_windows,
+                gw,
+                gh,
                 crop.w,
                 crop.h,
+                crop.x,
+                crop.y,
                 seed
             );
-            tokio::task::spawn_blocking(move || -> anyhow::Result<image::RgbImage> {
+            let ctx = ctx.clone();
+            let edited = tokio::task::spawn_blocking(move || -> anyhow::Result<image::RgbImage> {
                 // NOTE: no Turn here — koharu-diffusion's Context::generate
                 // takes the process-wide ggml turn itself, and that mutex is
                 // NOT reentrant: taking it here deadlocked every generation.
                 let out = ctx
                     .generate(&params)
                     .map_err(|e| anyhow!("sd.cpp generation failed: {e}"))?;
-                log::info!("diffusion generate done in {:?}", started.elapsed());
                 let edited = out
                     .into_iter()
                     .next()
                     .ok_or_else(|| anyhow!("sd.cpp returned no image"))?;
                 Ok(edited.into_rgb8())
             })
-            .await??
-        };
-
-        // 4. paste back strictly inside the mask (raw RGB buffers, no re-encode)
-        let orig = image.clone();
-        let m = mask;
-        let crop3 = crop;
-        let result = spawn_blocking!(move || -> anyhow::Result<RawImage> {
-            let mut data = orig.data; // RGB, 3 bytes/px, row-major
-            let edited = image::imageops::resize(
-                &edited,
-                crop3.w,
-                crop3.h,
-                FilterType::Lanczos3,
+            .await??;
+            log::info!(
+                "diffusion window {}/{} done in {:?}",
+                n + 1,
+                n_windows,
+                started.elapsed()
             );
-            for y in 0..crop3.h {
-                let gy = crop3.y + y;
-                if gy >= ih {
-                    continue;
+
+            let prev = out;
+            let m = m.clone();
+            out = spawn_blocking!(move || -> anyhow::Result<RawImage> {
+                let edited = image::imageops::resize(
+                    &edited,
+                    crop.w,
+                    crop.h,
+                    FilterType::Lanczos3,
+                );
+                let aw = crop.w as usize;
+                let ah = crop.h as usize;
+                let mut alpha = vec![0f32; aw * ah];
+                for y in 0..ah {
+                    let gy = (crop.y as usize + y).min(ih as usize - 1);
+                    for x in 0..aw {
+                        let gx = (crop.x as usize + x).min(iw as usize - 1);
+                        alpha[y * aw + x] =
+                            if m.data[gy * m.width as usize + gx] > 127 { 1.0 } else { 0.0 };
+                    }
                 }
-                for x in 0..crop3.w {
-                    let gx = crop3.x + x;
-                    if gx >= iw {
+                for _ in 0..2 {
+                    alpha = box_blur(&alpha, aw, ah);
+                }
+                let mut data = prev.data; // RGB, 3 bytes/px, row-major
+                for y in 0..crop.h {
+                    let gy = crop.y + y;
+                    if gy >= ih {
                         continue;
                     }
-                    let mi = gy as usize * m.width as usize + gx as usize;
-                    if m.data[mi] > 127 {
+                    for x in 0..crop.w {
+                        let gx = crop.x + x;
+                        if gx >= iw {
+                            continue;
+                        }
+                        let a = alpha[y as usize * aw + x as usize];
+                        if a <= 0.01 {
+                            continue;
+                        }
                         let e = edited.get_pixel(x, y).0;
                         let di = (gy as usize * iw as usize + gx as usize) * 3;
-                        data[di] = e[0];
-                        data[di + 1] = e[1];
-                        data[di + 2] = e[2];
+                        if a >= 0.99 {
+                            data[di] = e[0];
+                            data[di + 1] = e[1];
+                            data[di + 2] = e[2];
+                        } else {
+                            for c in 0..3 {
+                                data[di + c] =
+                                    (data[di + c] as f32 * (1.0 - a) + e[c] as f32 * a) as u8;
+                            }
+                        }
                     }
                 }
-            }
-            Ok(RawImage {
-                data,
-                width: iw as interface_image::DimType,
-                height: ih as interface_image::DimType,
-                channels: 3,
-            })
-        })??;
-        Ok(result)
+                Ok(RawImage {
+                    data,
+                    width: iw as interface_image::DimType,
+                    height: ih as interface_image::DimType,
+                    channels: 3,
+                })
+            })??;
+        }
+        Ok(out)
     }
 }
 

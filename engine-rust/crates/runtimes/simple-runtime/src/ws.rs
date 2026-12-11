@@ -952,6 +952,12 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         }
     };
 
+    // diffusion inpainters repaint everything under the mask, so the mask
+    // must hug the glyphs: wide unclip + heavy dilation bit into faces and
+    // made the model hallucinate blank skin there. LaMa paths keep the
+    // generous mask (it only texture-fills).
+    let is_diff = cmd.get("inpainter").and_then(|v| v.as_str()) == Some("diffusion");
+
     let settings: Settings = serde_json::from_value(json!({
         "upscaler": { "upscaler": null, "patch_size": null, "padding": 0 },
         "detector": {
@@ -960,8 +966,13 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
                 "invert": false, "gamma_correct": false, "rotate": false, "auto_rotate": false
             },
             "options": {
-                "detect_size": 2048, "unclip_ratio": 2.3,
-                "text_threshold": 0.5, "box_threshold": 0.7
+                "detect_size": 2048,
+                "unclip_ratio": if is_diff { 1.8 } else { 2.3 },
+                // diffusion can afford slightly looser detection: thin vertical
+                // columns near artwork were missed at 0.5/0.7 and left glyph
+                // remnants; 0.4/0.6 caught them with no extra false masks
+                "text_threshold": if is_diff { 0.4 } else { 0.5 },
+                "box_threshold": if is_diff { 0.6 } else { 0.7 }
             },
             // lowered-threshold retry on zero-area pages (hand-drawn SFX);
             // opt-out via WS cmd "sfx_pass": false
@@ -973,18 +984,20 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         "ocr": { "ocr": ocr, "use_mocr_merge": false, "min_text_length": 1,
                  "filter_text": [], "prob": 0.2 },
         "mask_refinement": {
-            "ignore_bubble": 0, "dilation_offset": 20.0, "kernel_size": 3,
+            "ignore_bubble": 0,
+            "dilation_offset": if is_diff { 4.0 } else { 20.0 },
+            "kernel_size": 3,
             "furigana": false, "method": "FitText"
         },
         "inpainter": {
-            "inpainter": if cmd.get("inpainter").and_then(|v| v.as_str()) == Some("diffusion") { "QwenEdit" } else { "LamaAot" },
+            "inpainter": if is_diff { "QwenEdit" } else { "LamaAot" },
             "inpainting_size": 1024,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
             // per-window passes make no sense for the diffusion sidecar
-            "windowed_inpaint": cmd.get("inpainter").and_then(|v| v.as_str()) != Some("diffusion"),
+            "windowed_inpaint": !is_diff,
             // user opted into the diffusion model: never bypass it with the
             // cheap flat-region fill
-            "tiered_cleanup": cmd.get("inpainter").and_then(|v| v.as_str()) != Some("diffusion"),
+            "tiered_cleanup": !is_diff,
             // consumed by prompt-capable (diffusion) inpainters; LaMa ignores it
             "prompt": cmd.get("inpaint_prompt").and_then(|v| v.as_str())
         },
