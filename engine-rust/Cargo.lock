@@ -3387,6 +3387,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayai-ocr"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base-util 0.12.2",
+ "image",
+ "interface-detector",
+ "interface-image",
+ "interface-model 0.12.2",
+ "interface-ocr",
+ "maplit",
+ "ndarray",
+ "ort",
+ "ort-parallel",
+ "parking_lot",
+ "serde_json",
+ "util",
+]
+
+[[package]]
 name = "heapless"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7026,6 +7047,7 @@ dependencies = [
  "esrgan",
  "export",
  "futures-util",
+ "hayai-ocr",
  "html",
  "image",
  "imageproc",

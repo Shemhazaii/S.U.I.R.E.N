@@ -12,6 +12,7 @@ pub enum OCR {
     Master,
     Ctc48px,
     Baberu,
+    Hayai,
     #[default]
     Ocr48px,
 }

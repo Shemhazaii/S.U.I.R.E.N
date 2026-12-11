@@ -72,6 +72,7 @@ png = { path = "crates/modules/renderer/png" }
 tesseract = { path = "crates/modules/ocr/tesseract" }
 master-ocr = { path = "crates/modules/ocr/master" }
 baberu-ocr = { path = "crates/modules/ocr/baberu" }
+hayai-ocr = { path = "crates/modules/ocr/hayai" }
 native = { path = "crates/modules/ocr/native" }
 ctc-48px = { path = "crates/modules/ocr/ctc-48px" }
 ocr-48px = { path = "crates/modules/ocr/ocr-48px" }

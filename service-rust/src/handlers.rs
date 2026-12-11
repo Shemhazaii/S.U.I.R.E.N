@@ -256,6 +256,7 @@ fn ocr_choice(form_value: Option<String>) -> Option<String> {
         "master" => Some("master".into()),
         "mangaocr" | "manga_ocr" | "mocr" => Some("mangaocr".into()),
         "baberu" => Some("baberu".into()),
+        "hayai" => Some("hayai".into()),
         "ocr48px" => Some("ocr48px".into()),
         "ctc48px" => Some("ctc48px".into()),
         "native" => Some("native".into()),

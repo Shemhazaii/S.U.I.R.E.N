@@ -1,0 +1,21 @@
+[package]
+name = "hayai-ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+interface-model.workspace = true
+interface-ocr.workspace = true
+interface-detector.workspace = true
+interface-image.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+base-util.workspace = true
+anyhow.workspace = true
+maplit.workspace = true
+image.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+util.workspace = true
+ort-parallel.workspace = true
+serde_json.workspace = true
