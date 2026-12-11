@@ -14,6 +14,7 @@ import {
   Send,
   Sparkles,
   ScanText,
+  Frame,
   Type,
   UploadCloud,
   XCircle,
@@ -66,6 +67,7 @@ export default function Dashboard() {
   }, []);
   const [proofread, setProofread] = useState(false);
   const [ocr, setOcr] = useState('auto');
+  const [detector, setDetector] = useState('auto');
   const [reviewGate, setReviewGate] = useState(false);
   const [busy, setBusy] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
@@ -188,6 +190,7 @@ export default function Dashboard() {
     if (font && font !== 'none') form.append('fontFamily', font);
     if (proofread) form.append('proofread', 'true');
     if (ocr !== 'auto') form.append('ocr', ocr);
+    if (detector !== 'auto') form.append('detector', detector);
     if (reviewGate) form.append('reviewBelow', 'true');
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
@@ -397,6 +400,16 @@ export default function Dashboard() {
                         <span style={f.css ? { fontFamily: f.css } : undefined}>{f.label ?? t(f.key!)}</span>
                       </SelectItem>
                     ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <Label className="flex items-center gap-1.5"><Frame className="size-3.5 text-muted-foreground" /> {t("form.detector")}</Label>
+                <Select value={detector} onValueChange={setDetector}>
+                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">{t('form.detector.auto')}</SelectItem>
+                    <SelectItem value="rfdetr">{t('form.detector.rfdetr')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
