@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use interface_image::Mask;
 use log::info;
 use opencv::{
-    core::{Mat, MatTrait, MatTraitConst},
+    core::{Mat, MatExprTraitConst, MatTrait, MatTraitConst},
     imgproc,
 };
 use textline_merge::TextBlock;
@@ -33,47 +33,101 @@ const IN_BUBBLE: f64 = 0.5;
 /// shouldn't carve outlines.
 const MIN_BUBBLE_AREA: i32 = 900;
 
-pub fn assign_detected_bubbles(blocks: &mut [TextBlock], bubble_mask: Option<&Mask>) {
+pub fn assign_detected_bubbles(
+    blocks: &mut [TextBlock],
+    bubble_mask: Option<&Mask>,
+    instances: &[Mask],
+) {
     let Some(mask) = bubble_mask else { return };
     let (w, h) = (mask.width as i32, mask.height as i32);
     if w <= 0 || h <= 0 || mask.data.len() < (w as usize) * (h as usize) {
         return;
     }
 
-    // Component-label map for the union of all balloon instance masks.
+    // Label map: with per-instance data each balloon keeps its own label, so
+    // touching/overlapping balloons stay separate objects (earlier instance
+    // wins shared pixels). Without it, fall back to connected components of
+    // the unioned mask.
     let mut labels_mat = Mat::default();
+    let mut areas: HashMap<i32, i64> = HashMap::new();
+    let mut cc_count = 0i32;
     let mut stats_mat = Mat::default();
-    let mut centroids_mat = Mat::default();
-    let count = match mat_from_mask(mask, w, h).and_then(|bin| {
-        Ok(imgproc::connected_components_with_stats(
-            &bin,
-            &mut labels_mat,
-            &mut stats_mat,
-            &mut centroids_mat,
-            8,
-            opencv::core::CV_32S,
-        )?)
-    }) {
-        Ok(n) => n,
-        Err(e) => {
-            info!("bubbles: connected components failed: {e}");
-            return;
+    if !instances.is_empty() {
+        match Mat::zeros(h, w, opencv::core::CV_32S)
+            .and_then(|expr| expr.to_mat())
+        {
+            Ok(m) => labels_mat = m,
+            Err(e) => {
+                info!("bubbles: label map alloc failed: {e}");
+                return;
+            }
         }
-    };
-    if count <= 1 {
-        return;
+        for (k, inst) in instances.iter().enumerate() {
+            let id = (k + 1) as i32;
+            if inst.width as i32 != w
+                || inst.height as i32 != h
+                || inst.data.len() < (w as usize) * (h as usize)
+            {
+                continue;
+            }
+            let mut area = 0i64;
+            for y in 0..h {
+                for x in 0..w {
+                    if inst.data[(y as usize) * (w as usize) + (x as usize)] > 127 {
+                        if let Ok(cell) = labels_mat.at_2d_mut::<i32>(y, x) {
+                            if *cell == 0 {
+                                *cell = id;
+                                area += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if area > 0 {
+                areas.insert(id, area);
+            }
+        }
+    } else {
+        let mut centroids_mat = Mat::default();
+        cc_count = match mat_from_mask(mask, w, h).and_then(|bin| {
+            Ok(imgproc::connected_components_with_stats(
+                &bin,
+                &mut labels_mat,
+                &mut stats_mat,
+                &mut centroids_mat,
+                8,
+                opencv::core::CV_32S,
+            )?)
+        }) {
+            Ok(n) => n,
+            Err(e) => {
+                info!("bubbles: connected components failed: {e}");
+                return;
+            }
+        };
     }
 
     // Contour polygon per component id (skip noise).
     let mut polys: HashMap<i32, Vec<[f64; 2]>> = HashMap::new();
-    for id in 1..count {
-        let bw = stats_mat.at_2d::<i32>(id, 2).map(|v| *v).unwrap_or(0);
-        let bh = stats_mat.at_2d::<i32>(id, 3).map(|v| *v).unwrap_or(0);
-        if bw * bh < MIN_BUBBLE_AREA {
-            continue;
+    if !instances.is_empty() {
+        for (&id, &area) in areas.iter() {
+            if area < MIN_BUBBLE_AREA as i64 {
+                continue;
+            }
+            if let Some(poly) = component_contour(&labels_mat, id) {
+                polys.insert(id, poly);
+            }
         }
-        if let Some(poly) = component_contour(&labels_mat, id) {
-            polys.insert(id, poly);
+    } else {
+        for id in 1..cc_count {
+            let bw = stats_mat.at_2d::<i32>(id, 2).map(|v| *v).unwrap_or(0);
+            let bh = stats_mat.at_2d::<i32>(id, 3).map(|v| *v).unwrap_or(0);
+            if bw * bh < MIN_BUBBLE_AREA {
+                continue;
+            }
+            if let Some(poly) = component_contour(&labels_mat, id) {
+                polys.insert(id, poly);
+            }
         }
     }
     if polys.is_empty() {
@@ -81,15 +135,28 @@ pub fn assign_detected_bubbles(blocks: &mut [TextBlock], bubble_mask: Option<&Ma
     }
 
     let mut assigned = 0usize;
-    for block in blocks.iter_mut() {
+    let mut claims: Vec<(usize, i32)> = Vec::new();
+    for (bi, block) in blocks.iter_mut().enumerate() {
         // Ownership by sampled block corners (Koharu counts glyph pixels;
         // block corners are the closest proxy we have before OCR rasterize).
         let mut counts: HashMap<i32, u32> = HashMap::new();
         let mut sampled = 0u32;
         for quad in &block.lines {
-            for p in quad {
-                let x = p.x.max(0).min(w as i64 - 1) as i32;
-                let y = p.y.max(0).min(h as i64 - 1) as i32;
+            // Corners alone under-count on long lines over curved
+            // balloon edges; edge midpoints sample the interior too.
+            let mut pts: [(i32, i32); 8] = [(0, 0); 8];
+            for (k, p) in quad.iter().enumerate() {
+                pts[k] = (
+                    p.x.max(0).min(w as i64 - 1) as i32,
+                    p.y.max(0).min(h as i64 - 1) as i32,
+                );
+                let q = &quad[(k + 1) % 4];
+                pts[4 + k] = (
+                    ((p.x + q.x) / 2).max(0).min(w as i64 - 1) as i32,
+                    ((p.y + q.y) / 2).max(0).min(h as i64 - 1) as i32,
+                );
+            }
+            for (x, y) in pts {
                 if let Ok(l) = labels_mat.at_2d::<i32>(y, x) {
                     if *l > 0 && polys.contains_key(l) {
                         *counts.entry(*l).or_default() += 1;
@@ -110,6 +177,7 @@ pub fn assign_detected_bubbles(blocks: &mut [TextBlock], bubble_mask: Option<&Ma
         if let Some(poly) = polys.get(&owner) {
             block.bubble_polygon = Some(poly.clone());
             assigned += 1;
+            claims.push((bi, owner));
         }
     }
     info!(
@@ -117,6 +185,212 @@ pub fn assign_detected_bubbles(blocks: &mut [TextBlock], bubble_mask: Option<&Ma
         polys.len(),
         assigned
     );
+
+    // Class-aware detectors can merge two touching/overlapping balloons into
+    // a single instance. When several blocks legitimately claim the same
+    // instance, split it into lobes (watershed on the distance transform)
+    // and hand each claimant its own lobe outline.
+    let mut contested: HashMap<i32, Vec<usize>> = HashMap::new();
+    for &(bi, owner) in claims.iter() {
+        contested.entry(owner).or_default().push(bi);
+    }
+    let mut split = 0usize;
+    for (owner, idxs) in contested {
+        if idxs.len() < 2 || !polys.contains_key(&owner) {
+            continue;
+        }
+        // Seed each claimant's lettering box; watershed splits the merged
+        // blob along its medial axis between the seeds.
+        let boxes: Vec<(i32, i32, i32, i32)> = idxs
+            .iter()
+            .map(|&bi| {
+                let mut x1 = i32::MAX;
+                let mut y1 = i32::MAX;
+                let mut x2 = i32::MIN;
+                let mut y2 = i32::MIN;
+                for quad in &blocks[bi].lines {
+                    for p in quad {
+                        x1 = x1.min(p.x as i32);
+                        y1 = y1.min(p.y as i32);
+                        x2 = x2.max(p.x as i32);
+                        y2 = y2.max(p.y as i32);
+                    }
+                }
+                (x1, y1, x2, y2)
+            })
+            .collect();
+        let Some(lobes) = split_lobe_polygons(&labels_mat, owner, w, h, &boxes) else {
+            continue;
+        };
+        for (poly, k) in lobes {
+            if let Some(&bi) = idxs.get(k) {
+                blocks[bi].bubble_polygon = Some(poly);
+                split += 1;
+            }
+        }
+    }
+    if split > 0 {
+        info!("bubbles: split merged balloons for {split} block(s)");
+    }
+}
+
+/// Split one labelled balloon between its claiming text blocks via marker
+/// watershed: each block's lettering seeds a basin, boundaries follow the
+/// shape's medial axis. Returns (polygon, block index) per claimant.
+fn split_lobe_polygons(
+    labels: &Mat,
+    owner: i32,
+    w: i32,
+    h: i32,
+    boxes: &[(i32, i32, i32, i32)], // block line bboxes (x1,y1,x2,y2), page coords
+) -> Option<Vec<(Vec<[f64; 2]>, usize)>> {
+    use opencv::core::CV_8UC1;
+    if boxes.len() < 2 {
+        return None;
+    }
+    // Binary image of just this instance.
+    let mut bin = Mat::zeros(h, w, CV_8UC1).ok()?.to_mat().ok()?;
+    for y in 0..h {
+        for x in 0..w {
+            if *labels.at_2d::<i32>(y, x).ok()? == owner {
+                *bin.at_2d_mut::<u8>(y, x).ok()? = 255;
+            }
+        }
+    }
+    // Watershed on the distance transform: basins grow from the markers and
+    // merge along the medial axis, giving a fair split of the merged blob.
+    let mut dist = Mat::default();
+    imgproc::distance_transform(&bin, &mut dist, 2, 3, opencv::core::CV_32F).ok()?;
+    let mut mx = 1.0f32;
+    for y in 0..h {
+        for x in 0..w {
+            let v = *dist.at_2d::<f32>(y, x).ok()?;
+            if v > mx {
+                mx = v;
+            }
+        }
+    }
+    let mut grad = Mat::zeros(h, w, CV_8UC1).ok()?.to_mat().ok()?;
+    for y in 0..h {
+        for x in 0..w {
+            *grad.at_2d_mut::<u8>(y, x).ok()? =
+                ((*dist.at_2d::<f32>(y, x).ok()? / mx) * 255.0) as u8;
+        }
+    }
+    let mut dil = Mat::default();
+    imgproc::dilate(
+        &bin,
+        &mut dil,
+        &Mat::ones(5, 5, CV_8UC1).ok()?.to_mat().ok()?,
+        opencv::core::Point::new(-1, -1),
+        2,
+        opencv::core::BORDER_CONSTANT,
+        opencv::core::Scalar::all(0.0),
+    )
+    .ok()?;
+    // Markers: 1 = sure background, 2+k = block k's lettering box.
+    let mut markers = Mat::zeros(h, w, opencv::core::CV_32S).ok()?.to_mat().ok()?;
+    let mut seeded = 0usize;
+    for (k, &(x1, y1, x2, y2)) in boxes.iter().enumerate() {
+        let x1 = x1.max(0).min(w - 1);
+        let y1 = y1.max(0).min(h - 1);
+        let x2 = x2.max(0).min(w - 1);
+        let y2 = y2.max(0).min(h - 1);
+        let mut hits = 0usize;
+        for y in y1..=y2 {
+            for x in x1..=x2 {
+                if *bin.at_2d::<u8>(y, x).ok()? > 0 {
+                    let m = markers.at_2d_mut::<i32>(y, x).ok()?;
+                    if *m == 0 {
+                        *m = (k + 2) as i32;
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        if hits > 0 {
+            seeded += 1;
+        }
+    }
+    if seeded < 2 {
+        return None;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let m = markers.at_2d_mut::<i32>(y, x).ok()?;
+            if *m == 0 && *bin.at_2d::<u8>(y, x).ok()? == 0 && *dil.at_2d::<u8>(y, x).ok()? > 0 {
+                *m = 1;
+            }
+        }
+    }
+    let mut bgr = Mat::default();
+    imgproc::cvt_color(
+        &grad,
+        &mut bgr,
+        opencv::imgproc::COLOR_GRAY2BGR,
+        3,
+        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    )
+    .ok()?;
+    imgproc::watershed(&bgr, &mut markers).ok()?;
+    let mut out = Vec::new();
+    for k in 0..boxes.len() {
+        if let Some(poly) = component_contour(&markers, (k + 2) as i32) {
+            out.push((poly, k));
+        }
+    }
+    if out.len() < 2 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Fraction of a block's line boxes that must sit on the detector's
+/// onomatopoeia segmentation for the block to be sound-effect lettering.
+const IN_ONO: f64 = 0.3;
+
+/// Flag blocks whose line boxes lie over the detector's onomatopoeia
+/// segmentation, so the renderer can style-match their lettering. The mask
+/// holds the class-aware detector's `onomatopoeia` instance masks: ordinary
+/// balloon text has essentially none of its line box covered, while SFX
+/// glyphs cover a large share of their own line boxes.
+pub fn mark_onomatopoeia(blocks: &mut [TextBlock], ono_mask: Option<&Mask>) {
+    let Some(mask) = ono_mask else { return };
+    let (w, h) = (mask.width as i32, mask.height as i32);
+    if w <= 0 || h <= 0 || mask.data.len() < (w as usize) * (h as usize) {
+        return;
+    }
+    let on_ono = |x: i32, y: i32| mask.data[(y * w + x) as usize] != 0;
+    let mut marked = 0usize;
+    for b in blocks.iter_mut() {
+        let (mut hit, mut total) = (0u64, 0u64);
+        for quad in &b.lines {
+            let xs: Vec<i32> = quad.iter().map(|p| p.x as i32).collect();
+            let ys: Vec<i32> = quad.iter().map(|p| p.y as i32).collect();
+            let (x1, x2) = (xs.iter().min().copied().unwrap_or(0), xs.iter().max().copied().unwrap_or(0));
+            let (y1, y2) = (ys.iter().min().copied().unwrap_or(0), ys.iter().max().copied().unwrap_or(0));
+            let (x1, y1) = (x1.clamp(0, w - 1), y1.clamp(0, h - 1));
+            let (x2, y2) = (x2.clamp(0, w - 1), y2.clamp(0, h - 1));
+            if x2 <= x1 || y2 <= y1 {
+                continue;
+            }
+            for y in y1..=y2 {
+                for x in x1..=x2 {
+                    total += 1;
+                    if on_ono(x, y) {
+                        hit += 1;
+                    }
+                }
+            }
+        }
+        if total > 0 && (hit as f64) >= IN_ONO * (total as f64) {
+            b.onomatopoeia = true;
+            marked += 1;
+        }
+    }
+    if marked > 0 {
+        info!("bubbles: {marked} block(s) flagged onomatopoeia by layout mask");
+    }
 }
 
 fn mat_from_mask(mask: &Mask, w: i32, h: i32) -> anyhow::Result<Mat> {

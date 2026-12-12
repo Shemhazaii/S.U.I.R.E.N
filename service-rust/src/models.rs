@@ -104,6 +104,22 @@ fn baked_catalog() -> Vec<ModelDef> {
             23_068_240_u64,
             Some("c5965aca4e5ffa8269051dca1fc30e379d2bded46e0a55366e299ade47086cfc"),
         ),
+        (
+            "engine-fontstyle-onnx",
+            "Engine · gaya lettering SFX (classifier)",
+            "font-style/yuzumarker-font-detection.onnx",
+            "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/font-style-assets/yuzumarker-font-detection.onnx",
+            144_454_137_u64,
+            Some("7789dd0c7a7477119b55aec7cd3df9cdd3e72059817a6dca40d7f3e0f6314830"),
+        ),
+        (
+            "engine-fontstyle-kernels",
+            "Engine · label gaya lettering SFX",
+            "font-style/kernels.json",
+            "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/font-style-assets/kernels.json",
+            64_414_u64,
+            Some("5f2659670fd7151ad7767d9165076313ea87a68cdd7bb0662a748eb076cc7f3a"),
+        ),
     ]
     .into_iter()
     .map(
@@ -191,6 +207,71 @@ fn locate(storage: &Storage, filename: &str) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- handlers
 
+/// Rough runtime footprint per model kind, in MB, on top of the weights file.
+/// GGUF numbers are grounded in observed runs (Hy-MT3 7B Q4: ~5.3 GB VRAM
+/// resident incl. KV + buffers at n_ctx 4096); ONNX extras reflect the CUDA
+/// graph + activation overhead measured on the 8 GB pipeline.
+fn footprint(id: &str, filename: &str, bytes: u64) -> (u64, u64, bool) {
+    let mb = bytes / 1_048_576;
+    if filename.ends_with(".gguf") {
+        // weights offload to the GPU; host keeps mmap page-cache + loader
+        (280, mb + 420, true)
+    } else {
+        let extra: u64 = match id {
+            "engine-dbnet" => 380,
+            "engine-mocr-enc" => 420,
+            "engine-mocr-dec" => 140,
+            "engine-lama-aot" => 1250,
+            "engine-fontstyle-onnx" => 250,
+            _ => 150,
+        };
+        (mb / 4 + 60, mb + extra, false)
+    }
+}
+
+#[laravel::routing::debug_handler]
+pub async fn system_stats() -> laravel::Result<Response> {
+    // host memory
+    let (mut mem_total, mut mem_avail) = (0u64, 0u64);
+    if let Ok(raw) = tokio::fs::read_to_string("/proc/meminfo").await {
+        for line in raw.lines() {
+            let mut it = line.split_whitespace();
+            let (key, val) = (it.next().unwrap_or(""), it.next().unwrap_or("0"));
+            let kb: u64 = val.parse().unwrap_or(0);
+            match key {
+                "MemTotal:" => mem_total = kb / 1024,
+                "MemAvailable:" => mem_avail = kb / 1024,
+                _ => {}
+            }
+        }
+    }
+    // GPU memory via nvidia-smi (absent GPU -> null, UI hides the VRAM bar)
+    let mut gpus: Vec<Value> = vec![];
+    if let Ok(out) = tokio::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                if parts.len() == 3 {
+                    gpus.push(json!({
+                        "name": parts[0],
+                        "totalMb": parts[1].parse::<u64>().unwrap_or(0),
+                        "freeMb": parts[2].parse::<u64>().unwrap_or(0),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(ok_json(json!({
+        "success": true,
+        "ram": { "totalMb": mem_total, "freeMb": mem_avail },
+        "gpus": gpus,
+    })))
+}
+
 #[laravel::routing::debug_handler]
 pub async fn list_models(storage: Inject<Storage>) -> laravel::Result<Response> {
     let states = downloads()
@@ -208,6 +289,8 @@ pub async fn list_models(storage: Inject<Storage>) -> laravel::Result<Response> 
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
+            let (est_ram, est_vram, is_llama) =
+                footprint(&def.id, &def.filename, if bytes > 0 { bytes } else { def.approx_bytes });
             json!({
                 "id": def.id,
                 "label": def.label,
@@ -216,6 +299,9 @@ pub async fn list_models(storage: Inject<Storage>) -> laravel::Result<Response> 
                 "approxBytes": def.approx_bytes,
                 "present": present,
                 "bytesOnDisk": bytes,
+                "estRamMb": est_ram,
+                "estVramMb": est_vram,
+                "isLlama": is_llama,
                 "download": states.get(&def.id),
             })
         })

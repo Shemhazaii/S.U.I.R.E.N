@@ -179,6 +179,11 @@ pub struct TextBlock {
     /// 0 = no shear. Pairs with `angle` (rotation).
     #[serde(default)]
     pub skew_x: Option<f32>,
+
+    /// True when this block sits over the layout detector's onomatopoeia
+    /// segmentation: its re-typeset lettering gets a style-matched face.
+    #[serde(default)]
+    pub onomatopoeia: bool,
     prob: f64,
     pub fg_color: Option<(u8, u8, u8)>,
     pub bg_color: Option<(u8, u8, u8)>,
@@ -221,6 +226,7 @@ impl TextBlock {
             fixed_size: None,
             angle: 0.0,
             skew_x: None,
+            onomatopoeia: false,
             prob: score,
             fg_color: None,
             bg_color: None,
@@ -376,6 +382,7 @@ impl TextBlock {
                 fixed_size: None,
                 angle,
                 skew_x: None,
+                onomatopoeia: false,
                 prob,
                 skip_translate,
                 fg_color,
@@ -519,6 +526,7 @@ impl TextBlock {
             fixed_size: None,
             angle,
             skew_x: None,
+            onomatopoeia: false,
             prob,
             fg_color,
             bg_color,
@@ -1072,6 +1080,7 @@ mod tests {
             fixed_size: None,
             angle: 0.0,
             skew_x: None,
+            onomatopoeia: false,
             prob: 1.0,
             fg_color: None,
             bg_color: None,

@@ -12,6 +12,7 @@ members = [
     "crates/mask-refinement",
     "crates/modules/detector/*",
     "crates/modules/inpainter/*",
+    "crates/modules/font-style",
     "crates/modules/ocr/*",
     "crates/modules/renderer/*",
     "crates/modules/upscaler/*",
@@ -74,6 +75,7 @@ koharu-diffusion = { path = "crates/koharu-diffusion" }
 koharu-diffusion-sys = { path = "crates/koharu-diffusion-sys" }
 libloading = "0.9.0"
 manga-ocr = { path = "crates/modules/ocr/manga-ocr" }
+font-style = { path = "crates/modules/font-style" }
 mask-refinement = { path = "crates/mask-refinement" }
 export = { path = "crates/modules/renderer/export" }
 png = { path = "crates/modules/renderer/png" }

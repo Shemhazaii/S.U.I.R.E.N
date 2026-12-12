@@ -32,6 +32,11 @@ pub struct DetectorSettings {
     /// candidates. Gated to zero-area pages, so normal pages pay nothing.
     #[serde(default = "sfx_pass_default")]
     pub sfx_pass: bool,
+    /// SFX style-match: onomatopoeia-flagged blocks get their lettering
+    /// re-typeset in a bundled face chosen by the font-style classifier.
+    /// false = they follow the global font like every other block.
+    #[serde(default = "sfx_style_default")]
+    pub sfx_style: bool,
     /// Koharu-style review gate: detected areas whose detector confidence
     /// sits BELOW this value are not masked/OCR'd/translated — the original
     /// art survives and the area is emitted as a placeholder TextBlock
@@ -43,5 +48,9 @@ pub struct DetectorSettings {
 }
 
 fn sfx_pass_default() -> bool {
+    true
+}
+
+fn sfx_style_default() -> bool {
     true
 }

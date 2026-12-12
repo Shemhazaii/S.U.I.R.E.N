@@ -16,6 +16,7 @@ pub fn routes(route: &mut Router) {
 
         // offline model catalog + resumable downloads
         route.get("/v1/models", models::list_models);
+        route.get("/v1/system/stats", models::system_stats);
         route.post("/v1/models/{id}/download", models::download_model);
         route.get("/v1/models/{id}/download", models::model_download_status);
 

@@ -150,6 +150,10 @@ impl Detector for RfDetrDetector {
         let (mh, mw) = (masks.shape()[1], masks.shape()[2]); // 288 at res=1152
         let mut acc = Array2::<u8>::zeros((mh, mw));
         let mut bubble_acc = Array2::<u8>::zeros((mh, mw));
+        // Per-query bubble masks kept separately: touching/overlapping
+        // balloons must stay separate objects downstream.
+        let mut bubble_insts: Vec<Array2<u8>> = Vec::new();
+        let mut ono_acc = Array2::<u8>::zeros((mh, mw));
         for i in 0..dets.shape()[0] {
             let l = labels.slice(s![i, ..]);
             // classes: 0 text, 1 onomatopoeia, 2 bubble, 3 panel; keep 0/1 as
@@ -160,13 +164,16 @@ impl Detector for RfDetrDetector {
             let s_ono = sigmoid(l[1]);
             if sigmoid(l[2]) > TH_BUBBLE {
                 let bm = masks.index_axis(ndarray::Axis(0), i);
+                let mut inst = Array2::<u8>::zeros((mh, mw));
                 for (y, row) in bm.rows().into_iter().enumerate() {
                     for (x, v) in row.iter().enumerate() {
                         if sigmoid(*v) > 0.5 {
                             bubble_acc[(y, x)] = 255;
+                            inst[(y, x)] = 255;
                         }
                     }
                 }
+                bubble_insts.push(inst);
             }
             let (cls, score) = if opts.onomatopoeia && s_ono > s_text {
                 (1usize, s_ono)
@@ -199,8 +206,31 @@ impl Detector for RfDetrDetector {
                     }
                 }
             }
+            if cls == 1 {
+                // The onomatopoeia mask marks whole lettering regions rather
+                // than glyph strokes: at mask resolution the strokes are
+                // barely a pixel wide, so per-block pixel coverage would never
+                // trigger. A filled box is what "this block is SFX" means.
+                let (bx1, by1) = (
+                    (x1 as f64 * mw as f64 / im_w as f64) as usize,
+                    (y1 as f64 * mh as f64 / im_h as f64) as usize,
+                );
+                let (bx2, by2) = (
+                    ((x2 as f64 * mw as f64 / im_w as f64) as usize).min(mw - 1),
+                    ((y2 as f64 * mh as f64 / im_h as f64) as usize).min(mh - 1),
+                );
+                for y in by1..=by2 {
+                    for x in bx1..=bx2 {
+                        ono_acc[(y, x)] = 255;
+                    }
+                }
+            }
         }
-        info!("rfdetr: {} text/onomatopoeia regions detected", quads.len());
+        info!(
+            "rfdetr: {} text/onomatopoeia regions detected, {} bubble instances",
+            quads.len(),
+            bubble_insts.len()
+        );
 
         let mask = img_processor.resize_mask(
             Mask::from(acc).view(),
@@ -214,10 +244,27 @@ impl Detector for RfDetrDetector {
             im_h as usize,
             Interpolation::Nearest,
         )?;
+        let onomatopoeia = img_processor.resize_mask(
+            Mask::from(ono_acc).view(),
+            im_w as usize,
+            im_h as usize,
+            Interpolation::Nearest,
+        )?;
+        let mut bubble_instances = Vec::with_capacity(bubble_insts.len());
+        for inst in bubble_insts {
+            bubble_instances.push(img_processor.resize_mask(
+                Mask::from(inst).view(),
+                im_w as usize,
+                im_h as usize,
+                Interpolation::Nearest,
+            )?);
+        }
         Ok(Detection {
             textlines: quads,
             mask,
             bubbles: Some(bubbles),
+            onomatopoeia: Some(onomatopoeia),
+            bubble_instances,
         })
     }
 }

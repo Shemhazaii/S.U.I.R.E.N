@@ -53,6 +53,14 @@ pub struct Detection {
     pub textlines: Vec<Quadrilateral>,
     pub mask: Mask,
     pub bubbles: Option<Mask>,
+    /// Whole-image segmentation of the detector's `onomatopoeia` class, when
+    /// the detector is class-aware. Blocks over it get style-matched lettering.
+    pub onomatopoeia: Option<Mask>,
+    /// Per-bubble instance masks (class-aware detectors only). When present,
+    /// balloon outlines come from these instead of connected components of
+    /// the unioned `bubbles` mask, so touching/overlapping balloons stay
+    /// separate objects.
+    pub bubble_instances: Vec<Mask>,
 }
 
 impl Detection {
@@ -61,6 +69,8 @@ impl Detection {
             textlines,
             mask,
             bubbles: None,
+            onomatopoeia: None,
+            bubble_instances: Vec::new(),
         }
     }
 }
@@ -102,6 +112,8 @@ pub trait Detector: Model {
         let mut textlines = det.textlines;
         let mut mask = det.mask;
         let mut bubbles = det.bubbles;
+        let mut onomatopoeia = det.onomatopoeia;
+        let mut bubble_instances = det.bubble_instances;
 
         if pp_opt.auto_rotate {
             let rerun = if !textlines.is_empty() {
@@ -128,12 +140,22 @@ pub trait Detector: Model {
 
             mask = img_processor.remove_border_mask(mask, w, h);
             bubbles = bubbles.map(|b| img_processor.remove_border_mask(b, w, h));
+            onomatopoeia = onomatopoeia.map(|b| img_processor.remove_border_mask(b, w, h));
+            bubble_instances = bubble_instances
+                .into_iter()
+                .map(|b| img_processor.remove_border_mask(b, w, h))
+                .collect();
         }
 
         if pp_opt.rotate {
             debug!("Rotating mask and textlines");
             mask = img_processor.rotate_left_mask(mask);
             bubbles = bubbles.map(|b| img_processor.rotate_left_mask(b));
+            onomatopoeia = onomatopoeia.map(|b| img_processor.rotate_left_mask(b));
+            bubble_instances = bubble_instances
+                .into_iter()
+                .map(|b| img_processor.rotate_left_mask(b))
+                .collect();
             textlines = textlines
                 .into_iter()
                 .map(|v| {
@@ -156,6 +178,8 @@ pub trait Detector: Model {
             textlines,
             mask,
             bubbles,
+            onomatopoeia,
+            bubble_instances,
         })
     }
     async fn infer(

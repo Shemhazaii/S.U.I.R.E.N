@@ -180,6 +180,8 @@ pub struct BatchForm {
     pub onomatopoeia: Option<String>,
     /// Onomatopoeia acceptance bar (0..1); empty = detector built-in default.
     pub onomatopoeiaThreshold: Option<String>,
+    /// SFX style-match: "0" = onomatope ikut font global; else engine default.
+    pub sfxStyle: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -202,6 +204,8 @@ pub struct SingleForm {
     pub reviewBelow: Option<String>,
     pub onomatopoeia: Option<String>,
     pub onomatopoeiaThreshold: Option<String>,
+    /// SFX style-match: "0" = onomatope ikut font global; else engine default.
+    pub sfxStyle: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -359,6 +363,7 @@ pub async fn submit_single(
         review_below: review_gate_choice(form.reviewBelow),
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
+        sfx_style: onomatopoeia_choice(form.sfxStyle),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -419,6 +424,9 @@ pub async fn submit_single(
     }
     if let Some(t) = job.onomatopoeia_threshold {
         cmd["onomatopoeia_threshold"] = json!(t);
+    }
+    if let Some(s) = job.sfx_style {
+        cmd["sfx_style"] = json!(s);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
@@ -579,6 +587,7 @@ pub async fn submit_batch(
         review_below: review_gate_choice(form.reviewBelow),
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
+        sfx_style: onomatopoeia_choice(form.sfxStyle),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -634,6 +643,9 @@ pub async fn submit_batch(
     }
     if let Some(t) = job.onomatopoeia_threshold {
         cmd["onomatopoeia_threshold"] = json!(t);
+    }
+    if let Some(s) = job.sfx_style {
+        cmd["sfx_style"] = json!(s);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);
@@ -1280,6 +1292,9 @@ pub async fn retry_page(
     }
     if let Some(t) = job.onomatopoeia_threshold {
         cmd["onomatopoeia_threshold"] = json!(t);
+    }
+    if let Some(s) = job.sfx_style {
+        cmd["sfx_style"] = json!(s);
     }
     if let Some(p) = &job.inject_prompt {
         cmd["inject_prompt"] = json!(p);

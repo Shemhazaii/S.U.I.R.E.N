@@ -4,6 +4,7 @@ mod dict;
 mod inpainter;
 mod mask_refinement;
 mod ocr;
+mod sfx_style;
 mod textline_merge;
 mod tiered_fill;
 mod translator;
@@ -47,6 +48,8 @@ impl Models {
         let areas = det.textlines;
         let mut mask = det.mask;
         let bubble_mask = det.bubbles;
+        let bubble_instances = det.bubble_instances;
+        let ono_mask = det.onomatopoeia;
         if let Some(debug_path) = &debug_path {
             save_mask(&mask, &debug_path.join("1_mask_raw.png"))?;
             save_json(&areas, &debug_path.join("1_quadrilateral.json"))?;
@@ -163,7 +166,32 @@ impl Models {
         // (RF-DETR `bubble` class), outline each block with that segmentation
         // rather than the renderer's enclosed-light-region heuristic, which
         // leaks onto white body/bed art on busy pages.
-        bubbles::assign_detected_bubbles(&mut textblocks, bubble_mask.as_ref());
+        bubbles::assign_detected_bubbles(
+            &mut textblocks,
+            bubble_mask.as_ref(),
+            &bubble_instances,
+        );
+
+        // Blocks sitting on the layout detector's onomatopoeia segmentation:
+        // flag them so the renderer letters their translation in a face
+        // matching the original sound-effect style (YuzuMarker style read).
+        bubbles::mark_onomatopoeia(&mut textblocks, ono_mask.as_ref());
+
+        // Flagged SFX blocks: read the original lettering style from the scan
+        // and letter the translation in the matching bundled face.
+        if config.detector.sfx_style {
+            let root = std::env::var("ENGINE_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            // Same convention as the detector/OCR models (<root>/models);
+            // <root>/files/models kept as fallback for older dev trees.
+            let model_dir = ["models/font-style", "files/models/font-style"]
+                .iter()
+                .map(|p| root.join(p))
+                .find(|d| d.is_dir())
+                .unwrap_or_else(|| root.join("models/font-style"));
+            sfx_style::match_sfx_style(&upscaled_img, &mut textblocks, &model_dir);
+        }
 
         // RF-DETR's mask is an instance segmentation that already hugs the
         // glyphs; FitText's re-fit (built for polygon detectors like DBNet)
@@ -171,17 +199,17 @@ impl Models {
         // screentone and bubble borders into the repaint window — the model
         // fills that band soft and the page reads as blurry patches. Use the
         // mask as-is with a fixed 3px grow (Koharu's policy) instead.
-        let mask_ref_cfg = if matches!(config.detector.detector, crate::settings::Detector::RfDetr)
-            && config.mask_refinement.method == ::mask_refinement::Method::FitText
-        {
-            info!("Mask refinement: RfDetr glyph mask detected, switching FitText -> Raw (7px grow)");
+        let rfdetr_wide = matches!(config.detector.detector, crate::settings::Detector::RfDetr)
+            && config.mask_refinement.method == ::mask_refinement::Method::FitText;
+        let mask_ref_cfg = if rfdetr_wide {
+            info!("Mask refinement: RfDetr glyph mask detected, switching FitText -> Raw (11px grow inside balloons, 5px outside)");
             crate::settings::MaskRefinementSettings {
                 method: ::mask_refinement::Method::Raw,
                 // The RfDetr mask head is a fixed 288px grid upsampled to page
                 // size: stair-stepped and ~2-4px short of the stroke edges on
                 // brush SFX. Grow wider than Koharu's 3px (their masks come
                 // from a 1920px input) so windowed LaMa gets the whole glyph.
-                kernel_size: 7,
+                kernel_size: 11,
                 ..config.mask_refinement.clone()
             }
         } else {
@@ -195,6 +223,34 @@ impl Models {
             &mask_ref_cfg,
             &ip,
         )?;
+
+        // The wide grow cleans glyph halos on white balloons but, left
+        // unbounded, it erodes bubble outlines and nearby coat/hair line
+        // art. Clip it to the balloon interiors and fall back to a tight
+        // grow for everything outside (SFX, text over backgrounds).
+        if rfdetr_wide {
+            if let Some(bm) = &bubble_mask {
+                let tight_cfg = crate::settings::MaskRefinementSettings {
+                    method: ::mask_refinement::Method::Raw,
+                    kernel_size: 5,
+                    ..config.mask_refinement.clone()
+                };
+                let tight =
+                    Models::run_mask_refinement(&upscaled_img, &mask, &textblocks, &tight_cfg, &ip)?;
+                if bm.width == mask_refined.width && bm.height == mask_refined.height {
+                    for (cell, (t, b)) in mask_refined
+                        .data
+                        .iter_mut()
+                        .zip(tight.data.iter().zip(bm.data.iter()))
+                    {
+                        if *b <= 127 {
+                            *cell = *t;
+                        }
+                    }
+                    info!("Mask refinement: wide grow clipped to balloon interiors");
+                }
+            }
+        }
 
         // mask refinement reshapes masks around block lines — punch gated
         // quads out of both generations so the inpainter never sees them

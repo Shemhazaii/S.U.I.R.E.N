@@ -1,0 +1,13 @@
+[package]
+name = "font-style"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+ort.workspace = true
+ndarray.workspace = true
+base-util = { workspace = true, features = ["onnx"] }
+opencv = { workspace = true, features = ["imgproc"] }
+serde_json.workspace = true

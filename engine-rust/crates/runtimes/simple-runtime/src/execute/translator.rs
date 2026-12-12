@@ -5,7 +5,7 @@ use log::{info, warn};
 use textline_merge::TextBlock;
 
 use crate::{
-    settings::{Target, Translation, TranslatorSettings},
+    settings::{Target, Translation, TranslatorSettings, Translator},
     setup::Models,
 };
 
@@ -190,12 +190,28 @@ impl Models {
         } else {
             Vec::new()
         };
-        let translator = self
-            .get_translator_opt(translator_info.translator)
-            .ok_or_else(|| anyhow::anyhow!(
-                "Translator {:?} not available (engine offline or env not set)",
-                translator_info.translator
-            ))?;
+        let translator = {
+            let requested = translator_info.translator;
+            // Desktop "translate in-engine" mode never starts the :8180
+            // sidecar, yet the form may still request CustomOpenAi. Honor
+            // the request when it is alive; substitute only when it is dead
+            // and the in-engine LocalLlama actually loaded.
+            let effective = if requested == Translator::CustomOpenAi
+                && self.get_translator_opt(requested).is_none()
+                && self.get_translator_opt(Translator::LocalLlama).is_some()
+            {
+                warn!("CustomOpenAi unavailable — falling back to in-engine local_llama");
+                Translator::LocalLlama
+            } else {
+                requested
+            };
+            self.get_translator_opt(effective).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Translator {:?} not available (engine offline or env not set)",
+                    requested
+                )
+            })?
+        };
         // Prompt-capable translators (CustomOpenAi) pick up the earlier
         // pages as a terminology reference; others ignore the slot. Always
         // set (even empty) so a stale page's context never leaks into a page

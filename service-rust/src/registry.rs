@@ -63,6 +63,10 @@ pub struct JobView {
     /// Onomatopoeia acceptance bar; None = detector built-in default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onomatopoeia_threshold: Option<f64>,
+    /// SFX style-match toggle (None = engine default on): false = onomatope
+    /// ikut font global. Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfx_style: Option<bool>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

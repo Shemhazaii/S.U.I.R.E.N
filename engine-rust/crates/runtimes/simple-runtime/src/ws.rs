@@ -858,7 +858,13 @@ async fn apply_custom_openai(models: &mut Models, cmd: &Value) -> Result<(), Str
     if !explicit && models.has_translator(Translator::CustomOpenAi) {
         return Ok(());
     }
-    match models.set_custom_openai(base, key, model).await {
+    // In-engine translator mode: the :8180 sidecar is intentionally absent,
+    // and run_translator_item substitutes the loaded local_llama at fetch
+    // time. Don't burn the retry budget on an endpoint that never exists.
+    if !explicit && models.has_translator(Translator::LocalLlama) {
+        return Ok(());
+    }
+    match retry_custom_openai(models, base, key, model).await {
         Ok(()) => {
             info!("custom_openai translator (re)initialised");
             Ok(())
@@ -875,6 +881,35 @@ async fn apply_custom_openai(models: &mut Models, cmd: &Value) -> Result<(), Str
             }
         }
     }
+}
+
+/// llama-server may still be loading its GGUF when a job is submitted
+/// (seconds-to-a-minute after launch, and the settings toggles restart it
+/// in-place). The /v1/models probe answers 503/refused during that window,
+/// so one failed init means nothing — poll until the endpoint warms up.
+async fn retry_custom_openai(
+    models: &mut Models,
+    base: Option<String>,
+    key: Option<String>,
+    model: Option<String>,
+) -> Result<(), anyhow::Error> {
+    let mut last = anyhow::anyhow!("custom_openai init never attempted");
+    for attempt in 0..10u32 {
+        match models
+            .set_custom_openai(base.clone(), key.clone(), model.clone())
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt == 0 {
+                    info!("translator endpoint not ready yet: {e}; waiting for llama-server");
+                }
+                last = e;
+                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// A running job pins its backend, so health/translator_status is truthful
@@ -984,6 +1019,8 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             // follows the onomatopoeia toggle, explicit "sfx_pass" still wins
             "sfx_pass": cmd.get("sfx_pass").and_then(|v| v.as_bool())
                 .unwrap_or_else(|| cmd.get("onomatopoeia").and_then(|v| v.as_bool()).unwrap_or(true)),
+            // font-style match for flagged SFX blocks; false = global font
+            "sfx_style": cmd.get("sfx_style").and_then(|v| v.as_bool()).unwrap_or(true),
             // Koharu-style review gate: detected areas scoring below this
             // stay un-inpainted as manual-edit stubs; 0 = disabled
             "review_below": cmd.get("review_below").and_then(|v| v.as_f64()).unwrap_or(0.0)
@@ -1503,6 +1540,14 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
 pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     info!("suiren ws engine listening on :{port} (root={})", root().display());
+    // In-engine translator (local_llama): there is no HTTP endpoint to
+    // probe, so seed the active backend from what actually loaded into
+    // Models — otherwise the translator chip stays red until the first
+    // job happens to mark it active.
+    if models.has_translator(Translator::LocalLlama) {
+        mark_backend_active("local_llama");
+        info!("boot translator seed: local_llama loaded in-engine");
+    }
     // The default translation route (Suiren) wraps the OpenAI-compatible
     // backend; probe it at boot so the dashboard translator chip is honest.
     {
