@@ -174,6 +174,11 @@ pub struct TextBlock {
     #[serde(default)]
     pub fixed_size: Option<f32>,
     pub angle: f64,
+    /// Editor transform: horizontal shear in degrees applied to the rendered
+    /// text patch (the cheap "morph" for slanted/impact lettering). None or
+    /// 0 = no shear. Pairs with `angle` (rotation).
+    #[serde(default)]
+    pub skew_x: Option<f32>,
     prob: f64,
     pub fg_color: Option<(u8, u8, u8)>,
     pub bg_color: Option<(u8, u8, u8)>,
@@ -215,6 +220,7 @@ impl TextBlock {
             font_size: 0,
             fixed_size: None,
             angle: 0.0,
+            skew_x: None,
             prob: score,
             fg_color: None,
             bg_color: None,
@@ -369,6 +375,7 @@ impl TextBlock {
                 font_size,
                 fixed_size: None,
                 angle,
+                skew_x: None,
                 prob,
                 skip_translate,
                 fg_color,
@@ -511,6 +518,7 @@ impl TextBlock {
             font_size,
             fixed_size: None,
             angle,
+            skew_x: None,
             prob,
             fg_color,
             bg_color,
@@ -1063,6 +1071,7 @@ mod tests {
             font_size: 15,
             fixed_size: None,
             angle: 0.0,
+            skew_x: None,
             prob: 1.0,
             fg_color: None,
             bg_color: None,

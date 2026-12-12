@@ -12,7 +12,7 @@ use interface_image::{DimType, Mask, RawImage};
 mod balance;
 use balance::{Tok, TokKind};
 use opencv::{
-    core::{Mat, MatTraitConst, Point, Size, BORDER_CONSTANT},
+    core::{Mat, MatTraitConst, Point, Scalar, Size, BORDER_CONSTANT},
     imgproc::{self, dilate, morphology_default_border_value},
 };
 use ordered_float::OrderedFloat;
@@ -299,6 +299,34 @@ impl PngRenderer {
             );
             let text_img = self.render_block(render_block);
 
+            // lettering that leans in the scan (SFX, angled captions) should
+            // lean the same way after re-typesetting: rotate (+ optional
+            // editor skew) the finished patch around its center, then shrink
+            // it back into the box when the transform pushes it past the
+            // region bounds.
+            let skew = block.skew_x.unwrap_or(0.0);
+            let text_img = if block.angle.abs() > 0.5 || skew.abs() > 0.5 {
+                let t = transform_patch(&text_img, block.angle, skew);
+                log::debug!(
+                    "png: rotated patch {}x{} -> {}x{} (angle {:.0}, skew {skew:.0})",
+                    text_img.width, text_img.height, t.width, t.height, block.angle
+                );
+                t
+            } else {
+                text_img
+            };
+            let text_img = if (text_img.width as f64) > bw.max(1.0) * 1.35
+                || (text_img.height as f64) > bh.max(1.0) * 1.35
+            {
+                shrink_patch(
+                    &text_img,
+                    (bw.max(1.0) * 1.35) as u32,
+                    (bh.max(1.0) * 1.35) as u32,
+                )
+            } else {
+                text_img
+            };
+
             // guard: text patch must fit inside the image; u16 subtraction below
             // would underflow when the patch is wider/taller than the image
             if text_img.width > img.width || text_img.height > img.height {
@@ -322,6 +350,142 @@ impl PngRenderer {
                 .push((x, y, text_img.width, text_img.height));
         }
         img
+    }
+}
+
+/// Zero-copy view of a CV_8U Mat's bytes (same approach as
+/// `base_util::opencv_utils::as_slice`, kept local to avoid the dep).
+fn mat_bytes(mat: &mut Mat) -> &[u8] {
+    let len = mat.total() * mat.channels() as usize;
+    if !mat.is_continuous() {
+        // clone-on-write: make a contiguous copy we cannot return safely,
+        // so bail with an empty view instead
+        return &[];
+    }
+    let ptr = mat.data();
+    if ptr.is_null() {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+/// Rotate (screen-clockwise degrees) + horizontal-shear an RGBA text patch
+/// around its center, returning a new RGBA patch big enough to hold the
+/// result. Mirrors the detector's angle convention (atan(dy/dx) over y-down
+/// screen coords) so re-typeset SFX lean the way the original art does.
+fn transform_patch(img: &RawImage, angle_deg: f64, skew_deg: f32) -> RawImage {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let fallback = || RawImage {
+        width: img.width,
+        height: img.height,
+        data: img.data.clone(),
+        channels: img.channels,
+    };
+    if w <= 0 || h <= 0 || img.channels != 4 {
+        return fallback();
+    }
+    let flat = match Mat::from_slice(&img.data) {
+        Ok(m) => m,
+        Err(_) => return fallback(),
+    };
+    let src = match flat.reshape(4, h) {
+        Ok(m) => m,
+        Err(_) => return fallback(),
+    };
+    let th = angle_deg.to_radians();
+    let sh = (skew_deg as f64).to_radians().tan();
+    let (cc, cs) = (th.cos(), th.sin());
+    // y-down screen coords: [cc -cs; cs cc] is visually clockwise; shear is
+    // applied first (letters slant), rotation second, both about the center
+    let (m00, m01) = (cc, cc * sh - cs);
+    let (m10, m11) = (cs, cc);
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    let nw = (m00.abs() * w as f64 + m01.abs() * h as f64).ceil().max(1.0) as i32;
+    let nh = (m10.abs() * w as f64 + m11.abs() * h as f64).ceil().max(1.0) as i32;
+    let c0 = cx - m00 * cx - m01 * cy + (nw - w) as f64 / 2.0;
+    let c1 = cy - m10 * cx - m11 * cy + (nh - h) as f64 / 2.0;
+    let mvals = [m00, m01, c0, m10, m11, c1];
+    let flat_m = match Mat::from_slice(&mvals) {
+        Ok(m) => m,
+        Err(_) => return fallback(),
+    };
+    let m = match flat_m.reshape(1, 2) {
+        Ok(m) => m,
+        Err(_) => return fallback(),
+    };
+    let mut dst = Mat::default();
+    if let Err(e) = imgproc::warp_affine(
+        &src,
+        &mut dst,
+        &m,
+        Size::new(nw, nh),
+        imgproc::INTER_LINEAR,
+        BORDER_CONSTANT,
+        Scalar::all(0.0),
+        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
+    ) {
+        log::warn!("png: warp_affine failed ({e}), drawing unrotated");
+        return fallback();
+    }
+    let data = mat_bytes(&mut dst).to_vec();
+    if data.len() < (nw * nh * 4) as usize {
+        log::warn!("png: rotated patch buffer too small, drawing unrotated");
+        return fallback();
+    }
+    RawImage {
+        width: nw as DimType,
+        height: nh as DimType,
+        data,
+        channels: 4,
+    }
+}
+
+/// Proportional downscale so a rotated patch still lands near its box.
+fn shrink_patch(img: &RawImage, max_w: u32, max_h: u32) -> RawImage {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    if w <= 0 || h <= 0 || img.channels != 4 {
+        return RawImage {
+            width: img.width,
+            height: img.height,
+            data: img.data.clone(),
+            channels: img.channels,
+        };
+    }
+    let scale = ((max_w as f64 / w as f64).min(max_h as f64 / h as f64)).min(1.0);
+    if scale >= 0.999 {
+        return RawImage {
+            width: img.width,
+            height: img.height,
+            data: img.data.clone(),
+            channels: img.channels,
+        };
+    }
+    let nw = (w as f64 * scale).round().max(1.0) as i32;
+    let nh = (h as f64 * scale).round().max(1.0) as i32;
+    let flat = match Mat::from_slice(&img.data) {
+        Ok(m) => m,
+        Err(_) => return RawImage { width: img.width, height: img.height, data: img.data.clone(), channels: img.channels },
+    };
+    let src = match flat.reshape(4, h) {
+        Ok(m) => m,
+        Err(_) => return RawImage { width: img.width, height: img.height, data: img.data.clone(), channels: img.channels },
+    };
+    let mut dst = Mat::default();
+    if imgproc::resize(&src, &mut dst, Size::new(nw, nh), 0.0, 0.0, imgproc::INTER_AREA).is_err() {
+        return RawImage { width: img.width, height: img.height, data: img.data.clone(), channels: img.channels };
+    }
+    let data = mat_bytes(&mut dst).to_vec();
+    if data.len() < (nw * nh * 4) as usize {
+        return RawImage { width: img.width, height: img.height, data: img.data.clone(), channels: img.channels };
+    }
+    RawImage {
+        width: nw as DimType,
+        height: nh as DimType,
+        data,
+        channels: 4,
     }
 }
 
@@ -1311,6 +1475,42 @@ mod tests {
     use env_logger::Env;
 
     use crate::{PngRenderer, RenderTextBlock, Text};
+
+    #[test]
+    fn transform_patch_rotates_and_shears() {
+        let (w, h) = (8u16, 4u16);
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        // solid red 4x2 square in the middle
+        for y in 1..3u16 {
+            for x in 2..6u16 {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                data[i] = 255;
+                data[i + 3] = 255;
+            }
+        }
+        let img = crate::RawImage { width: w, height: h, data, channels: 4 };
+        let out = super::transform_patch(&img, 90.0, 0.0);
+        // 90-degree rotation swaps the extents (plus shear padding at 0 deg)
+        assert!(
+            out.height > out.width,
+            "90deg should grow height: got {}x{}",
+            out.width,
+            out.height
+        );
+        let s = super::transform_patch(&img, 0.0, 45.0);
+        // +45 deg horizontal shear widens by tan(45)*h
+        assert!(
+            s.width >= w + h,
+            "45deg shear should widen: got {}x{}",
+            s.width,
+            s.height
+        );
+        // some red must survive the warp
+        assert!(
+            s.data.chunks(4).any(|px| px[0] > 128 && px[3] > 128),
+            "sheared patch lost all red pixels"
+        );
+    }
 
     #[test]
     fn render_test() {
