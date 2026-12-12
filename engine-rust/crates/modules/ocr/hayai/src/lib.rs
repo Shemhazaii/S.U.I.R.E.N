@@ -79,21 +79,23 @@ fn prefill_rope(rows: usize, cols: usize) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// classic tokenizers byte->unicode alphabet inverted to char->byte (ByteLevel decoder)
+/// GPT-2 alphabet: directly-printable bytes map to themselves; the 168 other
+/// bytes get code points 256, 257, ... in ascending order (byte 32 -> U+0120).
 fn byte_decoder() -> HashMap<char, u8> {
     let in_ranges = |n: u32| {
         (33..=126).contains(&n) || (161..=172).contains(&n) || (174..=255).contains(&n)
     };
     let mut map = HashMap::new();
-    let mut next = 0u32;
     for b in 0u32..256 {
         if in_ranges(b) {
             map.insert(char::from_u32(b).unwrap(), b as u8);
-        } else {
-            while in_ranges(next) {
-                next += 1;
-            }
-            map.insert(char::from_u32(next).unwrap(), b as u8);
-            next += 1;
+        }
+    }
+    let mut n = 0u32;
+    for b in 0u32..256 {
+        if !in_ranges(b) {
+            map.insert(char::from_u32(256 + n).unwrap(), b as u8);
+            n += 1;
         }
     }
     map
@@ -228,8 +230,8 @@ impl Model for HayaiOCR {
             "vis_a" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-1/vision_A16x16.onnx", hash: "d7fd4cf2a196921f6f4f3a8700515beb0e9e6d5ab6cb7ef9efe5f78ff2c9afd0" },
             "vis_b" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-1/vision_B8x32.onnx", hash: "f46586a1b58ae3c9ee3d55a802a94ab6c5c7c74bfe20f8b66d942ca603788eea" },
             "vis_c" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-1/vision_C32x8.onnx", hash: "035b2cd6a218ca4da626fe2a89586fbee4376afab9ccbde331c8aed196b0e9d8" },
-            "prefill" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-1/prefill.onnx", hash: "a3d82a9e649e987bbce5a044c17f715e20da6eb87bd0c1c595f5487c64de38e6" },
-            "step" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-1/step.onnx", hash: "2887102fb01a680bf48bb286ec8594b7073235b537415dd3e43e2e354a1ffb2f" },
+            "prefill" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-deq32/prefill.onnx", hash: "02b9f2592f96bed701ffde73ae06f504ef73dd662c3db4eb963a077bd329a691" },
+            "step" => ModelSource { url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/hayai-onnx-deq32/step.onnx", hash: "a23db920c38d5243f9df1e7538d69217996a3adc1b40e9577c6fff45dfce1bf1" },
             "tokenizer" => ModelSource { url: "https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/resolve/main/tokenizer.json", hash: "f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13" },
         }
     }
