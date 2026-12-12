@@ -14,10 +14,11 @@ export type Pipeline = {
   reviewGate: boolean;
   onomatopoeia: boolean;
   onomatopoeiaThreshold: string; // '' = detector built-in default
+  onomatopoeiaStyle: boolean; // true = SFX restyle w/ matched face, false = global font
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
-  translator: 'custom_openai',
+  translator: 'local_llama',
   ocr: 'auto',
   detector: 'auto',
   inpainter: 'lama',
@@ -27,6 +28,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   reviewGate: false,
   onomatopoeia: true,
   onomatopoeiaThreshold: '',
+  onomatopoeiaStyle: true,
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

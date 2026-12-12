@@ -36,16 +36,6 @@ export async function saveBinaryFile(url: string, suggestedName: string): Promis
   return true;
 }
 
-/** Translator inference device: true = llama-server runs CPU-only. */
-export async function getLlamaCpu(): Promise<boolean> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<boolean>('get_llama_mode');
-}
-
-export async function setLlamaCpu(cpu: boolean): Promise<void> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('set_llama_mode', { cpu });
-}
 
 /** Engine ONNX inference device: true = CUDA GPU for detect/OCR/inpaint. */
 export async function getEngineGpu(): Promise<boolean> {
@@ -56,17 +46,6 @@ export async function getEngineGpu(): Promise<boolean> {
 export async function setEngineGpu(gpu: boolean): Promise<void> {
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('set_engine_mode', { gpu });
-}
-
-/** Translator host: true = llama.cpp runs inside the engine, no sidecar. */
-export async function getEngineLlama(): Promise<boolean> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<boolean>('get_engine_llama');
-}
-
-export async function setEngineLlama(on: boolean): Promise<void> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('set_engine_llama', { on });
 }
 
 /** Fires when the native menu bar's File → Open… item (Linux: titlebar Ctrl+O) is clicked. */

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
@@ -387,8 +387,13 @@ export default function PageEditor({
     load();
   }, [load]);
 
-  // Ctrl/⌘+wheel zoom anchored at the cursor (native listener: React's
-  // onWheel is passive and cannot preventDefault browser zoom)
+  // Ctrl/⌘+wheel zoom anchored at the CURSOR on BOTH axes (native listener:
+  // React's onWheel is passive and cannot preventDefault browser zoom).
+  // The anchor (image-space point under the cursor) is stored and re-applied
+  // in a layout effect for ~250ms — NOT a one-shot rAF: padX/padY/viewSize
+  // re-commits (scrollbar appear/displace oscillation) shift the canvas AFTER
+  // the first commit, and a single rAF correction then drifts toward a corner.
+  const zoomAnchorRef = useRef<{ t0: number; ix: number; iy: number; x: number; y: number } | null>(null);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -398,20 +403,35 @@ export default function PageEditor({
       const cur = zoom || 1;
       const nz = clampZoom(cur * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
       if (nz === cur) return;
-      const rect = el.getBoundingClientRect();
-      const cx = e.clientX - rect.left; // viewport x inside container
-      const w0 = imgWrapRef.current?.clientWidth ?? 0;
-      // content x under the cursor (imgWrap is centered via mx-auto)
-      const contentX = el.scrollLeft + cx - (el.clientWidth - w0) / 2;
+      const wrap = imgWrapRef.current;
+      if (!wrap) { setZoom(nz); return; }
+      const wr = wrap.getBoundingClientRect();
+      // image-space point under the cursor (wrap spans exactly the image)
+      const ix = (e.clientX - wr.left) / cur;
+      const iy = (e.clientY - wr.top) / cur;
+      zoomAnchorRef.current = { t0: performance.now(), ix, iy, x: e.clientX, y: e.clientY };
       setZoom(nz);
-      requestAnimationFrame(() => {
-        const w1 = imgWrapRef.current?.clientWidth ?? w0 * (nz / cur);
-        el.scrollLeft = (contentX / cur) * nz - cx + (el.clientWidth - w1) / 2;
-      });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [zoom]);
+
+  useLayoutEffect(() => {
+    const a = zoomAnchorRef.current;
+    if (!a) return;
+    if (performance.now() - a.t0 > 250) {
+      zoomAnchorRef.current = null;
+      return;
+    }
+    const el = scrollRef.current;
+    const wrap = imgWrapRef.current;
+    if (!el || !wrap) return;
+    const wr = wrap.getBoundingClientRect();
+    const cur = zoom || 1;
+    // shift scroll so the anchored image point lands back under the cursor
+    el.scrollLeft += wr.left + a.ix * cur - a.x;
+    el.scrollTop += wr.top + a.iy * cur - a.y;
+  }, [zoom, viewSize, natural]);
 
   function selectBlock(i: number) {
     setSelected(i);
@@ -505,12 +525,20 @@ export default function PageEditor({
 
   const scale = natural && dispW ? dispW / natural.w : 0;
 
+  // Live display width derived SYNCHRONOUSLY from `zoom` (not the ResizeObserver
+  // dispW, which lags one commit behind): padX/padY and the canvas column width
+  // must land in the SAME render as the new wrap width, or the flex re-centering
+  // shifts the image AFTER cursor-anchored zoom adjusted the scroll (the
+  // "zoom jumps to a corner" bug).
+  const dNow = natural ? (zoom ? Math.round(natural.w * zoom) : dispW) : 0;
+  const hNow = natural && dNow ? Math.round(dNow * (natural.h / natural.w)) : 0;
+
   // When zoomed past the viewport, pad the canvas so panning can go past the
   // image edge (content always reachable to the center) instead of hitting
   // the scroller edge at the image border.
   const contentH = natural && dispW ? dispW * (natural.h / natural.w) : 0;
-  const padX = dispW && viewSize.w && dispW + 24 > viewSize.w ? Math.round((dispW - viewSize.w) / 2 + 120) : 12;
-  const padY = contentH && viewSize.h && contentH + 24 > viewSize.h ? Math.round((contentH - viewSize.h) / 2 + 120) : 12;
+  const padX = dNow && viewSize.w && dNow + 24 > viewSize.w ? Math.round((dNow - viewSize.w) / 2 + 120) : 12;
+  const padY = hNow && viewSize.h && hNow + 24 > viewSize.h ? Math.round((hNow - viewSize.h) / 2 + 120) : 12;
 
   const patch = (idx: number, next: Block) => {
     setBlocks((bs) => bs.map((b, i) => (i === idx ? next : b)));
@@ -1304,7 +1332,7 @@ export default function PageEditor({
           onPointerUp={() => { panRef.current = null; setPanning(false); }}
         >
         <div className="flex flex-col items-center gap-2 min-h-full" style={{
-          width: dispW ? Math.max(dispW + 2 * padX, viewSize.w || 0) : undefined,
+          width: dNow ? Math.max(dNow + 2 * padX, viewSize.w || 0) : undefined,
           paddingLeft: dispW ? undefined : 12, paddingRight: dispW ? undefined : 12,
           paddingTop: padY, paddingBottom: padY,
         }}>
@@ -2011,6 +2039,11 @@ function BlockBox({
     box: Box;
     block: Block;
     snapped?: boolean;
+    // rot mode only: block center on screen, start angle of block + pointer
+    cx?: number;
+    cy?: number;
+    a0?: number;
+    t0?: number;
   } | null>(null);
 
   // undo snapshot ONCE per gesture burst (first real move/keystroke), so a
@@ -2044,7 +2077,16 @@ function BlockBox({
     (e.target as Element).setPointerCapture(e.pointerId);
     setActive(true);
     onSelect();
-    drag.current = { mode, x: e.clientX, y: e.clientY, box, block };
+    const d: NonNullable<typeof drag.current> = { mode, x: e.clientX, y: e.clientY, box, block };
+    if (mode === 'rot') {
+      // rotate around the bracket's screen center; remember pointer bearing
+      const pr = (e.currentTarget.parentElement ?? e.currentTarget).getBoundingClientRect();
+      d.cx = pr.left + pr.width / 2;
+      d.cy = pr.top + pr.height / 2;
+      d.a0 = Number(block.angle) || 0;
+      d.t0 = (Math.atan2(e.clientY - d.cy, e.clientX - d.cx) * 180) / Math.PI;
+    }
+    drag.current = d;
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -2058,6 +2100,18 @@ function BlockBox({
     }
     // always map from the snapshot taken at pointerdown — the `block` prop
     // is already moved by earlier moves and would cancel them out
+    if (d.mode === 'rot') {
+      if (!d.snapped) {
+        d.snapped = true;
+        onEditStart();
+      }
+      const ang = (Math.atan2(e.clientY - (d.cy ?? 0), e.clientX - (d.cx ?? 0)) * 180) / Math.PI;
+      let v = (d.a0 ?? 0) + (ang - (d.t0 ?? 0));
+      if (e.shiftKey) v = Math.round(v / 15) * 15; // Shift = 15° snap
+      else if (Math.abs(((v + 180) % 360) - 180) < 2) v = 0; // magnetic 0°
+      onStyle({ angle: Math.round(v) });
+      return;
+    }
     if (d.mode === 'movebr') {
       onChange(withBox(d.block, { x: d.box.x + mvx, y: d.box.y + mvy, w: d.box.w, h: d.box.h }));
       return;
@@ -2210,7 +2264,7 @@ function BlockBox({
           }
           style={{ left: insetPx, top: insetPx, right: insetPx, bottom: insetPx }}
           title="area teks aman (inset engine) — klik untuk edit langsung di tempat"
-          onPointerDown={selected ? undefined : () => onSelect()}
+          onPointerDown={selected ? undefined : (e) => { e.stopPropagation(); onSelect(); }}
         />
         {/* inline text editor — sits exactly on the bracket and REPLACES the
             canvas-painted text for the selected block (skip in paintComposite) */}
@@ -2233,6 +2287,21 @@ function BlockBox({
           <span className="absolute -bottom-5 left-0 text-[9px] leading-none px-1 py-0.5 rounded bg-sky-600/90 text-white whitespace-nowrap">
             area penempatan teks
           </span>
+        )}
+        {/* rotate knob under the block (same `angle` field as the style-panel
+            slider): drag to rotate the lettering; Shift snaps 15°, near-0 snaps */}
+        {selected && (
+          <>
+            <div className="absolute left-1/2 top-full h-3 w-px bg-rose-400 pointer-events-none" />
+            <div
+              className="absolute left-1/2 w-3.5 h-3.5 rounded-full border-2 border-rose-500 bg-white hover:bg-rose-200 pointer-events-auto"
+              style={{ top: 'calc(100% + 12px)', transform: 'translateX(-50%)', cursor: 'grab', zIndex: 4 }}
+              title="putar teks blok (Shift = snap 15°)"
+              onPointerDown={onPointerDown('rot')}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+            />
+          </>
         )}
         {/* 8 resize handles on the bracket */}
         {(

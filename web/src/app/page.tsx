@@ -203,7 +203,7 @@ export default function Dashboard() {
     if (!pipe.onomatopoeia) form.append('onomatopoeia', '0');
     if (pipe.onomatopoeia && pipe.onomatopoeiaThreshold.trim())
       form.append('onomatopoeiaThreshold', pipe.onomatopoeiaThreshold.trim());
-    if (pipe.reviewGate) form.append('reviewBelow', 'true');
+    if (pipe.onomatopoeia && !pipe.onomatopoeiaStyle) form.append('sfxStyle', '0');
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter === 'diffusion') form.append('inpainter', 'diffusion');
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
@@ -278,7 +278,7 @@ export default function Dashboard() {
 
       {/* two panes: task composer (left) + queue (right) */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(360px,400px)_minmax(0,1fr)]">
-        <section className="lg:border-r p-4 grid gap-4 content-start overflow-y-auto">
+        <section className="lg:border-r p-4 grid gap-4 content-start overflow-y-auto overflow-x-clip min-w-0">
           {setupNeeded && catalog && (
             <SetupWizard models={catalog} reload={reloadCatalog} />
           )}

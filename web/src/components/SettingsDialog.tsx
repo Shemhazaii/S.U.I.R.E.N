@@ -21,16 +21,8 @@ import { Button } from '@/components/ui/button';
 import { useI18n } from '@/lib/i18n';
 import { isDesktop } from '@/lib/api';
 import type { ModelInfo } from '@/lib/models';
-import {
-  getEngineGpu,
-  getEngineLlama,
-  getLlamaCpu,
-  getLlamaModel,
-  setEngineGpu,
-  setEngineLlama,
-  setLlamaCpu,
-  setLlamaModel,
-} from '@/lib/native';
+import { useSystemStats } from '@/lib/models';
+import { getEngineGpu, getLlamaModel, setEngineGpu, setLlamaModel } from '@/lib/native';
 import { EMPTY_BYOK, loadByok, saveByok, type Byok } from '@/lib/byok';
 import { FONTS, loadFontDefault, saveFontDefault } from '@/lib/fonts';
 import { savePipeline, type Pipeline } from '@/lib/pipeline';
@@ -54,9 +46,7 @@ export function SettingsDialog({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [llamaCpu, setLlamaCpuState] = useState(false);
   const [engineGpu, setEngineGpuState] = useState(false);
-  const [engineLlama, setEngineLlamaState] = useState(false);
   const [font, setFont] = useState('none');
   const [busy, setBusy] = useState(false);
   const [gguf, setGguf] = useState('');
@@ -68,28 +58,16 @@ export function SettingsDialog({
     setTheme(loadTheme());
     setByok(loadByok());
     if (!isDesktop) return;
-    void getLlamaCpu().then(setLlamaCpuState).catch(() => {});
+    // the llama-server sidecar is gone: packaged builds always translate
+    // in-engine, so never leave a stale custom_openai default behind
+    if (pipe.translator === 'custom_openai') setPipe({ ...pipe, translator: 'local_llama' });
     void getEngineGpu().then(setEngineGpuState).catch(() => {});
-    void getEngineLlama().then(setEngineLlamaState).catch(() => {});
     void getLlamaModel().then(setGguf).catch(() => {});
   }, []);
 
   const hasGguf = !!models?.some((m) => !m.id.startsWith('engine-') && m.present);
   const hasEngineModels = !!models?.some((m) => m.id.startsWith('engine-') && m.present);
   const ggufOptions = (models ?? []).filter((m) => !m.id.startsWith('engine-') && m.present);
-
-  async function pickLlama(next: boolean) {
-    if (next === llamaCpu || busy) return;
-    setBusy(true);
-    try {
-      await setLlamaCpu(next);
-      setLlamaCpuState(next);
-    } catch {
-      /* the status dots show the translator coming back up */
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function pickEngine(next: boolean) {
     if (next === engineGpu || busy) return;
@@ -99,23 +77,6 @@ export function SettingsDialog({
       setEngineGpuState(next);
     } catch {
       /* the status dots show the engine coming back up */
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  // in-engine translator: flips the desktop flag AND the default job
-  // translator so the form never submits custom_openai against a dead
-  // llama-server endpoint
-  async function pickInEngine(next: boolean) {
-    if (next === engineLlama || busy) return;
-    setBusy(true);
-    try {
-      await setEngineLlama(next);
-      setEngineLlamaState(next);
-      setPipe({ ...pipe, translator: next ? 'local_llama' : 'custom_openai' });
-    } catch {
-      /* the translator status dot shows what came up */
     } finally {
       setBusy(false);
     }
@@ -251,6 +212,19 @@ export function SettingsDialog({
                     <span className="text-[11px] text-muted-foreground">{t('settings.onomatopoeiaThreshold')}</span>
                   </div>
                 )}
+                {pipe.onomatopoeia && (
+                  <div className="grid gap-1 pl-6 pt-1">
+                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={pipe.onomatopoeiaStyle}
+                        onChange={(e) => patchPipe({ onomatopoeiaStyle: e.target.checked })}
+                      />
+                      {t('settings.onomatopoeiaStyle')}
+                    </label>
+                    <p className="text-[11px] text-muted-foreground">{t('settings.onomatopoeiaStyleHint')}</p>
+                  </div>
+                )}
               </div>
               <StepRow
                 label={t('form.ocr')}
@@ -305,14 +279,6 @@ export function SettingsDialog({
                 />
                 {t('form.proofread')}
               </label>
-              <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={pipe.reviewGate}
-                  onChange={(e) => patchPipe({ reviewGate: e.target.checked })}
-                />
-                {t('form.reviewGate')}
-              </label>
             </div>
           </div>
 
@@ -354,36 +320,6 @@ export function SettingsDialog({
             </div>
           </div>
 
-          {isDesktop && hasGguf && (
-            <ToggleRow
-              icon={<Languages className="size-4 text-muted-foreground" />}
-              title={t('model.inEngine')}
-              hint={t('model.inEngineHint')}
-              options={[
-                { on: false, label: 'llama-server' },
-                { on: true, label: t('model.inEngine') },
-              ]}
-              value={engineLlama}
-              busy={busy}
-              onPick={(v) => void pickInEngine(v)}
-            />
-          )}
-
-          {isDesktop && hasGguf && !engineLlama && (
-            <ToggleRow
-              icon={<Languages className="size-4 text-muted-foreground" />}
-              title={t('model.device')}
-              hint={t('model.deviceHint')}
-              options={[
-                { on: false, label: t('model.gpu') },
-                { on: true, label: t('model.cpu') },
-              ]}
-              value={llamaCpu}
-              busy={busy}
-              onPick={(v) => void pickLlama(v)}
-            />
-          )}
-
           {isDesktop && hasEngineModels && (
             <ToggleRow
               icon={<Cpu className="size-4 text-muted-foreground" />}
@@ -398,9 +334,108 @@ export function SettingsDialog({
               onPick={(v) => void pickEngine(v)}
             />
           )}
+
+          {models && <MemCard models={models} gguf={gguf} engineGpu={engineGpu} />}
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * Predicted RAM/VRAM footprint of the currently configured model set vs the
+ * live host capacity. Estimates come from the service (weights + measured
+ * runtime overhead per model kind); the host picture comes from /system/stats.
+ */
+function MemCard({
+  models,
+  gguf,
+  engineGpu,
+}: {
+  models: ModelInfo[];
+  gguf: string;
+  engineGpu: boolean;
+}) {
+  const { t } = useI18n();
+  const stats = useSystemStats();
+  const present = models.filter((m) => m.present);
+  // engine ONNX modules run whenever a job does; they share one device
+  const engine = present.filter((m) => m.id.startsWith('engine-'));
+  // the active translation model: explicit pick, else the heaviest default
+  const llms = present.filter((m) => !m.id.startsWith('engine-'));
+  const llm = llms.find((m) => m.filename === gguf) ?? llms[0];
+
+  let ram = 0;
+  let vram = 0;
+  for (const m of engine) {
+    if (engineGpu) vram += m.estVramMb ?? 0;
+    else ram += (m.estRamMb ?? 0) + (m.estVramMb ?? 0);
+  }
+  if (llm) {
+    // the in-engine translator parks weights on the GPU during the
+    // translate stage (and frees it for the other stages)
+    vram += llm.estVramMb ?? 0;
+  }
+
+  const gpu = stats?.gpus?.[0];
+  const fmt = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
+  const Bar = ({
+    label,
+    used,
+    total,
+    free,
+  }: {
+    label: string;
+    used: number;
+    total: number;
+    free: number;
+  }) => {
+    const pct = Math.min(100, (used / Math.max(total, 1)) * 100);
+    const over = used > free;
+    return (
+      <div className="grid gap-1">
+        <div className="flex justify-between text-xs text-muted-foreground">
+          <span>{label}</span>
+          <span>
+            ≈{fmt(used)} / {fmt(total)} · {t('settings.memFree')} {fmt(free)}
+          </span>
+        </div>
+        <div className="relative h-2 rounded-full bg-muted/60 overflow-hidden">
+          <div
+            className={`absolute inset-y-0 left-0 rounded-full transition-all ${over ? 'bg-red-500/70' : 'bg-emerald-500/70'}`}
+            style={{ width: `${pct}%` }}
+          />
+          <div
+            className="absolute inset-y-0 w-px bg-foreground/40"
+            style={{ left: `${Math.min(100, (free / Math.max(total, 1)) * 100)}%` }}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="rounded-lg border border-border/60 bg-muted/30 p-3 grid gap-2">
+      <div className="text-sm mb-0.5 flex items-center gap-1.5">
+        <Cpu className="size-4 text-muted-foreground" /> {t('settings.memTitle')}
+      </div>
+      <p className="text-xs text-muted-foreground">{t('settings.memHint')}</p>
+      {stats ? (
+        <>
+          <Bar label={t('settings.memRam')} used={ram} total={stats.ram.totalMb} free={stats.ram.freeMb} />
+          {gpu && gpu.totalMb > 0 && (
+            <Bar label={`VRAM · ${gpu.name}`} used={vram} total={gpu.totalMb} free={gpu.freeMb} />
+          )}
+          <div className={`text-xs ${ram > (stats.ram?.freeMb ?? 0) || (gpu && vram > gpu.freeMb) ? 'text-red-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+            {(ram > (stats.ram?.freeMb ?? 0) || (gpu && vram > gpu.freeMb))
+              ? t('settings.memOver')
+              : t('settings.memFit')}
+          </div>
+        </>
+      ) : (
+        <div className="text-xs text-muted-foreground">{t('settings.memUnavailable')}</div>
+      )}
+    </div>
   );
 }
 

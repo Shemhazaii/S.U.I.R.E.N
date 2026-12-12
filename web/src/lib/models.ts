@@ -10,7 +10,35 @@ export interface ModelInfo {
   approxBytes: number;
   present: boolean;
   bytesOnDisk: number;
+  estRamMb?: number;
+  estVramMb?: number;
+  isLlama?: boolean;
   download: { status: string; downloaded: number; total: number; error?: string } | null;
+}
+
+export interface SystemStats {
+  ram: { totalMb: number; freeMb: number };
+  gpus: { name: string; totalMb: number; freeMb: number }[];
+}
+
+/** live host RAM/VRAM picture for the settings memory-prediction bars */
+export function useSystemStats() {
+  const [stats, setStats] = useState<SystemStats | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      fetch(apiUrl('/system/stats'))
+        .then((r) => r.json())
+        .then((d) => alive && d?.success && setStats(d))
+        .catch(() => null);
+    load();
+    const timer = setInterval(load, 15000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+  return stats;
 }
 
 /** model catalog + live download state; expose a manual reload for callers */
