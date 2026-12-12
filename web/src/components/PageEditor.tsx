@@ -36,6 +36,8 @@ type Block = {
   fg_color?: [number, number, number] | null;
   bg_color?: [number, number, number] | null;
   bubble_polygon?: [number, number][] | null; // engine-computed bubble outline (display only)
+  angle?: number; // render rotation in degrees (from the detector; editable)
+  skew_x?: number | null; // horizontal shear in degrees (manual 'morph')
   [k: string]: unknown;
 };
 
@@ -1758,6 +1760,33 @@ export default function PageEditor({
                     title="tinggi baris (rasio thd ukuran font)"
                   />
                 </div>
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <span className="text-neutral-500">Putar</span>
+                  <input
+                    type="range" min={-60} max={60} step={1}
+                    value={Math.round(Number(b.angle) || 0)}
+                    onChange={(e) => st({ angle: Number(e.target.value) })}
+                    className="flex-1 min-w-0"
+                    title="rotasi teks (mengikuti kemiringan aslinya; geser untuk koreksi manual)"
+                  />
+                  <span className="w-8 text-right tabular-nums">{Math.round(Number(b.angle) || 0)}°</span>
+                  <span className="text-neutral-500">Miring</span>
+                  <input
+                    type="range" min={-35} max={35} step={1}
+                    value={Math.round(Number(b.skew_x) || 0)}
+                    onChange={(e) => { const v = Number(e.target.value); st({ skew_x: v !== 0 ? v : null }); }}
+                    className="flex-1 min-w-0"
+                    title="shear horizontal — penambah efek miring/morph pada teks"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => st({ angle: 0, skew_x: null })}
+                    className="text-[10px] underline text-neutral-500 hover:text-neutral-800"
+                    title="reset rotasi & miring"
+                  >
+                    0°
+                  </button>
+                </div>
               </div>
             );
           })()}
@@ -2068,6 +2097,12 @@ function BlockBox({
   if (boldOf(block)) editStyle.fontWeight = 700;
   if (block.italic) editStyle.fontStyle = 'italic';
   if (ls) editStyle.letterSpacing = `${ls * scale}px`;
+  {
+    const ang = Number(block.angle) || 0;
+    const sk = Number(block.skew_x) || 0;
+    if (ang || sk)
+      editStyle.transform = `rotate(${ang}deg)${sk ? ` skewX(${sk}deg)` : ''}`;
+  }
   editStyle.color = fillOf(block, opts);
   if (opts.outOn) {
     const o = Math.max(1, (opts.outW || 2) * scale);
