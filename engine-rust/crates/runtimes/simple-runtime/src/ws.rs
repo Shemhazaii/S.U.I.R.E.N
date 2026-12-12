@@ -21,7 +21,9 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-use crate::{settings::Settings, settings::Translator, setup::Models};
+use crate::{
+    execute::PageState, settings::Settings, settings::Translator, setup::Models,
+};
 
 /// Editor artifacts: after a page is processed we persist the editable state
 /// (blocks JSON + inpainted background PNG) under results/<jobId>/ so a UI
@@ -1331,76 +1333,178 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
     // ones before it (cross-page terminology consistency).
     models.reset_translation_history();
 
-    for (idx, img_path) in entries.iter().enumerate() {
-        let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
-        state_mut(|st| {
-            if let Some(job) = st.active_jobs.first_mut() {
-                job["stage"] = json!(format!("image {}/{total}", idx + 1));
-            }
-        });
-        emit(&json!({
-            "type": "manga_folder_image_started",
-            "job_id": job_id, "image_path": rel,
-            "image_index": idx, "total_images": total,
-        }));
+    let stems: Vec<String> = entries
+        .iter()
+        .map(|p| {
+            p.file_stem()
+                .map(|v| v.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
 
-        let stem = img_path.file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
-        let dest = out_dir.join(format!("{stem}.png"));
+    // Stage batching per chunk: pass A (upscale + detect + OCR) → pass B
+    // (translate every page in reading order) → pass C (mask refinement +
+    // inpaint + render). Pages wait between passes as PageState in RAM, so
+    // pass B loads the multi-GB translator ONCE per chunk instead of
+    // reloading it once per page; the chunk cap keeps that RAM wait bounded.
+    // Terminology history keeps accumulating across chunks (not reset).
+    const STAGE_CHUNK: usize = 24;
+    for chunk_start in (0..total).step_by(STAGE_CHUNK) {
+        let end = (chunk_start + STAGE_CHUNK).min(total);
 
-        let outcome: Result<bool, String> = async {
-            let img = image::open(img_path).map_err(|e| format!("open: {e}"))?;
-            match models.execute(img, &settings, None).await.map_err(|e| format!("{e}"))? {
-                Some(mut exp) => {
-                    let polys = png::bubble_polygons(&exp);
-                    for (b, p) in exp.blocks.iter_mut().zip(polys) {
-                        if b.bubble_polygon.is_none() {
-                            b.bubble_polygon = p;
-                        }
-                    }
-                    save_page_artifacts(&out_dir, &stem, &mut exp, img_path).await;
-                    let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
-                    let rendered = renderer.render(exp, render_cfg.clone());
-                    let out_img = rendered.to_image().map_err(|e| format!("render: {e}"))?;
-                    out_img.save(&dest).map_err(|e| format!("save: {e}"))?;
-                    Ok(false)
+        // ---- pass A: pre-translate stages ----
+        let mut states: Vec<Option<PageState>> = Vec::with_capacity(end - chunk_start);
+        for idx in chunk_start..end {
+            let img_path = &entries[idx];
+            let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
+            state_mut(|st| {
+                if let Some(job) = st.active_jobs.first_mut() {
+                    job["stage"] = json!(format!("preprocess {}/{total}", idx + 1));
                 }
-                None => {
-                    // Textless page: pass the ORIGINAL through to the output dir
-                    // (re-encoded as PNG) so batch exports have no page gaps;
-                    // counted as success instead of failed.
-                    image::open(img_path)
-                        .map_err(|e| format!("passthrough open: {e}"))?
-                        .save(&dest)
-                        .map_err(|e| format!("passthrough save: {e}"))?;
-                    save_passthrough_artifacts(&out_dir, &stem, img_path).await;
-                    Ok(true)
+            });
+            emit(&json!({
+                "type": "manga_folder_image_started",
+                "job_id": job_id, "image_path": rel,
+                "image_index": idx, "total_images": total,
+            }));
+
+            let pre = match image::open(img_path) {
+                Ok(img) => models.execute_pre(img, &settings, None).await,
+                Err(e) => Err(anyhow::anyhow!("open: {e}")),
+            };
+            match pre {
+                Ok(Some(page)) => states.push(Some(page)),
+                Ok(None) => {
+                    // Textless page: pass the ORIGINAL through to the output
+                    // dir (re-encoded as PNG) so batch exports have no page
+                    // gaps; counted as success instead of failed. Its output
+                    // is already final, so it completes right here.
+                    let pass = async {
+                        image::open(img_path)
+                            .map_err(|e| format!("passthrough open: {e}"))?
+                            .save(out_dir.join(format!("{}.png", stems[idx])))
+                            .map_err(|e| format!("passthrough save: {e}"))?;
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if let Err(e) = pass {
+                        failed += 1;
+                        states.push(None);
+                        error!("folder image failed: {img_path:?}: {e}");
+                        emit(&json!({
+                            "type": "manga_folder_image_failed",
+                            "job_id": job_id, "image_path": rel,
+                            "image_index": idx, "total_images": total,
+                        }));
+                        continue;
+                    }
+                    save_passthrough_artifacts(&out_dir, &stems[idx], img_path).await;
+                    succeeded += 1;
+                    states.push(None);
+                    warn!("no content: passed original through unchanged: {img_path:?}");
+                    let dest = out_dir.join(format!("{}.png", stems[idx]));
+                    let rel_out = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
+                    emit(&json!({
+                        "type": "manga_folder_image_complete",
+                        "job_id": job_id, "image_path": rel,
+                        "image_index": idx, "total_images": total,
+                        "output_path": rel_out,
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    states.push(None);
+                    error!("folder image failed: {img_path:?}: {e}");
+                    emit(&json!({
+                        "type": "manga_folder_image_failed",
+                        "job_id": job_id, "image_path": rel,
+                        "image_index": idx, "total_images": total,
+                    }));
                 }
             }
         }
-        .await;
 
-        match outcome {
-            Ok(passthrough) => {
-                succeeded += 1;
-                if passthrough {
-                    warn!("no content: passed original through unchanged: {img_path:?}");
+        // ---- pass B: translate in reading order ----
+        // The translator model loads lazily on the first page of the chunk
+        // and stays loaded for all pages of the chunk (fit-to-free against
+        // VRAM that no inpaint stage is currently holding).
+        for (i, slot) in states.iter_mut().enumerate() {
+            let Some(page) = slot else { continue };
+            let idx = chunk_start + i;
+            state_mut(|st| {
+                if let Some(job) = st.active_jobs.first_mut() {
+                    job["stage"] = json!(format!("translate {}/{total}", idx + 1));
                 }
-                let rel_out = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
-                emit(&json!({
-                    "type": "manga_folder_image_complete",
-                    "job_id": job_id, "image_path": rel,
-                    "image_index": idx, "total_images": total,
-                    "output_path": rel_out,
-                }));
-            }
-            Err(e) => {
+            });
+            if let Err(e) = models.execute_translate(page, &settings).await {
+                let img_path = &entries[idx];
+                let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
+                *slot = None;
                 failed += 1;
-                error!("folder image failed: {img_path:?}: {e}");
+                error!("folder image translate failed: {img_path:?}: {e}");
                 emit(&json!({
                     "type": "manga_folder_image_failed",
                     "job_id": job_id, "image_path": rel,
                     "image_index": idx, "total_images": total,
                 }));
+            }
+        }
+        // Whole chunk translated (incl. proofread passes): hand the VRAM the
+        // in-process GGUF occupies back to the GPU so the refined-mask +
+        // windowed inpaint stages run at native scale.
+        local_llama::release();
+
+        // ---- pass C: inpaint + render ----
+        for (i, slot) in states.into_iter().enumerate() {
+            let Some(page) = slot else { continue };
+            let idx = chunk_start + i;
+            let img_path = &entries[idx];
+            let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
+            state_mut(|st| {
+                if let Some(job) = st.active_jobs.first_mut() {
+                    job["stage"] = json!(format!("inpaint {}/{total}", idx + 1));
+                }
+            });
+            let stem = &stems[idx];
+            let dest = out_dir.join(format!("{stem}.png"));
+
+            let outcome: Result<(), String> = async {
+                let mut exp = models.execute_post(page, &settings, None).await.map_err(|e| format!("{e}"))?;
+                let polys = png::bubble_polygons(&exp);
+                for (b, p) in exp.blocks.iter_mut().zip(polys) {
+                    if b.bubble_polygon.is_none() {
+                        b.bubble_polygon = p;
+                    }
+                }
+                save_page_artifacts(&out_dir, stem, &mut exp, img_path).await;
+                let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));
+                let rendered = renderer.render(exp, render_cfg.clone());
+                let out_img = rendered.to_image().map_err(|e| format!("render: {e}"))?;
+                out_img.save(&dest).map_err(|e| format!("save: {e}"))?;
+                Ok(())
+            }
+            .await;
+
+            match outcome {
+                Ok(()) => {
+                    succeeded += 1;
+                    let rel_out = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
+                    emit(&json!({
+                        "type": "manga_folder_image_complete",
+                        "job_id": job_id, "image_path": rel,
+                        "image_index": idx, "total_images": total,
+                        "output_path": rel_out,
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    error!("folder image failed: {img_path:?}: {e}");
+                    emit(&json!({
+                        "type": "manga_folder_image_failed",
+                        "job_id": job_id, "image_path": rel,
+                        "image_index": idx, "total_images": total,
+                    }));
+                }
             }
         }
     }

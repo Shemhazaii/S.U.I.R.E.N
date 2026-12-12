@@ -15,7 +15,8 @@ use std::{path::PathBuf, ptr, sync::Arc};
 
 use export::Export;
 use image::DynamicImage;
-use interface_image::{CpuImageProcessor, ImageOp, RawImage};
+use interface_detector::textlines::Quadrilateral;
+use interface_image::{CpuImageProcessor, ImageOp, Mask, RawImage};
 use log::info;
 use ::textline_merge::TextBlock;
 
@@ -28,13 +29,54 @@ use crate::{
 
 pub type ImageProcessor = Arc<dyn ImageOp + Sync + Send>;
 
+/// Per-page state that survives between the pre-translate and post-translate
+/// passes: the upscaled page, the detector masks, and the merged text blocks
+/// awaiting translation. Folder jobs hold one of these per page in RAM so the
+/// multi-GB translator model loads once per stage chunk instead of being
+/// reloaded once per page (a full-size scan + masks costs tens of MB/page).
+pub struct PageState {
+    pub img: RawImage,
+    pub alpha: Option<Vec<u8>>,
+    pub mask: Mask,
+    pub gated: Vec<Quadrilateral>,
+    pub textblocks: Vec<TextBlock>,
+    pub bubble_mask: Option<Mask>,
+    pub bubble_instances: Vec<Mask>,
+    pub ono_mask: Option<Mask>,
+}
+
 impl Models {
+    /// Full single-page pipeline: pre → translate → translator unload → post.
+    /// Single-page callers (page editor, retry, CLI) use this; folder jobs run
+    /// the three passes separately so the translator load is amortized across
+    /// the whole chapter (see execute_pre / execute_translate / execute_post).
     pub async fn execute(
         &mut self,
         img: DynamicImage,
         config: &Settings,
         debug_path: Option<PathBuf>,
     ) -> anyhow::Result<Option<Export>> {
+        let Some(mut page) = self.execute_pre(img, config, debug_path.clone()).await? else {
+            return Ok(None);
+        };
+        self.execute_translate(&mut page, config).await?;
+        // Translation (incl. its proofread pass) is done: hand the VRAM the
+        // in-process GGUF occupies back to the GPU so the refined-mask +
+        // windowed inpaint stages below run at native scale.
+        local_llama::release();
+        let exp = self.execute_post(page, config, debug_path).await?;
+        Ok(Some(exp))
+    }
+
+    /// Everything up to translation: upscale → detect (SFX fallback + review
+    /// gate) → OCR → textline merge → pre-dict. Returns `None` for pages with
+    /// nothing translatable — the caller passes the original through.
+    pub async fn execute_pre(
+        &mut self,
+        img: DynamicImage,
+        config: &Settings,
+        debug_path: Option<PathBuf>,
+    ) -> anyhow::Result<Option<PageState>> {
         let ip = Arc::new(CpuImageProcessor::default()) as ImageProcessor;
         let (img, alpha) = RawImage::rgba(img);
         let (img, alpha) = self.run_upscaler(img, alpha, config.upscaler, &ip).await?;
@@ -46,7 +88,7 @@ impl Models {
 
         let det = self.run_detector(&img, &config.detector, &ip).await?;
         let areas = det.textlines;
-        let mut mask = det.mask;
+        let mask = det.mask;
         let bubble_mask = det.bubbles;
         let bubble_instances = det.bubble_instances;
         let ono_mask = det.onomatopoeia;
@@ -69,7 +111,7 @@ impl Models {
         // Koharu-style review gate: areas the detector is unsure about never
         // reach OCR/inpaint — their mask footprint is punched out (original
         // art survives) and they are re-emitted later as editor stub blocks.
-        let (areas, mut mask, gated) = if config.detector.review_below > 0.0 {
+        let (areas, mask, gated) = if config.detector.review_below > 0.0 {
             let (keep, low): (Vec<_>, Vec<_>) = areas
                 .into_iter()
                 .partition(|q| q.score() >= config.detector.review_below as f64);
@@ -147,11 +189,52 @@ impl Models {
             }
         }
 
-        let textblocks = self.run_translators(textblocks, &config.translator).await?;
-        // Translation (incl. its proofread pass) is done: hand the VRAM the
-        // in-process GGUF occupies back to the GPU so the refined-mask +
-        // windowed inpaint stages below run at native scale.
-        local_llama::release();
+        Ok(Some(PageState {
+            img: upscaled_img,
+            alpha,
+            mask,
+            gated,
+            textblocks,
+            bubble_mask,
+            bubble_instances,
+            ono_mask,
+        }))
+    }
+
+    /// The translate stage on its own, so a folder job can run it for every
+    /// page in reading order (cross-page terminology history keeps working)
+    /// with the translator model loaded once. The caller decides when to
+    /// `local_llama::release()` — the single-page wrapper does it per page,
+    /// folder jobs once per stage chunk.
+    pub async fn execute_translate(
+        &mut self,
+        page: &mut PageState,
+        config: &Settings,
+    ) -> anyhow::Result<()> {
+        let blocks = std::mem::take(&mut page.textblocks);
+        page.textblocks = self.run_translators(blocks, &config.translator).await?;
+        Ok(())
+    }
+
+    /// Everything after translation: post-dict → balloon/onomatopoeia
+    /// assignment → SFX font style → mask refinement → inpaint → Export.
+    pub async fn execute_post(
+        &mut self,
+        page: PageState,
+        config: &Settings,
+        debug_path: Option<PathBuf>,
+    ) -> anyhow::Result<Export> {
+        let ip = Arc::new(CpuImageProcessor::default()) as ImageProcessor;
+        let PageState {
+            img: upscaled_img,
+            alpha,
+            mut mask,
+            gated,
+            textblocks,
+            bubble_mask,
+            bubble_instances,
+            ono_mask,
+        } = page;
 
         if let Some(debug_path) = &debug_path {
             save_json(
@@ -280,7 +363,7 @@ impl Models {
             save_img(&img, &debug_path.join("5_inpainted.png"))?;
         }
 
-        Ok(Some(Export::new(
+        Ok(Export::new(
             match alpha {
                 Some(a) => upscaled_img.as_ref().clone().add_a(a),
                 None => upscaled_img.as_ref().clone(),
@@ -289,7 +372,7 @@ impl Models {
             inpainted.to_image()?,
             textblocks,
             None,
-        )))
+        ))
     }
 }
 
