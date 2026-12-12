@@ -65,7 +65,7 @@ export default function Dashboard() {
   const [dragOver, setDragOver] = useState(false);
   const [src, setSrc] = useState('ja');
   const [tgt, setTgt] = useState('id');
-  const [trans, setTrans] = useState('custom_openai');
+  const [trans, setTrans] = useState(() => loadPipeline().translator);
   const [byok, setByok] = useState<Byok>(() => loadByok());
   // The settings dialog writes BYOK to storage; re-read it when the form
   // switches to BYOK so values typed in Settings appear without a reload.

@@ -78,6 +78,7 @@ export const TARGETS = [
 
 export const TRANSLATORS = [
   { code: 'custom_openai', label: 'Hy-MT3 (lokal, terbaik)' },
+  { code: 'local_llama', label: 'Hy-MT3 (in-engine)' },
   { code: 'offline', label: 'Offline (model lama)' },
   { code: 'byok', label: 'Cloud (BYOK)' },
 ];

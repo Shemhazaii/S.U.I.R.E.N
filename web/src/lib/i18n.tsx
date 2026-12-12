@@ -101,6 +101,7 @@ const STRINGS = {
     'opt.ko': 'Korea',
     'opt.id': 'Indonesia',
     'opt.custom_openai': 'Hy-MT3 (lokal, terbaik)',
+    'opt.local_llama': 'Hy-MT3 (dalam engine, tanpa sidecar)',
     'opt.offline': 'Offline (model lama)',
     'opt.byok': 'Cloud (BYOK)',
     'detail.pagesDone': 'selesai',
@@ -113,6 +114,9 @@ const STRINGS = {
     'model.gpu': 'GPU',
     'model.cpu': 'CPU',
     'model.deviceHint': 'Ganti perangkat akan restart translator sebentar.',
+    'model.inEngine': 'Penerjemah di dalam engine',
+    'model.inEngineHint':
+      'Model translate dimuat langsung oleh engine (tanpa proses llama-server); VRAM hanya terpakai saat tahap translate. Penerjemah job otomatis pindah ke Hy-MT3 (in-engine).',
     'engine.device': 'Perangkat engine',
     'engine.deviceHint':
       'GPU mempercepat deteksi/OCR/inpaint saat edit, tapi rebutan VRAM dengan model translate (model translate otomatis tidur setelah 2 menit idle).',
@@ -257,6 +261,7 @@ const STRINGS = {
     'opt.ko': 'Korean',
     'opt.id': 'Indonesian',
     'opt.custom_openai': 'Hy-MT3 (local, best)',
+    'opt.local_llama': 'Hy-MT3 (in-engine, no sidecar)',
     'opt.offline': 'Offline (legacy model)',
     'opt.byok': 'Cloud (BYOK)',
     'detail.pagesDone': 'done',
@@ -269,6 +274,9 @@ const STRINGS = {
     'model.gpu': 'GPU',
     'model.cpu': 'CPU',
     'model.deviceHint': 'Switching device briefly restarts the translator.',
+    'model.inEngine': 'Translator inside the engine',
+    'model.inEngineHint':
+      'The translation model is loaded by the engine itself (no llama-server process); VRAM is only used during the translate stage. Job translators switch to Hy-MT3 (in-engine) automatically.',
     'engine.device': 'Engine device',
     'engine.deviceHint':
       'GPU speeds up detection/OCR/inpaint while editing but shares VRAM with the translation model (which auto-sleeps after 2 idle minutes).',

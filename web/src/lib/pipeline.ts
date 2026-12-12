@@ -4,6 +4,7 @@
  * desktop app keeps them across launches; each submit reads them.
  */
 export type Pipeline = {
+  translator: string; // custom_openai | local_llama | offline | byok
   ocr: string; // auto | mangaocr | baberu | hayai | tesseract | master
   detector: string; // auto | rfdetr
   inpainter: string; // lama | diffusion
@@ -16,6 +17,7 @@ export type Pipeline = {
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
+  translator: 'custom_openai',
   ocr: 'auto',
   detector: 'auto',
   inpainter: 'lama',

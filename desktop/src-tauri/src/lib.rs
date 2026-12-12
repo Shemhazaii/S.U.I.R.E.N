@@ -57,6 +57,16 @@ fn engine_gpu_flag(data_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the translator runs inside the engine process
+/// (translator=local_llama) and the llama-server sidecar is not started at
+/// all — one less process, and the GGUF only occupies VRAM during the
+/// translate stage. Opt-in via the UI toggle.
+fn engine_llama_flag(data_dir: &Path) -> bool {
+    std::fs::read_to_string(data_dir.join("engine-llama"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
 /// True when something (llama-server, Strata, anything) already answers on
 /// the translator endpoint's host:port — then we must NOT start a second one.
 fn endpoint_live(base: &str) -> bool {
@@ -196,6 +206,22 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
         .env("LD_LIBRARY_PATH", &ld_path)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
         .env("RUST_LOG", "info");
+    // in-engine translator (translator=local_llama): point the vendored
+    // llama.cpp at the same GGUF the llama-server sidecar would serve, so the
+    // app can translate with no sidecar at all. Unset = the crate's default.
+    if let Some(gguf) = find_gguf(
+        engine_root,
+        Some(
+            &std::fs::read_to_string(
+                app.path().app_data_dir().unwrap_or_default().join("llama-model"),
+            )
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        ),
+    ) {
+        cmd.env("LOCAL_LLAMA_MODEL", gguf.display().to_string());
+    }
     // Windows: the engine's load-time DLL deps (opencv_world, ctranslate2,
     // MSVC redist) ship as the `bin/` resource dir — put it on the child's
     // PATH. (Linux links OpenCV against system libs; no such dir exists.)
@@ -229,6 +255,15 @@ fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
     if endpoint_live(base) {
         eprintln!("suiren: translator endpoint {base} already live, not starting llama-server");
         return true;
+    }
+    if app
+        .path()
+        .app_data_dir()
+        .map(|d| engine_llama_flag(&d))
+        .unwrap_or(false)
+    {
+        eprintln!("suiren: translator runs in-engine (local_llama), skipping llama-server");
+        return false;
     }
     let preferred = app
         .path()
@@ -462,6 +497,32 @@ fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
     Ok(gpu)
 }
 
+/// true = the translator runs inside the engine (local_llama) and no
+/// llama-server sidecar is started.
+#[tauri::command]
+fn get_engine_llama(app: tauri::AppHandle) -> bool {
+    engine_llama_flag(&app.path().app_data_dir().unwrap_or_default())
+}
+
+/// Move the translator between the llama-server sidecar and the engine
+/// process. The engine already carries LOCAL_LLAMA_MODEL, so no engine
+/// restart is needed — turning it on kills the sidecar, off restarts it.
+#[tauri::command]
+fn set_engine_llama(app: tauri::AppHandle, on: bool) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("engine-llama"), if on { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    if on {
+        if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    } else if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
+        try_start_llama(&app, root, base);
+    }
+    Ok(on)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -484,7 +545,9 @@ pub fn run() {
             get_llama_model,
             set_llama_model,
             get_engine_mode,
-            set_engine_mode
+            set_engine_mode,
+            get_engine_llama,
+            set_engine_llama
         ])
         .setup(|app| {
             // On Linux: no native menu bar. tauri.linux.conf.json runs the

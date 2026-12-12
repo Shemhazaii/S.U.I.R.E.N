@@ -23,9 +23,11 @@ import { isDesktop } from '@/lib/api';
 import type { ModelInfo } from '@/lib/models';
 import {
   getEngineGpu,
+  getEngineLlama,
   getLlamaCpu,
   getLlamaModel,
   setEngineGpu,
+  setEngineLlama,
   setLlamaCpu,
   setLlamaModel,
 } from '@/lib/native';
@@ -54,6 +56,7 @@ export function SettingsDialog({
   const [open, setOpen] = useState(false);
   const [llamaCpu, setLlamaCpuState] = useState(false);
   const [engineGpu, setEngineGpuState] = useState(false);
+  const [engineLlama, setEngineLlamaState] = useState(false);
   const [font, setFont] = useState('none');
   const [busy, setBusy] = useState(false);
   const [gguf, setGguf] = useState('');
@@ -67,6 +70,7 @@ export function SettingsDialog({
     if (!isDesktop) return;
     void getLlamaCpu().then(setLlamaCpuState).catch(() => {});
     void getEngineGpu().then(setEngineGpuState).catch(() => {});
+    void getEngineLlama().then(setEngineLlamaState).catch(() => {});
     void getLlamaModel().then(setGguf).catch(() => {});
   }, []);
 
@@ -95,6 +99,23 @@ export function SettingsDialog({
       setEngineGpuState(next);
     } catch {
       /* the status dots show the engine coming back up */
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // in-engine translator: flips the desktop flag AND the default job
+  // translator so the form never submits custom_openai against a dead
+  // llama-server endpoint
+  async function pickInEngine(next: boolean) {
+    if (next === engineLlama || busy) return;
+    setBusy(true);
+    try {
+      await setEngineLlama(next);
+      setEngineLlamaState(next);
+      setPipe({ ...pipe, translator: next ? 'local_llama' : 'custom_openai' });
+    } catch {
+      /* the translator status dot shows what came up */
     } finally {
       setBusy(false);
     }
@@ -334,6 +355,21 @@ export function SettingsDialog({
           </div>
 
           {isDesktop && hasGguf && (
+            <ToggleRow
+              icon={<Languages className="size-4 text-muted-foreground" />}
+              title={t('model.inEngine')}
+              hint={t('model.inEngineHint')}
+              options={[
+                { on: false, label: 'llama-server' },
+                { on: true, label: t('model.inEngine') },
+              ]}
+              value={engineLlama}
+              busy={busy}
+              onPick={(v) => void pickInEngine(v)}
+            />
+          )}
+
+          {isDesktop && hasGguf && !engineLlama && (
             <ToggleRow
               icon={<Languages className="size-4 text-muted-foreground" />}
               title={t('model.device')}
