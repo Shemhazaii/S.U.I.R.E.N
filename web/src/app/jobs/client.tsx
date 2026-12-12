@@ -19,6 +19,7 @@ type Status = {
   sourceLang: string;
   targetLang: string;
   translator: string;
+  fontFamily?: string | null;
   totalImages: number;
   completedImages: number;
   failedImages: number;
@@ -188,6 +189,7 @@ export default function JobDetailClient() {
         jobId={id}
         page={editing.key}
         resultPath={editing.result.name}
+        initialFont={status?.fontFamily ?? undefined}
         pageList={pages
           .filter((p) => p.result)
           .map((p) => ({ key: p.key, name: p.result!.name }))}

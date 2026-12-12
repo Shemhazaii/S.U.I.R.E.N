@@ -3,6 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
+import { FONTS } from '@/lib/fonts';
+
+// extra lettering fonts beyond the two classic choices; codes are the exact
+// engine-registered families ('Comic Shanns Regular' aliases to 'Comic Shanns'
+// below, so it is not repeated)
+const EXTRA_FONTS = FONTS.filter(
+  (f) => !['none', 'Anime Ace v05', 'Comic Shanns Regular'].includes(f.code),
+);
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
   MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, SquareDashed,
@@ -198,6 +206,7 @@ export default function PageEditor({
   onSaved,
   kind,
   onDownload,
+  initialFont,
 }: {
   jobId: string;
   page: string;
@@ -208,6 +217,10 @@ export default function PageEditor({
   onSaved: () => void;
   kind?: 'batch' | 'single';
   onDownload?: (path: string, fileName: string) => void;
+  // font chosen on the upload form (job.fontFamily); the engine rendered the
+  // first pass with it, so the editor must start from it too — otherwise the
+  // panel shows "Default" and the first save silently drops the font
+  initialFont?: string;
 }) {
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
@@ -291,7 +304,9 @@ export default function PageEditor({
     }
   }
   const [opts, setOpts] = useState<Opts>({
-    font: '', // '' = default; values are exact families registered by the engine
+    font: initialFont && initialFont !== 'none'
+      ? (initialFont === 'Comic Shanns Regular' ? 'Comic Shanns' : initialFont)
+      : '', // '' = default; values are exact families registered by the engine
     size: 0, // 0 = auto-fit ke kotak
     fgOn: false,
     fg: '#111111',
@@ -318,8 +333,11 @@ export default function PageEditor({
   useEffect(() => {
     if (typeof document === 'undefined' || !document.fonts) return;
     Promise.all([
-      document.fonts.load('300 24px "Anime Ace v05"'),
-      document.fonts.load('400 24px "Comic Shanns"'),
+      // every @font-face family in globals.css (weights vary per family —
+      // an unloaded/failed load just falls back, the version bump is the point)
+      ...['Anime Ace v05', 'Comic Shanns', 'Anime Ace v3', 'Bangers', 'Passion One',
+          'Graduate', 'Comic Neue', 'Patrick Hand', 'Kalam'].flatMap((fam) =>
+        [300, 700].map((w) => document.fonts.load(`${w} 24px "${fam}"`))),
     ])
       .then(() => setFontV((v) => v + 1))
       .catch(() => {});
@@ -1585,6 +1603,9 @@ export default function PageEditor({
                 <option value="">Default</option>
                 <option value="Anime Ace v05">Manga (Anime Ace)</option>
                 <option value="Comic Shanns">Barat (Comic Shanns)</option>
+                {EXTRA_FONTS.map((f) => (
+                  <option key={f.code} value={f.code}>{f.label ?? f.code}</option>
+                ))}
               </select>
             </label>
             <label className="flex items-center gap-2">
@@ -1662,6 +1683,9 @@ export default function PageEditor({
                     <option value="">Ikut global</option>
                     <option value="Anime Ace v05">Manga (Anime Ace)</option>
                     <option value="Comic Shanns">Barat (Comic Shanns)</option>
+                    {EXTRA_FONTS.map((f) => (
+                      <option key={f.code} value={f.code}>{f.label ?? f.code}</option>
+                    ))}
                   </select>
                 </label>
                 <div className="flex items-center gap-2">
@@ -2093,6 +2117,9 @@ function BlockBox({
               <option value="">Ikut global</option>
               <option value="Anime Ace v05">Manga</option>
               <option value="Comic Shanns">Barat</option>
+              {EXTRA_FONTS.map((f) => (
+                <option key={f.code} value={f.code}>{f.label ?? f.code}</option>
+              ))}
             </select>
             <button
               type="button"
