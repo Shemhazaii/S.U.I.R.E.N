@@ -54,7 +54,8 @@ pub struct TranslatorSettings {
     /// Optional post-translation pass: the LLM re-reads each (source,
     /// translation) pair against the page text and fixes OCR slips and
     /// mistranslations. Off by default — it costs one extra LLM call per
-    /// batch and only the prompt-capable backend (CustomOpenAi) runs it.
+    /// batch. Runs on the same backend the page translated with:
+    /// CustomOpenAi (its endpoint) or LocalLlama (the in-process model).
     #[serde(default)]
     pub proofread: bool,
     /// Extra user instructions injected into the translator system prompt

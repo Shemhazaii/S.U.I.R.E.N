@@ -79,13 +79,30 @@ impl Models {
                 .zip(texts.text.iter())
                 .map(|(tb, t)| (tb.text.clone(), t.clone()))
                 .collect();
-            match custom_openai::CustomOpenAiTranslator::with_config(
-                self.custom_openai_cfg.clone(),
-            )
-            .await
-            {
-                Ok(co) => match co.proofread_pairs(&pairs).await {
-                    Ok(fixed) => {
+            // Proofread with the same backend the job translated with: an
+            // in-engine local_llama job reuses the resident in-process
+            // model, a custom_openai job reuses its endpoint. Either way no
+            // extra inference host is involved (Koharu-style internal pass).
+            let in_engine = translators
+                .iter()
+                .any(|t| matches!(t.translator, crate::settings::Translator::LocalLlama));
+            let proofed = if in_engine {
+                match local_llama::LocalLlamaTranslator::new().await {
+                    Ok(ll) => ll.proofread_pairs(&pairs).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                match custom_openai::CustomOpenAiTranslator::with_config(
+                    self.custom_openai_cfg.clone(),
+                )
+                .await
+                {
+                    Ok(co) => co.proofread_pairs(&pairs).await,
+                    Err(e) => Err(e),
+                }
+            };
+            match proofed {
+                Ok(fixed) => {
                         let out_lang: String = texts
                             .lang
                             .map(|l| l.to_name().unwrap_or(""))
@@ -128,9 +145,7 @@ impl Models {
                             trg_fixed
                         );
                     }
-                    Err(e) => warn!("proofread pass failed, keeping originals: {e}"),
-                },
-                Err(e) => warn!("proofread skipped, translator endpoint unavailable: {e}"),
+                Err(e) => warn!("proofread pass failed, keeping originals: {e}"),
             }
         }
         let lang_str = texts

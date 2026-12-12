@@ -145,6 +145,10 @@ impl Models {
         }
 
         let textblocks = self.run_translators(textblocks, &config.translator).await?;
+        // Translation (incl. its proofread pass) is done: hand the VRAM the
+        // in-process GGUF occupies back to the GPU so the refined-mask +
+        // windowed inpaint stages below run at native scale.
+        local_llama::release();
 
         if let Some(debug_path) = &debug_path {
             save_json(

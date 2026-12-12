@@ -296,6 +296,30 @@ fn looks_untranslated(text: &str, target_name: &str) -> bool {
     cjk * 2 > text.chars().count().max(1)
 }
 
+const PROOFREAD_SYSTEM: &str = "You are a meticulous manga proofreader.\n\
+You compare each numbered source line with its translation and fix two kinds of mistakes:\n\
+- source OCR errors (missing or extra characters, wrong kana or kanji, merged or split words);\n\
+- translation errors (wrong meaning, omitted words, untranslated fragments, wrong names).\n\
+You keep changes minimal: if a line is already right, you return it unchanged.\
+Never delete words, interjections, stutters or onomatopoeia, never merge or split lines, and never over-polish intentional casual speech: only fix clear mistakes, keep the character's voice.\
+You always keep the exact \"<|number|>\" prefix and the \"||\" separator, and never add notes.";
+
+/// Split one proofread line on the first `||` separator.
+fn split_pair(line: &str) -> Option<(String, String)> {
+    // defensive: tolerate a stray `<|n|>` prefix left by the model
+    static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PREFIX.get_or_init(|| {
+        regex::Regex::new(r"^\s*<\s*\|?\s*\d+\s*\|?\s*>\s*").expect("valid regex")
+    });
+    let line = re.replace(line, "");
+    let (src, trg) = line.split_once("||")?;
+    let (src, trg) = (src.trim(), trg.trim());
+    if src.is_empty() || trg.is_empty() {
+        return None;
+    }
+    Some((src.to_owned(), trg.to_owned()))
+}
+
 /// Split a completion into one translation per expected line (same tolerant
 /// `<|n|>` parsing as custom-openai).
 fn parse_numbered(content: &str, expected: usize) -> Vec<String> {
@@ -476,6 +500,52 @@ impl LocalLlamaTranslator {
             text: out,
             lang: Some(*to),
         })
+    }
+
+    /// One proofread pass over (source, translation) pairs using the same
+    /// in-process model as translation: the model sees `<|n|> source ||
+    /// translation` lines and returns the same shape with fixes applied.
+    /// Lines it mangles or drops keep their original pair.
+    pub async fn proofread_pairs(
+        &self,
+        pairs: &[(String, String)],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(self.lines_per_request) {
+            let numbered = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, (src, trg))| format!("<|{}|> {src} || {trg}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let messages = vec![
+                ("system".to_owned(), PROOFREAD_SYSTEM.to_owned()),
+                ("user".to_owned(), numbered),
+            ];
+            let max_tokens = self.max_tokens;
+            let content = tokio::task::spawn_blocking(move || {
+                generate_blocking(&messages, max_tokens, 0.1)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("local-llama proofread task join: {e}"))?;
+            match content {
+                Ok(content) => {
+                    let lines = parse_numbered(&content, chunk.len());
+                    for (i, pair) in chunk.iter().enumerate() {
+                        let fixed = lines
+                            .get(i)
+                            .and_then(|l| split_pair(l))
+                            .unwrap_or_else(|| pair.clone());
+                        out.push(fixed);
+                    }
+                }
+                Err(err) => {
+                    warn!("local-llama proofread batch failed, keeping originals: {err}");
+                    out.extend(chunk.iter().cloned());
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

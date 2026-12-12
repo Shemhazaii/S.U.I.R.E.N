@@ -44,14 +44,13 @@
   "mask": "RefinedMask"
  },
  "translator": {
-  "target": {
-   "translator": "CustomOpenAi",
-   "target": "en"
-  },
-  "filter_lang": [
-   "en"
-  ],
-  "pre_dict": null
+   "target": {
+     "translator": "LocalLlama",
+     "target": "en"
+   },
+   "proofread": true,
+   "filter_lang": ["en"],
+   "pre_dict": null
  },
  "render": {
   "renderer": "Raw"
