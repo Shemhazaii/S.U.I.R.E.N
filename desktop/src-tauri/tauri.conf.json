@@ -51,7 +51,7 @@
       "binaries/simple-runtime"
     ],
     "resources": [
-      "ort/libonnxruntime.so.1.32.0",
+      "ort/*",
       "llama/*",
       "fonts/*"
     ]

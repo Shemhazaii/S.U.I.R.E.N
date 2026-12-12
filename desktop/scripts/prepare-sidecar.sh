@@ -15,25 +15,23 @@ cp ../engine-rust/target/release/simple-runtime \
 
 mkdir -p src-tauri/ort
 cp ../engine-rust/ort-dylib/libonnxruntime.so.1.32.0 src-tauri/ort/
+# CUDA execution provider: without these two the packaged engine silently
+# falls back to CPU ("Execution provider CUDA failed: ...providers_shared.so
+# No such file or directory" in the engine log). TensorRT is intentionally
+# not shipped (~200 MB we never enable).
+for lib in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so; do
+  cp ../engine-rust/ort-dylib/$lib src-tauri/ort/
+done
 
-# bundled translator runtime: llama-server CUDA build (shim + ggml/llama libs).
-# Only real files, renamed to their SONAME (.so.1): tauri's resource glob
-# follows symlinks and would ship every link as a full copy (92 MB x3!).
-LLAMA_BIN="${LLAMA_BIN:-$HOME/Projects/llama.cpp-cuda/build/bin}"
-rm -rf src-tauri/llama && mkdir -p src-tauri/llama
-( cd "$LLAMA_BIN"
-  for f in libggml-base.so.* libggml-cpu.so.* libggml-cuda.so.* \
-           libggml.so.* libllama.so.* libllama-common.so.* libmtmd.so.*; do
-    [ -L "$f" ] && continue            # skip the symlink aliases
-    base="${f%%.so*}"
-    cp "$f" "$OLDPWD/src-tauri/llama/$base.so.1"
-  done
-  cp libllama-server-impl.so libllama-server-impl.so.1 "$OLDPWD/src-tauri/llama/" 2>/dev/null || cp libllama-server-impl.so "$OLDPWD/src-tauri/llama/"
-  cp llama-server "$OLDPWD/src-tauri/llama/" )
+# translator runtime: the engine loads the GGUF in-process (local-llama
+# crate) via the VENDORED llama.cpp shared build below — no llama-server
+# sidecar ships. (Historical: an external CUDA llama-server set used to be
+# bundled here; it only added ~250 MB and a permanently resident VRAM model.)
 
 # engine-local-llama runtime: simple-runtime links the llama-cpp-2 vendored
-# SHARED build (SONAME .so.0) — bundle those too; distinct filenames from the
-# llama-server set above, resolved via the same LD_LIBRARY_PATH resource dir.
+# SHARED build (SONAME .so.0) — bundle those; the engine resolves them via
+# the llama resource dir on LD_LIBRARY_PATH.
+rm -rf src-tauri/llama && mkdir -p src-tauri/llama
 VEND="$(ls -d ../engine-rust/target/release/build/llama-cpp-sys-2-*/out/build/bin | head -1)"
 echo "vendored llama libs: $VEND"
 ( cd "$VEND"
@@ -43,4 +41,4 @@ echo "vendored llama libs: $VEND"
     base="${f%%.so.0.*}"
     cp "$f" "$OLDPWD/src-tauri/llama/$base.so.0"
   done )
-echo "sidecars ready ($T; llama from $LLAMA_BIN)"
+echo "sidecars ready ($T; engine llama from $VEND)"

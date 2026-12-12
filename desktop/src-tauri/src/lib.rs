@@ -3,14 +3,12 @@
 //!
 //! The engine ONNX models (~750 MB) and the translator GGUF are fetched on
 //! demand through the service model-download API (setup wizard in the
-//! dashboard); a CUDA llama-server build is bundled too and auto-starts only
-//! when nothing already answers on the translator endpoint — see
+//! dashboard); the translator GGUF runs INSIDE the engine (local_llama), so
+//! no llama-server sidecar process exists at all — see
 //! desktop/README.md. When files arrive while the app is running, a watcher
-//! thread starts the engine / llama-server without needing a relaunch.
-//! SUIREN_NO_SIDECAR=1 skips the service, SUIREN_NO_ENGINE=1 the engine,
-//! SUIREN_NO_LLAMA=1 the translator runtime.
+//! thread starts the engine without needing a relaunch.
+//! SUIREN_NO_SIDECAR=1 skips the service, SUIREN_NO_ENGINE=1 the engine.
 
-use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,19 +32,8 @@ fn sidecar_bin(name: &str) -> PathBuf {
 
 struct Service(Mutex<Option<std::process::Child>>);
 struct Engine(Mutex<Option<std::process::Child>>);
-struct Llama(Mutex<Option<std::process::Child>>);
-
-/// Where/how to (re)spawn llama-server; set once during setup so Tauri
-/// commands can restart it when the user flips GPU/CPU mode.
-struct LlamaCtx(std::sync::OnceLock<(std::path::PathBuf, String)>);
 /// Engine root, set once during setup so the EP toggle can respawn the engine.
 struct EngineCtx(std::sync::OnceLock<std::path::PathBuf>);
-
-fn llama_cpu_flag(data_dir: &Path) -> bool {
-    std::fs::read_to_string(data_dir.join("llama-cpu"))
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
-}
 
 /// True when the engine's ONNX models (detector/OCR/inpainter) may run on the
 /// GPU. Default false: the translator GGUF usually fills the card, and an
@@ -55,36 +42,6 @@ fn engine_gpu_flag(data_dir: &Path) -> bool {
     std::fs::read_to_string(data_dir.join("engine-gpu"))
         .map(|s| s.trim() == "1")
         .unwrap_or(false)
-}
-
-/// True when the translator runs inside the engine process
-/// (translator=local_llama) and the llama-server sidecar is not started at
-/// all — one less process, and the GGUF only occupies VRAM during the
-/// translate stage. Opt-in via the UI toggle.
-fn engine_llama_flag(data_dir: &Path) -> bool {
-    std::fs::read_to_string(data_dir.join("engine-llama"))
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
-}
-
-/// True when something (llama-server, Strata, anything) already answers on
-/// the translator endpoint's host:port — then we must NOT start a second one.
-fn endpoint_live(base: &str) -> bool {
-    let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
-    let hostport = rest.split('/').next().unwrap_or("");
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().unwrap_or(0)),
-        None => (hostport, if base.starts_with("https") { 443 } else { 80 }),
-    };
-    if host.is_empty() || port == 0 {
-        return false;
-    }
-    match (host, port).to_socket_addrs() {
-        Ok(addrs) => addrs
-            .map(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(800)).is_ok())
-            .any(|ok| ok),
-        Err(_) => false,
-    }
 }
 
 /// Prefer the flagship model, then lighter ones; last resort: any GGUF in the
@@ -249,156 +206,6 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     }
 }
 
-/// Spawn llama-server when the endpoint is dead and a GGUF exists.
-/// Returns: true = started, false = skipped on purpose or failed (stop trying).
-fn try_start_llama(app: &AppHandle, engine_root: &Path, base: &str) -> bool {
-    if endpoint_live(base) {
-        eprintln!("suiren: translator endpoint {base} already live, not starting llama-server");
-        return true;
-    }
-    if app
-        .path()
-        .app_data_dir()
-        .map(|d| engine_llama_flag(&d))
-        .unwrap_or(false)
-    {
-        eprintln!("suiren: translator runs in-engine (local_llama), skipping llama-server");
-        return false;
-    }
-    let preferred = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .and_then(|d| std::fs::read_to_string(d.join("llama-model")).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let gguf = match find_gguf(engine_root, preferred.as_deref()) {
-        Some(g) => g,
-        None => return false, // not downloaded yet — the watcher will retry
-    };
-    // NOTE: shipped as bundled resources (NOT externalBin):
-    // linuxdeploy's libdep scan over usr/bin sidecars would
-    // copy the host's entire CUDA stack (cublasLt ~550 MB,
-    // driver stub) into the AppImage. Resource dirs are not
-    // scanned, and we spawn the shim ourselves.
-    let llama_dir = app
-        .path()
-        .resolve("llama", tauri::path::BaseDirectory::Resource)
-        .unwrap_or_default();
-    // llama.cpp's Windows prebuilt ships llama-server.exe + its DLLs flat in
-    // one dir (the loader picks them up from the exe dir, no PATH needed).
-    #[cfg(windows)]
-    let llama_bin = llama_dir.join("llama-server.exe");
-    #[cfg(not(windows))]
-    let llama_bin = llama_dir.join("llama-server");
-    if !llama_bin.is_file() {
-        eprintln!("suiren: bundled llama runtime missing under {}; starting external llama or Strata instead", llama_dir.display());
-        return true; // do not keep watching for a GGUF we cannot run
-    }
-    let port = base
-        .split_once("://")
-        .map(|(_, r)| r.split('/').next().unwrap_or("").rsplit_once(':').map(|(_, p)| p.to_string()))
-        .flatten()
-        .unwrap_or_else(|| "8180".to_string());
-    // Bundled llama .so set deliberately excludes the CUDA
-    // runtime stack (kept on the host), so extend the library
-    // search path with the usual CUDA locations.
-    let mut libpath = llama_dir.to_string_lossy().into_owned();
-    for dir in ["/usr/local/cuda/lib64", "/opt/cuda/lib64", "/usr/lib/cuda"] {
-        if Path::new(dir).is_dir() {
-            libpath.push(':');
-            libpath.push_str(dir);
-        }
-    }
-    // User-selectable inference device (llama-cpu flag file, flipped from
-    // the UI). CPU mode: no GPU layers, no VRAM fit logic.
-    let cpu = llama_cpu_flag(
-        &app.path()
-            .app_data_dir()
-            .unwrap_or_default(),
-    );
-    let (ngl, fit) = if cpu { ("0", "off") } else { ("99", "on") };
-    let spawned = std::process::Command::new(&llama_bin)
-        .args([
-            "-m",
-            &gguf.to_string_lossy(),
-            "-c",
-            "4096",
-            "-ngl",
-            ngl,
-            "-fa",
-            "on",
-            "--fit",
-            fit,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port,
-        ])
-        // GPU mode: park the model in RAM after 2 idle minutes so the engine
-        // (or anything else) can use VRAM while the user edits; the next
-        // translate request wakes it back up automatically.
-        .args(if cpu {
-            Vec::new()
-        } else {
-            vec!["--sleep-idle-seconds", "120"]
-        })
-        .env("LD_LIBRARY_PATH", &libpath)
-        .spawn();
-    match spawned {
-        Ok(child) => {
-            *app.state::<Llama>().0.lock().unwrap() = Some(child);
-            eprintln!(
-                "suiren: llama-server sidecar starting on :{port} (model {}, {})",
-                gguf.file_name().unwrap_or_default().to_string_lossy(),
-                if cpu { "CPU" } else { "GPU" }
-            );
-            if !cpu {
-                // VRAM may be occupied by games/other models: a GPU-mode load
-                // dies fast. Watch our own child; on abnormal exit switch to
-                // CPU once and remember it (health dots go green again).
-                let app2 = app.clone();
-                let base2 = base.to_string();
-                std::thread::spawn(move || {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                    while std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        if endpoint_live(&base2) {
-                            return; // model loaded, done watching
-                        }
-                        let died = {
-                            let st = app2.state::<Llama>();
-                            let mut g = st.0.lock().unwrap();
-                            match g.as_mut() {
-                                Some(c) => matches!(c.try_wait(), Ok(Some(st)) if !st.success()),
-                                // handle replaced on purpose (toggle/restart)
-                                None => return,
-                            }
-                        };
-                        if died {
-                            eprintln!(
-                                "suiren: GPU translator died (VRAM busy?);                                  falling back to CPU inference"
-                            );
-                            if let Ok(dir) = app2.path().app_data_dir() {
-                                let _ = std::fs::write(dir.join("llama-cpu"), "1");
-                            }
-                            if let Some((root, b)) = app2.state::<LlamaCtx>().0.get() {
-                                try_start_llama(&app2, root, b);
-                            }
-                            return;
-                        }
-                    }
-                });
-            }
-            true
-        }
-        Err(e) => {
-            eprintln!("suiren: llama-server sidecar failed: {e}");
-            true // spawn error: retrying the same binary makes no sense
-        }
-    }
-}
-
 /// Stable install-local APP_KEY (generated once, kept in the app data dir).
 /// The service refuses API routes without framework config, and the sidecar
 /// has no service-rust/.env next to it, so we pass every key explicitly.
@@ -418,30 +225,6 @@ fn app_key(data_dir: &Path) -> Result<String, String> {
     Ok(key)
 }
 
-/// true = translator runs CPU-only.
-#[tauri::command]
-fn get_llama_mode(app: tauri::AppHandle) -> bool {
-    llama_cpu_flag(&app.path().app_data_dir().unwrap_or_default())
-}
-
-/// Flip GPU/CPU inference and restart llama-server so it takes effect now.
-#[tauri::command]
-fn set_llama_mode(app: tauri::AppHandle, cpu: bool) -> Result<bool, String> {
-    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::write(data_dir.join("llama-cpu"), if cpu { "1" } else { "0" })
-        .map_err(|e| e.to_string())?;
-    if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-        // give the port a beat to be released
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
-        try_start_llama(&app, root, base);
-    }
-    Ok(cpu)
-}
-
 /// Filename of the GGUF llama-server loads ("" = auto: heuristics order).
 #[tauri::command]
 fn get_llama_model(app: tauri::AppHandle) -> String {
@@ -455,19 +238,20 @@ fn get_llama_model(app: tauri::AppHandle) -> String {
         .unwrap_or_default()
 }
 
-/// Pick the GGUF llama-server loads and restart it so the swap happens now.
+/// Pick the GGUF the in-engine translator loads and restart the engine so
+/// the swap takes effect now (LOCAL_LLAMA_MODEL is read at engine launch).
 #[tauri::command]
 fn set_llama_model(app: tauri::AppHandle, filename: String) -> Result<String, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::write(data_dir.join("llama-model"), filename.trim())
         .map_err(|e| e.to_string())?;
-    if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
+    if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
-        try_start_llama(&app, root, base);
+    if let Some(root) = app.state::<EngineCtx>().0.get() {
+        start_engine(&app, root);
     }
     Ok(filename)
 }
@@ -497,32 +281,6 @@ fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
     Ok(gpu)
 }
 
-/// true = the translator runs inside the engine (local_llama) and no
-/// llama-server sidecar is started.
-#[tauri::command]
-fn get_engine_llama(app: tauri::AppHandle) -> bool {
-    engine_llama_flag(&app.path().app_data_dir().unwrap_or_default())
-}
-
-/// Move the translator between the llama-server sidecar and the engine
-/// process. The engine already carries LOCAL_LLAMA_MODEL, so no engine
-/// restart is needed — turning it on kills the sidecar, off restarts it.
-#[tauri::command]
-fn set_engine_llama(app: tauri::AppHandle, on: bool) -> Result<bool, String> {
-    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::write(data_dir.join("engine-llama"), if on { "1" } else { "0" })
-        .map_err(|e| e.to_string())?;
-    if on {
-        if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    } else if let Some((root, base)) = app.state::<LlamaCtx>().0.get() {
-        try_start_llama(&app, root, base);
-    }
-    Ok(on)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -536,18 +294,12 @@ pub fn run() {
         })
         .manage(Service(Mutex::new(None)))
         .manage(Engine(Mutex::new(None)))
-        .manage(Llama(Mutex::new(None)))
-        .manage(LlamaCtx(std::sync::OnceLock::new()))
         .manage(EngineCtx(std::sync::OnceLock::new()))
         .invoke_handler(tauri::generate_handler![
-            get_llama_mode,
-            set_llama_mode,
             get_llama_model,
             set_llama_model,
             get_engine_mode,
-            set_engine_mode,
-            get_engine_llama,
-            set_engine_llama
+            set_engine_mode
         ])
         .setup(|app| {
             // On Linux: no native menu bar. tauri.linux.conf.json runs the
@@ -659,42 +411,14 @@ pub fn run() {
                 true
             };
 
-            // translator runtime: bundled llama-server, only when nothing
-            // already answers on the endpoint; a GGUF that arrives later is
-            // picked up by the watcher — no relaunch needed.
-            let watch_llama = if std::env::var_os("SUIREN_NO_LLAMA").is_some() {
-                eprintln!("suiren: SUIREN_NO_LLAMA set, translator runtime left to the user");
-                false
-            } else {
-                let base = std::env::var("CUSTOM_OPENAI_API_BASE")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8180/v1".to_string());
-                let _ = app
-                    .state::<LlamaCtx>()
-                    .0
-                    .set((engine_root.clone(), base.clone()));
-                // false = GGUF not there yet → keep watching; true = started /
-                // endpoint already live / fatal spawn error → done
-                !try_start_llama(&handle, &engine_root, &base)
-            };
-
-            // watcher: start whatever was gated at boot, once its files show up
-            if watch_engine || watch_llama {
-                let base = std::env::var("CUSTOM_OPENAI_API_BASE")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8180/v1".to_string());
+            // watcher: start the engine once its model files show up
+            if watch_engine {
                 std::thread::spawn(move || {
-                    let mut eng = watch_engine;
-                    let mut llm = watch_llama;
-                    while eng || llm {
+                    while !engine_models_ready(&engine_root) {
                         std::thread::sleep(std::time::Duration::from_secs(5));
-                        if eng && engine_models_ready(&engine_root) {
-                            eprintln!("suiren: engine models ready, starting engine sidecar");
-                            start_engine(&handle, &engine_root);
-                            eng = false;
-                        }
-                        if llm && try_start_llama(&handle, &engine_root, &base) {
-                            llm = false;
-                        }
                     }
+                    eprintln!("suiren: engine models ready, starting engine sidecar");
+                    start_engine(&handle, &engine_root);
                 });
             }
             Ok(())
@@ -703,9 +427,6 @@ pub fn run() {
         .expect("error while building Suiren desktop")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(mut child) = app.state::<Llama>().0.lock().unwrap().take() {
-                    let _ = child.kill();
-                }
                 if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
                     let _ = child.kill();
                 }

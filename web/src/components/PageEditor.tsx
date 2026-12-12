@@ -952,6 +952,16 @@ export default function PageEditor({
     ctx.textBaseline = 'alphabetic';
     const fill = fillOf(b, opts);
     const outW = opts.outW > 0 ? opts.outW : Math.max(2, fs / 9);
+    // block.angle rotates the lettering around the box center, mirroring the
+    // engine renderer and the rotated inline textarea preview
+    const angC = Number(b.angle) || 0;
+    ctx.save();
+    if (angC) {
+      const ccx = box.x + box.w / 2 - dx;
+      ctx.translate(ccx, cy);
+      ctx.rotate((angC * Math.PI) / 180);
+      ctx.translate(-ccx, -cy);
+    }
     lines.forEach((ln, i) => {
       if (!ln) return;
       const y = cy - totalH / 2 + i * lh + lh * 0.78;
@@ -965,6 +975,7 @@ export default function PageEditor({
       ctx.fillStyle = fill;
       ctx.fillText(ln, x, y);
     });
+    ctx.restore();
   }
 
   function paintBlocks(ctx: CanvasRenderingContext2D, skip = -1) {
@@ -2116,16 +2127,25 @@ function BlockBox({
       onChange(withBox(d.block, { x: d.box.x + mvx, y: d.box.y + mvy, w: d.box.w, h: d.box.h }));
       return;
     }
-    // 8-direction resize: edge chars n/s/e/w anchor the opposite side
+    // 8-direction resize: edge chars n/s/e/w anchor the opposite side.
+    // Screen pointer deltas are rotated into the box's LOCAL axes first, so
+    // a handle drag still pushes its own edge when the block is rotated.
     let { x, y, w, h } = d.box;
-    if (d.mode.includes('e')) w = Math.max(30, d.box.w + mvx);
+    let lx = mvx, ly = mvy;
+    const angRad = ((Number(block.angle) || 0) * Math.PI) / 180;
+    if (angRad) {
+      const ca = Math.cos(angRad), sa = Math.sin(angRad);
+      lx = mvx * ca + mvy * sa;
+      ly = -mvx * sa + mvy * ca;
+    }
+    if (d.mode.includes('e')) w = Math.max(30, d.box.w + lx);
     if (d.mode.includes('w')) {
-      w = Math.max(30, d.box.w - mvx);
+      w = Math.max(30, d.box.w - lx);
       x = d.box.x + d.box.w - w;
     }
-    if (d.mode.includes('s')) h = Math.max(24, d.box.h + mvy);
+    if (d.mode.includes('s')) h = Math.max(24, d.box.h + ly);
     if (d.mode.includes('n')) {
-      h = Math.max(24, d.box.h - mvy);
+      h = Math.max(24, d.box.h - ly);
       y = d.box.y + d.box.h - h;
     }
     onChange(withBox(d.block, { x, y, w, h }));
@@ -2152,11 +2172,16 @@ function BlockBox({
   if (block.italic) editStyle.fontStyle = 'italic';
   if (ls) editStyle.letterSpacing = `${ls * scale}px`;
   {
-    const ang = Number(block.angle) || 0;
+    // rotation lives on the bracket wrappers (ring, corners, band, handles,
+    // knob all rotate with the block); the textarea only keeps the text-level
+    // skew so the angle is never applied twice
     const sk = Number(block.skew_x) || 0;
-    if (ang || sk)
-      editStyle.transform = `rotate(${ang}deg)${sk ? ` skewX(${sk}deg)` : ''}`;
+    if (sk) editStyle.transform = `skewX(${sk}deg)`;
   }
+  const brAng = Number(block.angle) || 0;
+  const brTransform: React.CSSProperties | undefined = brAng
+    ? { transform: `rotate(${brAng}deg)` }
+    : undefined;
   editStyle.color = fillOf(block, opts);
   if (opts.outOn) {
     const o = Math.max(1, (opts.outW || 2) * scale);
@@ -2172,6 +2197,10 @@ function BlockBox({
     <>
       {/* placement bracket: the ACTUAL render target (block geometry) */}
       <div className="absolute pointer-events-none group/br" style={{ left, top, width, height }}>
+        {/* bracket visuals + inline editor + handles rotate with block.angle;
+            split into two wrappers so the floating type bar (rendered
+            between them) stays upright */}
+        <div className="absolute inset-0" style={brTransform}>
         {/* selection ring (Layers panel <-> canvas sync) */}
         {selected && (
           <div className="absolute -inset-[2px] outline outline-2 outline-offset-1 outline-rose-500/80 pointer-events-none" />
@@ -2189,6 +2218,7 @@ function BlockBox({
           onPointerUp={onPointerUp}
           title="geser area penempatan teks"
         />
+        </div>
         {/* floating type bar: hovers right above the
             clicked text; flips below the block when there is no room on top */}
         {selected && (
@@ -2280,6 +2310,7 @@ function BlockBox({
             </button>
           </div>
         )}
+        <div className="absolute inset-0" style={brTransform}>
         {/* safe text band (engine inset padding); click to select+edit inline */}
         <div
           className={
@@ -2343,7 +2374,7 @@ function BlockBox({
           <div
             key={mode}
             className={
-              'absolute w-3 h-3 rounded-[2px] border border-sky-500 pointer-events-auto ' +
+              'absolute w-2 h-2 rounded-[2px] border border-sky-500 pointer-events-auto ' +
               (mode === 'se' ? 'bg-sky-500' : 'bg-white hover:bg-sky-300 opacity-80')
             }
             style={{
@@ -2358,6 +2389,7 @@ function BlockBox({
             onPointerUp={onPointerUp}
           />
         ))}
+        </div>
         {/* per-block controls now live INSIDE the floating type bar below —
             a separate row here used to sit exactly where the rotate knob is */}
       </div>
