@@ -1,3 +1,4 @@
+mod bubbles;
 mod detector;
 mod dict;
 mod inpainter;
@@ -42,7 +43,10 @@ impl Models {
             save_img(&img, &debug_path.join("0_input.png"))?;
         }
 
-        let (areas, mut mask) = self.run_detector(&img, &config.detector, &ip).await?;
+        let det = self.run_detector(&img, &config.detector, &ip).await?;
+        let areas = det.textlines;
+        let mut mask = det.mask;
+        let bubble_mask = det.bubbles;
         if let Some(debug_path) = &debug_path {
             save_mask(&mask, &debug_path.join("1_mask_raw.png"))?;
             save_json(&areas, &debug_path.join("1_quadrilateral.json"))?;
@@ -149,13 +153,42 @@ impl Models {
             )?;
         }
 
-        let textblocks = self.run_post_dict(textblocks, &config.translator)?;
+        let mut textblocks = self.run_post_dict(textblocks, &config.translator)?;
+
+        // Koharu-style: when the detector segmented real speech balloons
+        // (RF-DETR `bubble` class), outline each block with that segmentation
+        // rather than the renderer's enclosed-light-region heuristic, which
+        // leaks onto white body/bed art on busy pages.
+        bubbles::assign_detected_bubbles(&mut textblocks, bubble_mask.as_ref());
+
+        // RF-DETR's mask is an instance segmentation that already hugs the
+        // glyphs; FitText's re-fit (built for polygon detectors like DBNet)
+        // dilates by ~30% of text height, which drags surrounding line art,
+        // screentone and bubble borders into the repaint window — the model
+        // fills that band soft and the page reads as blurry patches. Use the
+        // mask as-is with a fixed 3px grow (Koharu's policy) instead.
+        let mask_ref_cfg = if matches!(config.detector.detector, crate::settings::Detector::RfDetr)
+            && config.mask_refinement.method == ::mask_refinement::Method::FitText
+        {
+            info!("Mask refinement: RfDetr glyph mask detected, switching FitText -> Raw (7px grow)");
+            crate::settings::MaskRefinementSettings {
+                method: ::mask_refinement::Method::Raw,
+                // The RfDetr mask head is a fixed 288px grid upsampled to page
+                // size: stair-stepped and ~2-4px short of the stroke edges on
+                // brush SFX. Grow wider than Koharu's 3px (their masks come
+                // from a 1920px input) so windowed LaMa gets the whole glyph.
+                kernel_size: 7,
+                ..config.mask_refinement.clone()
+            }
+        } else {
+            config.mask_refinement.clone()
+        };
 
         let mut mask_refined = Models::run_mask_refinement(
             &upscaled_img,
             &mask,
             &textblocks,
-            &config.mask_refinement,
+            &mask_ref_cfg,
             &ip,
         )?;
 

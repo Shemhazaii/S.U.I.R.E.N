@@ -33,6 +33,13 @@ use crate::{
 pub enum Method {
     FitText,
     FillMask,
+    /// No re-fit at all: the detector's mask is used as-is, grown by
+    /// `kernel_size` pixels. For instance-segmentation detectors (RF-DETR)
+    /// whose mask is already glyph-shaped — `FitText`'s refit dilates by
+    /// ~30% of the text height, which makes the inpainter repaint line art
+    /// and bubble borders around the letters. Mirrors Koharu's fixed 3px
+    /// lettering-mask grow (koharu-pipeline detect/layers, GROW=3).
+    Raw,
 }
 
 pub fn expand(furi: bool, lines: &[[MyPoint; 4]], mask: &Mask) -> Vec<Quadrilateral> {
@@ -151,6 +158,35 @@ pub fn dispatch(
             (size.0 as i64, size.1 as i64),
             textlines.iter().map(|v| v.aabb()).collect::<Vec<_>>(),
         ),
+        Method::Raw => {
+            // The detector's own mask, binarized and grown by kernel_size
+            // pixels on every side (OpenCV dilate grows by half the kernel,
+            // so kernel 2k+1 = k px). No component refit, no text-size-scaled
+            // dilation: the model repaints the glyphs and nothing else.
+            let mut bin = raw_mask_.as_ref().data.clone();
+            bin.iter_mut()
+                .for_each(|v| *v = if *v > 127 { 255 } else { 0 });
+            if kernel_size > 0 {
+                let k = 2 * kernel_size + 1;
+                let ones = vec![1_u8; (k as usize) * (k as usize)];
+                let kern = Mat::from_slice(&ones)?;
+                let kern = kern.reshape(1, k)?;
+                let m = Mat::from_slice(&bin)?;
+                let m = m.reshape(1, size.1 as i32)?;
+                let mut grown = Mat::default();
+                dilate(
+                    &m,
+                    &mut grown,
+                    &kern,
+                    Point::new(-1, -1),
+                    1,
+                    BORDER_CONSTANT,
+                    morphology_default_border_value()?,
+                )?;
+                bin = base_util::opencv_utils::as_slice::<u8>(&mut grown).to_vec();
+            }
+            bin
+        }
     };
 
     if ignore_bubble < 1 || ignore_bubble > 50 {

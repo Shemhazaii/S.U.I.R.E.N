@@ -92,9 +92,15 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16) -> Vec<Window> {
         })
         .collect();
 
-    // Merge overlapping (or touching) windows until stable. Merging may exceed the
-    // cap; that is acceptable — merged windows share one model call; the
-    // merge while the overlap stays within about a megapixel.
+    // Merge overlapping (or touching) windows, but never into a blob larger
+    // than the model's own working size: on dense pages (wall-to-wall SFX)
+    // unrestricted merging chains every component into one page-sized window,
+    // which the cost gate below then rejects — dropping back to the shrunken
+    // whole-page pass, exactly the blurry path windows exist to avoid. A merge
+    // that would push either side past the cap (or past the page's own model
+    // pass cost) is skipped; the windows simply overlap and each is inpainted
+    // separately, with the caller keeping only mask pixels from each result.
+    let merge_cap = cap;
     loop {
         let mut merged = false;
         'outer: for i in 0..wins.len() {
@@ -102,15 +108,14 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16) -> Vec<Window> {
                 let (ax0, ay0, ax1, ay1) = wins[i];
                 let (bx0, by0, bx1, by1) = wins[j];
                 if ax0 <= bx1 + 1 && bx0 <= ax1 + 1 && ay0 <= by1 + 1 && by0 <= ay1 + 1 {
-                    wins[i] = (
-                        ax0.min(bx0),
-                        ay0.min(by0),
-                        ax1.max(bx1),
-                        ay1.max(by1),
-                    );
-                    wins.swap_remove(j);
-                    merged = true;
-                    break 'outer;
+                    let (nx0, ny0) = (ax0.min(bx0), ay0.min(by0));
+                    let (nx1, ny1) = (ax1.max(bx1), ay1.max(by1));
+                    if (nx1 - nx0 + 1) <= merge_cap && (ny1 - ny0 + 1) <= merge_cap {
+                        wins[i] = (nx0, ny0, nx1, ny1);
+                        wins.swap_remove(j);
+                        merged = true;
+                        break 'outer;
+                    }
                 }
             }
         }

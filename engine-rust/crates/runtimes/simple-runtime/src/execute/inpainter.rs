@@ -78,11 +78,14 @@ impl Models {
                 (config.inpainting_size as f64 / img.width.max(img.height) as f64).min(1.0);
             let page_cost = (img.width as f64 * scale) * (img.height as f64 * scale);
             let sum_area: u64 = windows.iter().map(|w| w.area()).sum();
-            // Windows are only worth it while they stay clearly cheaper than one
-            // page-sized pass; otherwise (or if there are many) fall back to it.
+            // Windows exist for quality, not cost: they keep the model at the
+            // page's own scale, while a page pass shrinks the whole artwork
+            // (dense SFX pages shrink to ~0.5x and repaint soft). So windows
+            // win even at several times the shrunk-page pixel cost; the caps
+            // below only bound runaway fan-out (huge windows, tiny speckles).
             if !windows.is_empty()
-                && windows.len() <= 8
-                && (sum_area as f64) <= page_cost * 0.7
+                && windows.len() <= 40
+                && (sum_area as f64) <= page_cost * 12.0
             {
                 windowed = true;
                 info!(
