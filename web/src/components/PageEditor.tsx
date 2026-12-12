@@ -2194,13 +2194,13 @@ function BlockBox({
         {selected && (
           <div
             className="absolute flex items-center gap-1 px-1.5 py-1 rounded-md border border-rose-400 bg-white/95 shadow-lg text-[10px] text-neutral-900 whitespace-nowrap pointer-events-auto"
-            style={top > 44 ? { bottom: '100%', marginBottom: 10, left: 0, zIndex: 6 } : { top: '100%', marginTop: 26, left: 0, zIndex: 6 }}
+            style={top > 44 ? { bottom: '100%', marginBottom: 10, left: 0, zIndex: 6 } : { top: '100%', marginTop: 34, left: 0, zIndex: 6 }}
             onPointerDown={(e) => e.stopPropagation()}
           >
             <select
               value={typeof block.family === 'string' ? block.family : ''}
               onChange={(e) => onStyle({ family: e.target.value || null })}
-              className="h-5 max-w-[110px] rounded border border-neutral-300 bg-white text-[10px] px-0.5"
+              className="h-5 w-auto min-w-[92px] max-w-[180px] rounded border border-neutral-300 bg-white text-[10px] px-0.5"
               title="font blok ini"
             >
               <option value="">Ikut global</option>
@@ -2246,6 +2246,30 @@ function BlockBox({
               className="w-5 h-5 border rounded p-0"
               title="warna teks blok ini"
             />
+            <input
+              type="number"
+              min={0}
+              max={200}
+              placeholder="px"
+              className="w-10 h-5 text-[10px] rounded bg-white border border-neutral-300 text-neutral-900 px-0.5"
+              value={block.fixed_size ?? ''}
+              onFocus={() => { snapSize.current = false; }}
+              onKeyDown={routeUndoRedo(snapSize)}
+              onChange={(e) => {
+                if (!snapSize.current) { snapSize.current = true; onEditStart(); }
+                const v = Number(e.target.value);
+                onChange({ ...block, fixed_size: v > 0 ? v : null });
+              }}
+              title="ukuran font px untuk blok ini (kosong = auto / ikut Ukuran global)"
+            />
+            <button
+              type="button"
+              onClick={onDelete}
+              className="h-5 w-5 flex items-center justify-center rounded border border-neutral-300 bg-white text-red-600 hover:bg-red-50"
+              title="hapus blok"
+            >
+              <Trash2 className="size-3" />
+            </button>
             <button
               type="button"
               onClick={() => onStyle({ family: null, italic: null, weight: null, letter_spacing: null, line_height: null, align: null, fg_color: null })}
@@ -2334,38 +2358,8 @@ function BlockBox({
             onPointerUp={onPointerUp}
           />
         ))}
-        {/* per-block controls: pinned font size + delete */}
-        {selected && (
-          <div
-            className="absolute left-0 flex items-center gap-1"
-            style={{ top: '100%', marginTop: 8, zIndex: 4 }}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <input
-              type="number"
-              min={0}
-              max={200}
-              placeholder="auto"
-              className="w-12 h-5 text-[10px] rounded bg-white/95 border border-sky-500/70 text-neutral-900 px-0.5"
-              value={block.fixed_size ?? ''}
-              onFocus={() => { snapSize.current = false; }}
-              onKeyDown={routeUndoRedo(snapSize)}
-              onChange={(e) => {
-                if (!snapSize.current) { snapSize.current = true; onEditStart(); }
-                const v = Number(e.target.value);
-                onChange({ ...block, fixed_size: v > 0 ? v : null });
-              }}
-              title="ukuran font px untuk blok ini (kosong = auto / ikut Ukuran global)"
-            />
-            <button
-              className="h-5 px-1.5 flex items-center rounded bg-white/95 border border-sky-500/70 text-red-600 hover:bg-red-50"
-              onClick={onDelete}
-              title="hapus blok"
-            >
-              <Trash2 className="size-3" />
-            </button>
-          </div>
-        )}
+        {/* per-block controls now live INSIDE the floating type bar below —
+            a separate row here used to sit exactly where the rotate knob is */}
       </div>
     </>
   );
