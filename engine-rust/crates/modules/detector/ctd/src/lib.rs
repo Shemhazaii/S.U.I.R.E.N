@@ -5,7 +5,7 @@ use std::{ops::Deref, sync::Arc};
 use anyhow::anyhow;
 use base_util::onnx::{new_session, Providers};
 
-use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detector};
+use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detection, Detector};
 use interface_image::{ImageOp, Interpolation, Mask, RawImageCow, RawImageView};
 use interface_model::{
     impl_model_helpers, impl_model_load_helpers, Model, ModelLoad, ModelRead, ModelSource,
@@ -65,7 +65,7 @@ impl Detector for CtdDetector {
         img: RawImageCow<'_>,
         _: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         let img_ = img.view();
         let (im_w, im_h) = (img_.width, img_.height);
         let session = self.load().await?;
@@ -151,7 +151,7 @@ impl Detector for CtdDetector {
 
         let mask_refined = refine_mask::refine_mask(&img, mask, &qu, false)?;
 
-        Ok((qu, mask_refined))
+        Ok(Detection::new(qu, mask_refined))
     }
 }
 async fn det_batch_forward_ctd<'a, 'b>(
@@ -274,7 +274,7 @@ mod tests {
         data.load().await.expect("Failed to load data");
         let img = RawImage::new("./imgs/232265329-6a560438-e887-4f7f-b6a1-a61b8648f781.png")
             .expect("Failed to load image");
-        let (v, _) = data
+        let Detection { textlines: v, .. } = data
             .detect(
                 &img,
                 PreprocessorOptions::default(),

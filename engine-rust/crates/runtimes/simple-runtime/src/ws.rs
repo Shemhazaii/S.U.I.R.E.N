@@ -595,10 +595,11 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
 
         apply_custom_openai(models, cmd).await?;
 
-        let (areas, _mask) = models
+        let det = models
             .run_detector(&img, &settings.detector, &ip)
             .await
             .map_err(|e| format!("detect: {e}"))?;
+        let areas = det.textlines;
         if areas.is_empty() {
             return Ok(vec![]);
         }
@@ -1121,10 +1122,14 @@ async fn run_single(models: &mut Models, cmd: &Value) {
 
     if let Some(mut exp) = exp {
         // persist bubble outline polygons so the editor can highlight the
-        // real bubble shape when a layer is clicked (display-only field)
+        // real bubble shape when a layer is clicked (display-only field).
+        // Engine-assigned polygons (detector bubble segmentation) win; the
+        // heuristic only fills blocks the detector put in no balloon.
         let polys = png::bubble_polygons(&exp);
         for (b, p) in exp.blocks.iter_mut().zip(polys) {
-            b.bubble_polygon = p;
+            if b.bubble_polygon.is_none() {
+                b.bubble_polygon = p;
+            }
         }
         save_page_artifacts(&out_dir, &stem, &mut exp, &src).await;
         emit_progress(&job_id, "rendering");
@@ -1311,7 +1316,9 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
                 Some(mut exp) => {
                     let polys = png::bubble_polygons(&exp);
                     for (b, p) in exp.blocks.iter_mut().zip(polys) {
-                        b.bubble_polygon = p;
+                        if b.bubble_polygon.is_none() {
+                            b.bubble_polygon = p;
+                        }
                     }
                     save_page_artifacts(&out_dir, &stem, &mut exp, img_path).await;
                     let mut renderer = png::PngRenderer::with_fonts(Some(&root().join("fonts")));

@@ -2,7 +2,7 @@ use std::{ops::Deref, sync::Arc};
 
 use base_util::onnx::{new_session, Providers};
 
-use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detector};
+use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detection, Detector};
 use interface_image::{DimType, ImageOp, Interpolation, Mask, RawImageCow};
 use interface_model::{
     impl_model_helpers, impl_model_load_helpers, Model, ModelLoad, ModelRead, ModelSource,
@@ -91,7 +91,7 @@ impl Detector for DbNetDetector {
         img: RawImageCow<'_>,
         options: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         let session = self.load().await?;
         let session = session.deref();
 
@@ -173,7 +173,7 @@ impl Detector for DbNetDetector {
         let (boxes, scores) = match (boxes, scores) {
             (Some(b), Some(s)) => (b, s),
             _ => {
-                return Ok((
+                return Ok(Detection::new(
                     vec![],
                     Mask {
                         width: 0,
@@ -210,7 +210,7 @@ impl Detector for DbNetDetector {
                 img_processor.remove_border_mask(mask_resized, new_mask_width, new_mask_height);
         }
 
-        Ok((quadrilateral, mask_resized))
+        Ok(Detection::new(quadrilateral, mask_resized))
     }
 }
 

@@ -20,7 +20,7 @@ use std::{ops::Deref, sync::Arc};
 
 use base_util::onnx::{new_session, Providers};
 
-use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detector};
+use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detection, Detector};
 use interface_image::{ImageOp, Interpolation, Mask, RawImageCow};
 use interface_model::{
     impl_model_helpers, impl_model_load_helpers, Model, ModelLoad, ModelRead, ModelSource,
@@ -38,6 +38,11 @@ const STDS: [f32; 3] = [0.229, 0.224, 0.225];
 /// Recommended per-class thresholds from the model card (sigmoid scores).
 const TH_TEXT: f32 = 0.25;
 const TH_ONO: f32 = 0.30;
+/// Acceptance for the `bubble` class whose instance mask feeds the editor's
+/// balloon outlines. Higher than text/ono on purpose: a stray whole-page or
+/// body-shaped "bubble" is worse than no outline (the renderer falls back to
+/// the light-region heuristic for that block).
+const TH_BUBBLE: f32 = 0.40;
 
 pub struct RfDetrDetector {
     providers: Arc<Vec<Providers>>,
@@ -102,7 +107,7 @@ impl Detector for RfDetrDetector {
         img: RawImageCow<'_>,
         opts: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         let view = img.view();
         let (im_w, im_h) = (view.width as f32, view.height as f32);
 
@@ -144,11 +149,25 @@ impl Detector for RfDetrDetector {
         };
         let (mh, mw) = (masks.shape()[1], masks.shape()[2]); // 288 at res=1152
         let mut acc = Array2::<u8>::zeros((mh, mw));
+        let mut bubble_acc = Array2::<u8>::zeros((mh, mw));
         for i in 0..dets.shape()[0] {
             let l = labels.slice(s![i, ..]);
-            // classes: 0 text, 1 onomatopoeia, 2 bubble, 3 panel; keep 0/1
+            // classes: 0 text, 1 onomatopoeia, 2 bubble, 3 panel; keep 0/1 as
+            // textlines. The `bubble` class mask is unioned into bubble_acc for
+            // the editor's balloon outlines (Koharu-style: bubble is a
+            // first-class object, not reconstructed from white regions).
             let s_text = sigmoid(l[0]);
             let s_ono = sigmoid(l[1]);
+            if sigmoid(l[2]) > TH_BUBBLE {
+                let bm = masks.index_axis(ndarray::Axis(0), i);
+                for (y, row) in bm.rows().into_iter().enumerate() {
+                    for (x, v) in row.iter().enumerate() {
+                        if sigmoid(*v) > 0.5 {
+                            bubble_acc[(y, x)] = 255;
+                        }
+                    }
+                }
+            }
             let (cls, score) = if opts.onomatopoeia && s_ono > s_text {
                 (1usize, s_ono)
             } else {
@@ -189,6 +208,16 @@ impl Detector for RfDetrDetector {
             im_h as usize,
             Interpolation::Nearest,
         )?;
-        Ok((quads, mask))
+        let bubbles = img_processor.resize_mask(
+            Mask::from(bubble_acc).view(),
+            im_w as usize,
+            im_h as usize,
+            Interpolation::Nearest,
+        )?;
+        Ok(Detection {
+            textlines: quads,
+            mask,
+            bubbles: Some(bubbles),
+        })
     }
 }

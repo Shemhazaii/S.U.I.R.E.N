@@ -43,6 +43,28 @@ impl PreprocessorOptions {
 //
 //
 
+/// A detector pass' full output. `textlines`/`mask` drive OCR and inpaint for
+/// every detector. `bubbles` is an optional whole-image binary segmentation of
+/// *speech-balloon* instances, produced only by class-aware layout detectors
+/// (RF-DETR's `bubble` class). The renderer prefers it for balloon outlines
+/// over reconstructing them from enclosed light regions, which leaks onto
+/// white body/bed art on busy pages. `None` = fall back to the old heuristic.
+pub struct Detection {
+    pub textlines: Vec<Quadrilateral>,
+    pub mask: Mask,
+    pub bubbles: Option<Mask>,
+}
+
+impl Detection {
+    pub fn new(textlines: Vec<Quadrilateral>, mask: Mask) -> Self {
+        Self {
+            textlines,
+            mask,
+            bubbles: None,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Detector: Model {
     async fn detect(
@@ -51,7 +73,7 @@ pub trait Detector: Model {
         pre_processor_options: PreprocessorOptions,
         options: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         let img_h = image.height as i64;
         let pp_opt = pre_processor_options;
         // Automatically add border if image too small (instead of simply resizing due to them more likely containing large fonts)
@@ -76,7 +98,10 @@ pub trait Detector: Model {
             img = RawImageCow::Owned(img_processor.gamma_correction(img.view()));
         }
 
-        let (mut textlines, mut mask) = self.infer(img, options, img_processor).await?;
+        let det = self.infer(img, options, img_processor).await?;
+        let mut textlines = det.textlines;
+        let mut mask = det.mask;
+        let mut bubbles = det.bubbles;
 
         if pp_opt.auto_rotate {
             let rerun = if !textlines.is_empty() {
@@ -102,11 +127,13 @@ pub trait Detector: Model {
             debug!("Removing border from mask");
 
             mask = img_processor.remove_border_mask(mask, w, h);
+            bubbles = bubbles.map(|b| img_processor.remove_border_mask(b, w, h));
         }
 
         if pp_opt.rotate {
             debug!("Rotating mask and textlines");
             mask = img_processor.rotate_left_mask(mask);
+            bubbles = bubbles.map(|b| img_processor.rotate_left_mask(b));
             textlines = textlines
                 .into_iter()
                 .map(|v| {
@@ -125,14 +152,18 @@ pub trait Detector: Model {
                 .collect::<Vec<_>>();
         }
 
-        Ok((textlines, mask))
+        Ok(Detection {
+            textlines,
+            mask,
+            bubbles,
+        })
     }
     async fn infer(
         &self,
         img: RawImageCow<'_>,
         options: DefaultOptions,
         img_processor: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)>;
+    ) -> anyhow::Result<Detection>;
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]

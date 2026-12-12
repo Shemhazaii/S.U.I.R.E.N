@@ -1,6 +1,6 @@
 use interface_detector::{
     textlines::{MyPoint, Quadrilateral},
-    DefaultOptions, PreprocessorOptions,
+    DefaultOptions, Detection, PreprocessorOptions,
 };
 use interface_image::{Mask, RawImage};
 use log::info;
@@ -13,14 +13,14 @@ impl Models {
         img: &RawImage,
         config: &DetectorSettings,
         ip: &ImageProcessor,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         info!("Run Detector: {:?}", config.detector);
-        let (areas, mask) = self
+        let det = self
             .get_detector(config.detector)
             .detect(img, config.preprocessor, config.options, ip)
             .await?;
-        info!("Detector found {} text areas", areas.len());
-        Ok((areas, mask))
+        info!("Detector found {} text areas", det.textlines.len());
+        Ok(det)
     }
 
     /// Zero-area SFX fallback — see `DetectorSettings::sfx_pass`. Hand-drawn
@@ -56,10 +56,12 @@ impl Models {
             ..config.preprocessor
         };
         info!("SFX fallback: rerunning detector at lowered thresholds");
-        let (areas, mut mask) = self
+        let det = self
             .get_detector(config.detector)
             .detect(img, pre, opts, ip)
             .await?;
+        let areas = det.textlines;
+        let mut mask = det.mask;
         let total = areas.len();
         // real SFX lettering scores ~0.5; near-zero boxes are line-art noise.
         // Pad surviving quads 25% out from their centroid: DBNet tends to box

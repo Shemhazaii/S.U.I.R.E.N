@@ -8,7 +8,7 @@ use geo::{MinimumRotatedRect, Point};
 
 use interface_detector::{
     textlines::{MyPoint, Quadrilateral},
-    DefaultOptions, Detector,
+    DefaultOptions, Detection, Detector,
 };
 use interface_image::{ImageOp, Interpolation, Mask, RawImageCow};
 use interface_model::{
@@ -107,7 +107,7 @@ impl Detector for PaddleDetector {
         img: RawImageCow<'_>,
         options: DefaultOptions,
         image_op: &Arc<dyn ImageOp + Send + Sync>,
-    ) -> anyhow::Result<(Vec<Quadrilateral>, Mask)> {
+    ) -> anyhow::Result<Detection> {
         let session = self.load().await?;
         let img = img.view();
 
@@ -202,7 +202,7 @@ impl Detector for PaddleDetector {
             data: area,
         };
 
-        Ok((boxes, mask))
+        Ok(Detection::new(boxes, mask))
     }
 }
 
