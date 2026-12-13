@@ -303,15 +303,14 @@ impl Models {
         let rfdetr_wide = matches!(config.detector.detector, crate::settings::Detector::RfDetr)
             && config.mask_refinement.method == ::mask_refinement::Method::FitText;
         let mask_ref_cfg = if rfdetr_wide {
-            info!("Mask refinement: RfDetr — switching FitText -> TextBox (OCR line boxes + small grow; bubble geometry NEVER enters the mask)");
+            info!("Mask refinement: RfDetr — switching FitText -> Raw (detector mask + 3px grow; Koharu GROW=3)");
             crate::settings::MaskRefinementSettings {
-                method: ::mask_refinement::Method::TextBox,
-                // OCR quadrilaterals hug the glyphs; the grow only covers
-                // anti-aliased stroke edges and slight box slack. Balloon
-                // strokes are subtracted from the grown margin afterwards
-                // (execute/mod.rs), so a wider grow cannot damage bubble
-                // outlines; glyphs inside the core always win.
-                kernel_size: 12,
+                method: ::mask_refinement::Method::Raw,
+                // Koharu's fixed lettering grow: just enough for the
+                // anti-aliased stroke edge. OCR-box methods (TextBox) drag
+                // balloon outlines, frames and screentone into the repaint
+                // window on busy SFX pages — the model redraws them soft.
+                kernel_size: 3,
                 dilation_offset: 0.0,
                 ..config.mask_refinement.clone()
             }
@@ -326,6 +325,62 @@ impl Models {
             &mask_ref_cfg,
             &ip,
         )?;
+
+        // RfDetr Raw path: the instance mask hugs glyphs but sometimes
+        // misses the WHITE outline strokes around bold SFX lettering
+        // (they segment as bubble, not text), leaving white streaks
+        // behind. Union the OCR line quads (kernel 0 — glyph-tight, no
+        // grow) to cover those, then cut the 3px grow ring back wherever
+        // it grazed a longer art stroke (outline/frame/speed line/tone).
+        if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
+            let quad_cfg = crate::settings::MaskRefinementSettings {
+                method: ::mask_refinement::Method::TextBox,
+                kernel_size: 0,
+                dilation_offset: 0.0,
+                ..mask_ref_cfg.clone()
+            };
+            let quads =
+                Models::run_mask_refinement(&upscaled_img, &mask, &textblocks, &quad_cfg, &ip)?;
+            if quads.data.len() == mask_refined.data.len() {
+                // Keep only the parts of the OCR quads that hug the
+                // detector's own glyph pixels (<=8px): that captures the
+                // white outline strokes drawn around the letters, but not
+                // the bubble interior, tone, or frame the full quad box
+                // would swallow.
+                let w = mask_refined.width as usize;
+                let h = mask_refined.height as usize;
+                let mut near_raw: Vec<bool> =
+                    mask_refined.data.iter().map(|v| *v > 127).collect();
+                for _ in 0..8 {
+                    near_raw = tiered_fill::dilate_page(&near_raw, w, h);
+                }
+                let mut quad_extra = 0usize;
+                for (m, (q, n)) in mask_refined
+                    .data
+                    .iter_mut()
+                    .zip(quads.data.iter().zip(near_raw.iter()))
+                {
+                    if *m <= 127 && *q > 127 && *n {
+                        *m = 255;
+                        quad_extra += 1;
+                    }
+                }
+                let glyph_zone: Vec<bool> = mask_refined
+                    .data
+                    .iter()
+                    .zip(mask.data.iter())
+                    .map(|(m, r)| *m > 127 || *r > 127)
+                    .collect();
+                let cleared_art = tiered_fill::art_margin_clearance(
+                    &upscaled_img,
+                    &mut mask_refined,
+                    &glyph_zone,
+                );
+                info!(
+                    "Mask refinement: Raw path — +{quad_extra} outline px from OCR quads, cut {cleared_art} grow-ring px off art strokes"
+                );
+            }
+        }
 
         // Never repaint balloon strokes: clear any TextBox mask pixel sitting
         // on a detector balloon outline (±1 grid cell to also catch the
@@ -367,7 +422,30 @@ impl Models {
             // within 30px of the line boxes and mark those pixels
             // authoritative: they survive the contrast trim and the stroke
             // clearance — a detector-seen text pixel is never mere margin.
+            //
+            // Guard: only lettering-sized components are trustworthy. The
+            // layout mask FILLS the whole detected region, so around SFX on
+            // busy art its ring covers bubble outlines, speed lines, frame
+            // edges and screentone patches; authorizing those turned the
+            // ring into a repainted smudge band. Keep components <= ~glyph
+            // scale (15k px); reject thin elongated strokes (frame/speed/
+            // outline lines) and huge merged region fills. Anything a quad
+            // really clipped is a small blob near the box edge, and the
+            // line-band flood below independently recovers walked glyphs.
             let mut auth = vec![false; core.len()];
+            let mut union_only = vec![false; core.len()];
+            // Ink map shared by the union guard and the line-band flood:
+            // only DARK raw-mask pixels can be lettering — the layout mask
+            // also fills white region interior, and authorizing white let
+            // LaMa repaint whole balloon interiors.
+            let mut ink = vec![false; core_w * core_h];
+            for i in 0..core_w * core_h {
+                let lum = (upscaled_img.data[i * 3] as u32
+                    + upscaled_img.data[i * 3 + 1] as u32
+                    + upscaled_img.data[i * 3 + 2] as u32)
+                    / 3;
+                ink[i] = lum < 150;
+            }
             {
                 let mut seed = core.clone();
                 // 30px: an OCR quad sometimes clips the last glyph of a line
@@ -376,11 +454,59 @@ impl Models {
                 for _ in 0..30 {
                     seed = tiered_fill::dilate_page(&seed, core_w, core_h);
                 }
-                for (a, (s, r)) in auth
+                for (a, (s, (r, k))) in auth
                     .iter_mut()
-                    .zip(seed.iter().zip(mask.data.iter()))
+                    .zip(seed.iter().zip(mask.data.iter().zip(ink.iter())))
                 {
-                    *a = *s && *r > 127;
+                    *a = *s && *r > 127 && *k;
+                }
+                // 4-connected components over the union ring; drop strokes
+                // and region-scale fills before anything is authorized.
+                let mut seen = vec![false; auth.len()];
+                let mut stack: Vec<usize> = Vec::new();
+                for start in 0..auth.len() {
+                    if !auth[start] || seen[start] {
+                        continue;
+                    }
+                    seen[start] = true;
+                    stack.push(start);
+                    let (mut x0, mut y0, mut x1, mut y1, mut size) =
+                        (usize::MAX, usize::MAX, 0usize, 0usize, 0usize);
+                    let mut members: Vec<usize> = Vec::new();
+                    while let Some(p) = stack.pop() {
+                        members.push(p);
+                        let (px, py) = (p % core_w, p / core_w);
+                        x0 = x0.min(px);
+                        y0 = y0.min(py);
+                        x1 = x1.max(px);
+                        y1 = y1.max(py);
+                        size += 1;
+                        for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                            let (nx, ny) = (px as isize + dx, py as isize + dy);
+                            if nx < 0 || ny < 0 || nx >= core_w as isize || ny >= core_h as isize {
+                                continue;
+                            }
+                            let np = ny as usize * core_w + nx as usize;
+                            if auth[np] && !seen[np] {
+                                seen[np] = true;
+                                stack.push(np);
+                            }
+                        }
+                    }
+                    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+                    let thin_stroke = (bw.min(bh) as u64) <= 12
+                        && (bw.max(bh) as u64) >= 40
+                        && (bw.max(bh) as u64) >= 3 * (bw.min(bh) as u64);
+                    let huge = (bw.max(bh) as u64) > 160 || (bw.min(bh) as u64) > 120;
+                    if size > 15_000 || thin_stroke || huge {
+                        for &p in &members {
+                            auth[p] = false;
+                        }
+                    } else {
+                        for &p in &members {
+                            union_only[p] = true;
+                        }
+                    }
                 }
                 for (cell, a) in mask_refined.data.iter_mut().zip(auth.iter()) {
                     if *a {
@@ -394,14 +520,7 @@ impl Models {
             // exceeds a third of the band height is a balloon border or art
             // stroke, not lettering — stop before masking it.
             {
-                let mut lum = vec![0u32; core_w * core_h];
-                for i in 0..core_w * core_h {
-                    lum[i] = (upscaled_img.data[i * 3] as u32
-                        + upscaled_img.data[i * 3 + 1] as u32
-                        + upscaled_img.data[i * 3 + 2] as u32)
-                        / 3;
-                }
-                let ink = |x: usize, y: usize| lum[y * core_w + x] < 150;
+                let ink_at = |x: usize, y: usize| ink[y * core_w + x];
                 for tb in &textblocks {
                     for quad in &tb.lines {
                         let pts: [[f64; 2]; 4] = [
@@ -431,7 +550,7 @@ impl Models {
                                 let mut hit = 0usize;
                                 let mut y = by0;
                                 while y <= by1 {
-                                    if ink(x as usize, y as usize) {
+                                    if ink_at(x as usize, y as usize) {
                                         hit += 1;
                                         run += 1;
                                         if run > band / 3 {
@@ -449,7 +568,7 @@ impl Models {
                                     gap = 0;
                                     let mut y = by0;
                                     while y <= by1 {
-                                        if ink(x as usize, y as usize) {
+                                        if ink_at(x as usize, y as usize) {
                                             auth[(y as usize) * core_w + x as usize] = true;
                                         }
                                         y += 1;
@@ -490,16 +609,16 @@ impl Models {
             // preservation), otherwise the cleared band leaves a crisp glyph
             // remnant behind. 6px covers the box-edge slack around glyphs
             // the OCR quad clipped.
-            let mut halo = vec![false; core.len()];
+            let mut _halo = vec![false; core.len()];
             for i in 0..core.len() {
-                halo[i] = (core[i] || auth[i]) && mask_refined.data[i] > 127;
+                _halo[i] = (core[i] || (auth[i] && !union_only[i])) && mask_refined.data[i] > 127;
             }
             for _ in 0..6 {
-                let mut nxt = halo.clone();
+                let mut nxt = _halo.clone();
                 for py in 1..mask_refined.height as usize - 1 {
                     for px in 1..mask_refined.width as usize - 1 {
                         let i = py * mask_refined.width as usize + px;
-                        if halo[i] {
+                        if _halo[i] {
                             continue;
                         }
                         let mut nb = false;
@@ -507,7 +626,7 @@ impl Models {
                             for dx in -1..=1isize {
                                 let ny = py as isize + dy;
                                 let nx = px as isize + dx;
-                                if halo[(ny * mask_refined.width as isize + nx) as usize] {
+                                if _halo[(ny * mask_refined.width as isize + nx) as usize] {
                                     nb = true;
                                     break;
                                 }
@@ -519,18 +638,27 @@ impl Models {
                         nxt[i] = nb;
                     }
                 }
-                halo = nxt;
+                _halo = nxt;
             }
             if let Some(edges) = ::textline_merge::BalloonEdges::from_instances(
                 &bubble_instances,
                 upscaled_img.width,
                 upscaled_img.height,
             ) {
+                // Protect only the immediate glyph zone (core grown 3px): a
+                // glyph that truly crosses a balloon outline keeps its
+                // fringe. Everywhere else, mask pixels sitting on an outline
+                // are grow/halo overshoot — clearing them lets the crisp
+                // stroke survive instead of being repainted soft by the model.
+                let mut near_core = core.clone();
+                for _ in 0..3 {
+                    near_core = tiered_fill::dilate_page(&near_core, core_w, core_h);
+                }
                 let mut cleared = 0usize;
                 for py in 0..mask_refined.height as usize {
                     for px in 0..mask_refined.width as usize {
                         let i = py * mask_refined.width as usize + px;
-                        if mask_refined.data[i] <= 127 || core[i] || halo[i] || auth[i] {
+                        if mask_refined.data[i] <= 127 || core[i] || near_core[i] {
                             continue;
                         }
                         let gx = (px as f64 * edges.scale_x).round() as i64;
@@ -558,13 +686,39 @@ impl Models {
                 }
                 info!("Mask refinement: cleared {cleared} px sitting on balloon outlines");
             }
+
+            // Art stroke & tone clearance: thin long ink strokes (bubble
+            // outlines, panel frames, speed lines) and tiny specks
+            // (screentone flecks) that the grow/halo margin swept in get
+            // cut out of the mask — they live outside the glyph zone, and
+            // LaMa repainting them is the soft smudge band around every
+            // SFX on busy art.
+            {
+                let mut near = core.clone();
+                for _ in 0..3 {
+                    near = tiered_fill::dilate_page(&near, core_w, core_h);
+                }
+                let cleared_art = tiered_fill::art_margin_clearance(
+                    &upscaled_img,
+                    &mut mask_refined,
+                    &near,
+                );
+                if cleared_art > 0 {
+                    info!(
+                        "Mask refinement: cleared {cleared_art} px on art strokes/tone specks outside the glyph zone"
+                    );
+                }
+            }
         }
 
         // The wide grow cleans glyph halos on white balloons but, left
         // unbounded, it erodes bubble outlines and nearby coat/hair line
         // art. Clip it to the balloon interiors and fall back to a tight
         // grow for everything outside (SFX, text over backgrounds).
-        if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
+        if rfdetr_wide
+            && mask_ref_cfg.method == ::mask_refinement::Method::Raw
+            && mask_ref_cfg.kernel_size > 3
+        {
             if let Some(bm) = &bubble_mask {
                 let tight_cfg = crate::settings::MaskRefinementSettings {
                     method: ::mask_refinement::Method::Raw,

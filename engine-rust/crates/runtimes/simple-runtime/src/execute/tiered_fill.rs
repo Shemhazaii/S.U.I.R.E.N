@@ -620,3 +620,77 @@ pub fn dilate_page(g: &[bool], w: usize, h: usize) -> Vec<bool> {
     }
     out
 }
+
+/// Clear mask pixels that sit on ART ink in the margin around text. An
+/// ink component (lum < 150) counts as art when it never touches the
+/// protected glyph zone (`near_core`) AND either it lies mostly OUTSIDE
+/// the mask — the grow/halo margin only clipped a fragment of a longer
+/// structure (bubble outline ring, panel frame, speed line, tone
+/// cluster) — or it is a sub-30px speck (screentone fleck) entirely
+/// swallowed by the margin. Glyph fragments fully inside the mask are
+/// kept; a glyph genuinely crossing a stroke joins a component that
+/// touches the glyph zone, so the whole thing survives. LaMa repaints
+/// these thin strokes soft and broken — that is the smudge band around
+/// every SFX on busy art. Returns cleared pixel count.
+pub fn art_margin_clearance(
+    img: &RawImage,
+    mask: &mut Mask,
+    near_core: &[bool],
+) -> usize {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    let mut ink = vec![false; w * h];
+    for i in 0..w * h {
+        let lum = (img.data[i * 3] as u32 + img.data[i * 3 + 1] as u32 + img.data[i * 3 + 2] as u32) / 3;
+        ink[i] = lum < 150;
+    }
+    let mut seen = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut cleared = 0usize;
+    for start in 0..w * h {
+        if !ink[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        let mut members: Vec<usize> = Vec::new();
+        let mut masked = 0usize;
+        let mut touches_core = false;
+        while let Some(p) = stack.pop() {
+            members.push(p);
+            if mask.data[p] > 127 {
+                masked += 1;
+            }
+            let (px, py) = (p % w, p / w);
+            if near_core[p] {
+                touches_core = true;
+            }
+            for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (px as isize + dx, py as isize + dy);
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let np = ny as usize * w + nx as usize;
+                if ink[np] && !seen[np] {
+                    seen[np] = true;
+                    stack.push(np);
+                }
+            }
+        }
+        if touches_core {
+            continue;
+        }
+        let frac_masked = masked as f64 / members.len() as f64;
+        let graze = frac_masked <= 0.6;
+        let speck = members.len() <= 30;
+        if !graze && !speck {
+            continue;
+        }
+        for p in members {
+            if mask.data[p] > 127 {
+                mask.data[p] = 0;
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}

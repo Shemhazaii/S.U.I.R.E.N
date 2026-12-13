@@ -1,0 +1,526 @@
+warning: patch for the non root package will be ignored, specify patch at the workspace root:
+package:   /home/shemhazai/Projects/translate-stack/engine-rust/crates/interface/image/Cargo.toml
+workspace: /home/shemhazai/Projects/translate-stack/engine-rust/Cargo.toml
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /home/shemhazai/Projects/translate-stack/engine-rust/crates/runtimes/simple-runtime/Cargo.toml
+workspace: /home/shemhazai/Projects/translate-stack/engine-rust/Cargo.toml
+warning: crates/interface/image/Cargo.toml: `default-features` is ignored for base-util, since `default-features` was not specified for `workspace.dependencies.base-util`; overriding workspace `default-features` to false requires Rust 1.99+ and the 2024 edition
+warning: `interface-image` (manifest) generated 1 warning
+warning: use of deprecated method `ndarray::impl_methods::<impl ndarray::ArrayBase<S, D>>::into_shape`: Use `.into_shape_with_order()` or `.to_shape()`
+   --> crates/base-util/src/onnx.rs:193:13
+    |
+193 |         arr.into_shape((rows, cols)).ok()
+    |             ^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: `base-util` (lib) generated 1 warning
+warning: function `blend_pixel3` is never used
+   --> crates/interface/image/src/lib.rs:211:4
+    |
+211 | fn blend_pixel3(s_rgb: [u8; 3], o_rgba: [u8; 4]) -> [u8; 3] {
+    |    ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `interface-image` (lib) generated 1 warning
+   Compiling ct2rs v0.9.7 (https://github.com/frederik-uni/ctranslate2-rs?branch=use-with-dynamic-linking#d0020ec6)
+warning: densecrf@0.12.2: In file included from cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:32,
+warning: densecrf@0.12.2:                  from cpp/pydensecrf/pydensecrf/densecrf/src/densecrf.cpp:28:
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h: In copy constructor 'PairwisePotential::PairwisePotential(const PairwisePotential&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h:58:53: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    58 |         PairwisePotential( const PairwisePotential &o ){}
+warning: densecrf@0.12.2:       |                            ~~~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h: In copy constructor 'DenseCRF::DenseCRF(DenseCRF&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:48:30: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    48 |         DenseCRF( DenseCRF & o ){}
+warning: densecrf@0.12.2:       |                   ~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/densecrf.cpp: In member function 'void DenseCRF::setLabelCompatibilityParameters(const Eigen::VectorXf&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/densecrf.cpp:325:13: warning: variable 'np' set but not used [-Wunused-but-set-variable=]
+warning: densecrf@0.12.2:   325 |         int np=0;
+warning: densecrf@0.12.2:       |             ^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/densecrf.cpp: In member function 'void DenseCRF::setKernelParameters(const Eigen::VectorXf&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/densecrf.cpp:352:13: warning: variable 'np' set but not used [-Wunused-but-set-variable=]
+warning: densecrf@0.12.2:   352 |         int np=0;
+warning: densecrf@0.12.2:       |             ^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/labelcompatibility.cpp: In member function 'virtual void LabelCompatibility::setParameters(const Eigen::VectorXf&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/labelcompatibility.cpp:37:58: warning: unused parameter 'v' [-Wunused-parameter]
+warning: densecrf@0.12.2:    37 | void LabelCompatibility::setParameters( const VectorXf & v ) {
+warning: densecrf@0.12.2:       |                                         ~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/labelcompatibility.cpp: In member function 'virtual Eigen::VectorXf LabelCompatibility::gradient(const Eigen::MatrixXf&, const Eigen::MatrixXf&) const':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/labelcompatibility.cpp:39:57: warning: unused parameter 'b' [-Wunused-parameter]
+warning: densecrf@0.12.2:    39 | VectorXf LabelCompatibility::gradient( const MatrixXf & b, const MatrixXf & Q ) const {
+warning: densecrf@0.12.2:       |                                        ~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/labelcompatibility.cpp:39:77: warning: unused parameter 'Q' [-Wunused-parameter]
+warning: densecrf@0.12.2:    39 | VectorXf LabelCompatibility::gradient( const MatrixXf & b, const MatrixXf & Q ) const {
+warning: densecrf@0.12.2:       |                                                            ~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp: In function 'lbfgsfloatval_t evaluate(void*, const lbfgsfloatval_t*, lbfgsfloatval_t*, int, lbfgsfloatval_t)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:37:27: warning: unused parameter 'step' [-Wunused-parameter]
+warning: densecrf@0.12.2:    37 |     const lbfgsfloatval_t step
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~~~~~~^~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp: In function 'int progress(void*, const lbfgsfloatval_t*, const lbfgsfloatval_t*, lbfgsfloatval_t, lbfgsfloatval_t, lbfgsfloatval_t, lbfgsfloatval_t, int, int, int)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:51:11: warning: unused parameter 'instance' [-Wunused-parameter]
+warning: densecrf@0.12.2:    51 |     void *instance,
+warning: densecrf@0.12.2:       |     ~~~~~~^~~~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:52:28: warning: unused parameter 'x' [-Wunused-parameter]
+warning: densecrf@0.12.2:    52 |     const lbfgsfloatval_t *x,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:53:28: warning: unused parameter 'g' [-Wunused-parameter]
+warning: densecrf@0.12.2:    53 |     const lbfgsfloatval_t *g,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:58:9: warning: unused parameter 'n' [-Wunused-parameter]
+warning: densecrf@0.12.2:    58 |     int n,
+warning: densecrf@0.12.2:       |     ~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:60:9: warning: unused parameter 'ls' [-Wunused-parameter]
+warning: densecrf@0.12.2:    60 |     int ls
+warning: densecrf@0.12.2:       |     ~~~~^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp: In function 'Eigen::VectorXf minimizeLBFGS(EnergyFunction&, int, bool)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:97:23: warning: 'ret' may be used uninitialized [-Wmaybe-uninitialized]
+warning: densecrf@0.12.2:    97 |                 printf("L-BFGS optimization terminated with status code = %d\n", ret);
+warning: densecrf@0.12.2:       |                 ~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/optimization.cpp:86:13: note: 'ret' was declared here
+warning: densecrf@0.12.2:    86 |         int ret;
+warning: densecrf@0.12.2:       |             ^~~
+warning: densecrf@0.12.2: In file included from cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:27:
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h: In copy constructor 'PairwisePotential::PairwisePotential(const PairwisePotential&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h:58:53: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    58 |         PairwisePotential( const PairwisePotential &o ){}
+warning: densecrf@0.12.2:       |                            ~~~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp: In constructor 'DenseKernel::DenseKernel(const Eigen::MatrixXf&, KernelType, NormalizationType)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:38:18: warning: 'DenseKernel::f_' will be initialized after [-Wreorder]
+warning: densecrf@0.12.2:    38 |         MatrixXf f_;
+warning: densecrf@0.12.2:       |                  ^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:35:20: warning:   'KernelType DenseKernel::ktype_' [-Wreorder]
+warning: densecrf@0.12.2:    35 |         KernelType ktype_;
+warning: densecrf@0.12.2:       |                    ^~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:116:9: warning:   when initialized here [-Wreorder]
+warning: densecrf@0.12.2:   116 |         DenseKernel(const MatrixXf & f, KernelType ktype, NormalizationType ntype):f_(f), ktype_(ktype), ntype_(ntype) {
+warning: densecrf@0.12.2:       |         ^~~~~~~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:35:20: warning: 'DenseKernel::ktype_' will be initialized after [-Wreorder]
+warning: densecrf@0.12.2:    35 |         KernelType ktype_;
+warning: densecrf@0.12.2:       |                    ^~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:34:27: warning:   'NormalizationType DenseKernel::ntype_' [-Wreorder]
+warning: densecrf@0.12.2:    34 |         NormalizationType ntype_;
+warning: densecrf@0.12.2:       |                           ^~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/pairwise.cpp:116:9: warning:   when initialized here [-Wreorder]
+warning: densecrf@0.12.2:   116 |         DenseKernel(const MatrixXf & f, KernelType ktype, NormalizationType ntype):f_(f), ktype_(ktype), ntype_(ntype) {
+warning: densecrf@0.12.2:       |         ^~~~~~~~~~~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/unary.cpp: In member function 'virtual void UnaryEnergy::setParameters(const Eigen::VectorXf&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/unary.cpp:35:51: warning: unused parameter 'v' [-Wunused-parameter]
+warning: densecrf@0.12.2:    35 | void UnaryEnergy::setParameters( const VectorXf & v ) {
+warning: densecrf@0.12.2:       |                                  ~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/unary.cpp: In member function 'virtual Eigen::VectorXf UnaryEnergy::gradient(const Eigen::MatrixXf&) const':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/src/unary.cpp:37:50: warning: unused parameter 'b' [-Wunused-parameter]
+warning: densecrf@0.12.2:    37 | VectorXf UnaryEnergy::gradient( const MatrixXf & b ) const {
+warning: densecrf@0.12.2:       |                                 ~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: In file included from cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:32,
+warning: densecrf@0.12.2:                  from cpp/pydensecrf/pydensecrf/densecrf/src/util.h:30,
+warning: densecrf@0.12.2:                  from cpp/pydensecrf/pydensecrf/densecrf/src/util.cpp:28:
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h: In copy constructor 'PairwisePotential::PairwisePotential(const PairwisePotential&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h:58:53: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    58 |         PairwisePotential( const PairwisePotential &o ){}
+warning: densecrf@0.12.2:       |                            ~~~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h: In copy constructor 'DenseCRF::DenseCRF(DenseCRF&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:48:30: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    48 |         DenseCRF( DenseCRF & o ){}
+warning: densecrf@0.12.2:       |                   ~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c: In function 'int line_search_backtracking(int, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, const lbfgsfloatval_t*, const lbfgsfloatval_t*, lbfgsfloatval_t*, callback_data_t*, const lbfgs_parameter_t*)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c:653:28: warning: unused parameter 'gp' [-Wunused-parameter]
+warning: densecrf@0.12.2:   653 |     const lbfgsfloatval_t* gp,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~~~~~~~^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c:654:22: warning: unused parameter 'wp' [-Wunused-parameter]
+warning: densecrf@0.12.2:   654 |     lbfgsfloatval_t *wp,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c: In function 'int line_search_morethuente(int, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, lbfgsfloatval_t*, const lbfgsfloatval_t*, const lbfgsfloatval_t*, lbfgsfloatval_t*, callback_data_t*, const lbfgs_parameter_t*)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c:820:28: warning: unused parameter 'gp' [-Wunused-parameter]
+warning: densecrf@0.12.2:   820 |     const lbfgsfloatval_t* gp,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~~~~~~~^~
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/external/liblbfgs/lib/lbfgs.c:821:22: warning: unused parameter 'wa' [-Wunused-parameter]
+warning: densecrf@0.12.2:   821 |     lbfgsfloatval_t *wa,
+warning: densecrf@0.12.2:       |     ~~~~~~~~~~~~~~~~~^~
+warning: densecrf@0.12.2: In file included from cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:32,
+warning: densecrf@0.12.2:                  from cpp/wrapper.cpp:1:
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h: In copy constructor 'PairwisePotential::PairwisePotential(const PairwisePotential&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/pairwise.h:58:53: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    58 |         PairwisePotential( const PairwisePotential &o ){}
+warning: densecrf@0.12.2:       |                            ~~~~~~~~~~~~~~~~~~~~~~~~~^
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h: In copy constructor 'DenseCRF::DenseCRF(DenseCRF&)':
+warning: densecrf@0.12.2: cpp/pydensecrf/pydensecrf/densecrf/include/densecrf.h:48:30: warning: unused parameter 'o' [-Wunused-parameter]
+warning: densecrf@0.12.2:    48 |         DenseCRF( DenseCRF & o ){}
+warning: densecrf@0.12.2:       |                   ~~~~~~~~~~~^
+warning: constant `SD_RELEASE_A` is never used
+  --> crates/modules/inpainter/qwen_edit/src/lib.rs:26:7
+   |
+26 | const SD_RELEASE_A: &str = "master-1206-";
+   |       ^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `SD_RELEASE_B` is never used
+  --> crates/modules/inpainter/qwen_edit/src/lib.rs:27:7
+   |
+27 | const SD_RELEASE_B: &str = "baf0da0";
+   |       ^^^^^^^^^^^^
+
+warning: use of deprecated constant `std::f32::INFINITY`: replaced by the `INFINITY` associated constant on `f32`
+   --> crates/modules/detector/paddle/src/lib.rs:167:41
+    |
+167 |             .filter(|v| v.score != f32::INFINITY)
+    |                                         ^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: `qwen_edit` (lib) generated 2 warnings
+warning: `paddle` (lib) generated 1 warning
+warning: useless assignment of variable of type `Vec<Hypothesis>` to itself
+   --> crates/modules/ocr/ocr-48px/src/infer.rs:232:9
+    |
+232 |         hypos = hypos;
+    |         ^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ocr-48px` (lib) generated 1 warning
+warning: use of deprecated method `ndarray::impl_methods::<impl ndarray::ArrayBase<S, D>>::reshape`: Use `.into_shape_with_order()` or `.to_shape()`
+   --> crates/modules/detector/dbnet/src/lib.rs:223:10
+    |
+223 |         .reshape((boxes.shape()[0], boxes.len() / boxes.shape()[0]))
+    |          ^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: field `convnext` is never read
+  --> crates/modules/detector/dbnet/src/lib.rs:28:5
+   |
+24 | pub struct DbNetDetector {
+   |            ------------- field in this struct
+...
+28 |     convnext: bool,
+   |     ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `img_processor`
+  --> crates/modules/ocr/master/src/lib.rs:53:9
+   |
+53 |         img_processor: &Arc<dyn ImageOp + Send + Sync>,
+   |         ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_img_processor`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `charset_len` is never used
+  --> crates/modules/ocr/baberu/src/lib.rs:69:8
+   |
+50 | impl Vocab {
+   | ---------- method in this implementation
+...
+69 |     fn charset_len(&self) -> usize {
+   |        ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `ncols`
+   --> crates/modules/ocr/hayai/src/lib.rs:264:28
+    |
+264 |         let (_, cw, ch, _, ncols) = VARIANTS[vi];
+    |                            ^^^^^ help: if this is intentional, prefix it with an underscore: `_ncols`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `bos` is never read
+   --> crates/modules/ocr/hayai/src/lib.rs:106:5
+    |
+104 | struct Vocab {
+    |        ----- field in this struct
+105 |     pieces: Vec<String>,
+106 |     bos: i64,
+    |     ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `providers` is never read
+  --> crates/modules/detector/rfdetr/src/lib.rs:66:5
+   |
+65 | pub struct RfDetrDetector {
+   |            -------------- field in this struct
+66 |     providers: Arc<Vec<Providers>>,
+   |     ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `MatTrait`
+  --> crates/modules/font-style/src/lib.rs:22:17
+   |
+22 |     core::{Mat, MatTrait, MatTraitConst, Size},
+   |                 ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> crates/modules/font-style/src/lib.rs:48:13
+   |
+48 |         let mut session = new_session(&[])?.commit_from_file(onnx_path)?;
+   |             ----^^^^^^^
+   |             |
+   |             help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `dbnet` (lib) generated 2 warnings
+warning: `master-ocr` (lib) generated 1 warning (run `cargo fix --lib -p master-ocr` to apply 1 suggestion)
+warning: `baberu-ocr` (lib) generated 1 warning
+warning: `hayai-ocr` (lib) generated 2 warnings (run `cargo fix --lib -p hayai-ocr` to apply 1 suggestion)
+warning: `rfdetr` (lib) generated 1 warning
+warning: `font-style` (lib) generated 2 warnings (run `cargo fix --lib -p font-style` to apply 2 suggestions)
+   Compiling aio-translator-interface v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-papago v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-google v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-m2m100 v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-nllb v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-none v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-original v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-baidu v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-mbart50 v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-sugoi v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-caiyun v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-jparacrawl v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-langid v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-youdao v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-mymemory v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator-deepl v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling aio-translator v1.0.0 (https://github.com/frederik-uni/aio-translator#56b99115)
+   Compiling interface-translator v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/interface/translator)
+   Compiling textline-merge v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/textline-merge)
+   Compiling local-llama v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/translator/local-llama)
+   Compiling custom-openai v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/translator/custom-openai)
+   Compiling export v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/modules/renderer/export)
+   Compiling mask-refinement v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/mask-refinement)
+warning: unused import: `to_continous`
+ --> crates/mask-refinement/src/bubble.rs:4:31
+  |
+4 | use base_util::opencv_utils::{to_continous, to_continous2};
+  |                               ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: use of deprecated module `std::i32`: all constants in this module replaced by associated constants on the type
+ --> crates/mask-refinement/src/lib.rs:5:24
+  |
+5 | use std::{borrow::Cow, i32, sync::Arc};
+  |                        ^^^
+  |
+  = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated constant `std::i32::MAX`: replaced by the `MAX` associated constant on this type
+   --> crates/mask-refinement/src/lib.rs:281:22
+    |
+281 |                 i32::MAX,
+    |                      ^^^
+
+warning: use of deprecated method `ndarray::impl_methods::<impl ndarray::ArrayBase<S, D>>::into_shape`: Use `.into_shape_with_order()` or `.to_shape()`
+   --> crates/mask-refinement/src/fill_text.rs:435:27
+    |
+435 |     let rawmask = rawmask.into_shape((h, w, 1))?;
+    |                           ^^^^^^^^^^
+
+warning: use of deprecated method `ndarray::impl_methods::<impl ndarray::ArrayBase<S, D>>::into_shape`: Use `.into_shape_with_order()` or `.to_shape()`
+   --> crates/mask-refinement/src/fill_text.rs:458:22
+    |
+458 |     let sm_flat = sm.into_shape((num_cls, rest))?;
+    |                      ^^^^^^^^^^
+
+warning: use of deprecated method `ndarray::impl_methods::<impl ndarray::ArrayBase<S, D>>::into_shape`: Use `.into_shape_with_order()` or `.to_shape()`
+   --> crates/mask-refinement/src/fill_text.rs:489:10
+    |
+489 |         .into_shape((height as usize, width as usize))?)
+    |          ^^^^^^^^^^
+
+warning: field `rows` is never read
+  --> crates/mask-refinement/src/fill_text.rs:27:5
+   |
+25 | pub struct RatioMatSlice<'a, T> {
+   |            ------------- field in this struct
+26 |     data: &'a [T],
+27 |     rows: usize,
+   |     ^^^^
+   |
+   = note: `RatioMatSlice` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling html v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/modules/renderer/html)
+   Compiling png v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/modules/renderer/png)
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:171:18
+    |
+171 |             let (mut bx, mut by, mut bw, mut bh) = if config.manual {
+    |                  ----^^
+    |                  |
+    |                  help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:171:26
+    |
+171 |             let (mut bx, mut by, mut bw, mut bh) = if config.manual {
+    |                          ----^^
+    |                          |
+    |                          help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:171:34
+    |
+171 |             let (mut bx, mut by, mut bw, mut bh) = if config.manual {
+    |                                  ----^^
+    |                                  |
+    |                                  help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:171:42
+    |
+171 |             let (mut bx, mut by, mut bw, mut bh) = if config.manual {
+    |                                          ----^^
+    |                                          |
+    |                                          help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:176:23
+    |
+176 |                 let ((mut bx, mut by, mut bw, mut bh), rank) = match (region, maskc) {
+    |                       ----^^
+    |                       |
+    |                       help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:176:39
+    |
+176 |                 let ((mut bx, mut by, mut bw, mut bh), rank) = match (region, maskc) {
+    |                                       ----^^
+    |                                       |
+    |                                       help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> crates/modules/renderer/png/src/lib.rs:271:17
+    |
+271 |             let mut font_size = if let Some(fs) = block.fixed_size {
+    |                 ----^^^^^^^^^
+    |                 |
+    |                 help: remove this `mut`
+
+warning: `mask-refinement` (lib) generated 7 warnings (run `cargo fix --lib -p mask-refinement` to apply 1 suggestion)
+warning: `png` (lib) generated 7 warnings (run `cargo fix --lib -p png` to apply 7 suggestions)
+   Compiling simple-runtime v0.12.2 (/home/shemhazai/Projects/translate-stack/engine-rust/crates/runtimes/simple-runtime)
+error[E0432]: unresolved imports `opencv::core::Point2dVector`, `opencv::core::Point4dVector`
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:380:31
+    |
+380 |     use opencv::core::{Point, Point2dVector, Point4dVector, Scalar, Vector};
+    |                               ^^^^^^^^^^^^^  ^^^^^^^^^^^^^ no `Point4dVector` in `opencv::hub::core`
+    |                               |
+    |                               no `Point2dVector` in `opencv::hub::core`
+
+error[E0425]: cannot find function `convex_hull` in module `imgproc`
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:404:14
+    |
+404 |     imgproc::convex_hull(outline, &mut hull, false).ok()?;
+    |              ^^^^^^^^^^^ not found in `imgproc`
+
+error[E0425]: cannot find function `convexity_defects` in module `imgproc`
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:406:14
+    |
+406 |     imgproc::convexity_defects(outline, &hull, &mut defects).ok()?;
+    |              ^^^^^^^^^^^^^^^^^ not found in `imgproc`
+
+error[E0603]: module `textline_merge` is private
+   --> crates/runtimes/simple-runtime/src/ws.rs:623:39
+    |
+623 |         let regions = crate::execute::textline_merge::detector_regions(block_level, &areas, &textlines);
+    |                                       ^^^^^^^^^^^^^^  ---------------- function `detector_regions` is not publicly re-exported
+    |                                       |
+    |                                       private module
+    |
+note: the module `textline_merge` is defined here
+   --> crates/runtimes/simple-runtime/src/execute/mod.rs:8:1
+    |
+  8 | mod textline_merge;
+    | ^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `config::Config`
+ --> crates/runtimes/simple-runtime/src/main.rs:8:5
+  |
+8 | use config::Config;
+  |     ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `gpu_providers`
+ --> crates/runtimes/simple-runtime/src/setup/ocr.rs:3:38
+  |
+3 | use base_util::onnx::{all_providers, gpu_providers};
+  |                                      ^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:398:26
+    |
+398 |     let area = poly_area(outline);
+    |                --------- ^^^^^^^ expected `&Vector<Point_<i32>>`, found `Vector<Point_<i32>>`
+    |                |
+    |                arguments to this function are incorrect
+    |
+    = note: expected reference `&Vector<_>`
+                  found struct `Vector<_>`
+note: function defined here
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:601:4
+    |
+601 | fn poly_area(c: &opencv::core::Vector<opencv::core::Point>) -> f64 {
+    |    ^^^^^^^^^ ---------------------------------------------
+help: consider borrowing here
+    |
+398 |     let area = poly_area(&outline);
+    |                          +
+
+error[E0599]: no method named `clone_pointee` found for reference `&Mat` in the current scope
+   --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:485:31
+    |
+485 |             let mut cut = bin.clone_pointee();
+    |                               ^^^^^^^^^^^^^
+    |
+help: there is a method `clone_into` with a similar name, but with different arguments
+   --> /home/shemhazai/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/alloc/src/borrow.rs:66:5
+    |
+ 66 |     fn clone_into(&self, target: &mut Self::Owned) {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+    --> crates/runtimes/simple-runtime/src/execute/bubbles.rs:490:17
+     |
+ 486 |             imgproc::line(
+     |             ------------- arguments to this function are incorrect
+...
+ 490 |                 &Scalar::all(0.0),
+     |                 ^^^^^^^^^^^^^^^^^ expected `VecN<f64, 4>`, found `&VecN<f64, 4>`
+     |
+     = note: expected struct `VecN<_, _>`
+             found reference `&VecN<_, _>`
+note: function defined here
+    --> /home/shemhazai/Projects/translate-stack/engine-rust/target/release/build/opencv-7b82a3a894772988/out/opencv/imgproc.rs:8521:9
+     |
+8521 |     pub fn line(img: &mut impl ToInputOutputArray, pt1: core::Point, pt2: core::Point, color: core::Scalar, thickness: i32, line_t...
+     |            ^^^^
+help: consider removing the borrow
+     |
+ 490 -                 &Scalar::all(0.0),
+ 490 +                 Scalar::all(0.0),
+     |
+
+warning: unused variable: `hash_map`
+  --> crates/runtimes/simple-runtime/src/execute/translator.rs:29:31
+   |
+29 |             Target::Selective(hash_map) => todo!("selective not implemented yet"),
+   |                               ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_hash_map`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+Some errors have detailed explanations: E0308, E0425, E0432, E0599, E0603.
+For more information about an error, try `rustc --explain E0308`.
+warning: `simple-runtime` (bin "simple-runtime") generated 3 warnings
+error: could not compile `simple-runtime` (bin "simple-runtime") due to 7 previous errors; 3 warnings emitted
