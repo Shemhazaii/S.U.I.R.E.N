@@ -1357,9 +1357,45 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
     // pass B loads the multi-GB translator ONCE per chunk instead of
     // reloading it once per page; the chunk cap keeps that RAM wait bounded.
     // Terminology history keeps accumulating across chunks (not reset).
-    const STAGE_CHUNK: usize = 24;
-    for chunk_start in (0..total).step_by(STAGE_CHUNK) {
-        let end = (chunk_start + STAGE_CHUNK).min(total);
+    // The cap is adaptive: a resident page costs roughly (upscaled RGB +
+    // several full-resolution masks) ≈ 20 bytes per SOURCE pixel, so the
+    // chunk grows to the whole chapter whenever MemAvailable comfortably
+    // covers it (one translator load, one context), and only shrinks on
+    // small machines or huge scans.
+    let stage_chunk = {
+        let mut max_px: u64 = 0;
+        for p in entries.iter().take(12) {
+            if let Ok((w, h)) = image::image_dimensions(p) {
+                max_px = max_px.max(w as u64 * h as u64);
+            }
+        }
+        if max_px == 0 {
+            max_px = 2_000 * 3_000; // unreadable headers: assume a big scan
+        }
+        let per_page = max_px * 20;
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| {
+                m.lines()
+                    .find_map(|l| l.strip_prefix("MemAvailable:"))
+                    .and_then(|v| {
+                        v.trim()
+                            .trim_end_matches(" kB")
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .map(|kb| kb * 1024)
+            })
+            .unwrap_or(8 << 30);
+        let budget = (avail / 2).max(2 << 30);
+        (budget / per_page).max(4).min(total as u64).max(1) as usize
+    };
+    info!(
+        "batch stage chunk: {stage_chunk}/{total} page(s) resident (budgeted RAM between passes)"
+    );
+    for chunk_start in (0..total).step_by(stage_chunk) {
+        let end = (chunk_start + stage_chunk).min(total);
 
         // ---- pass A: pre-translate stages ----
         let mut states: Vec<Option<PageState>> = Vec::with_capacity(end - chunk_start);
