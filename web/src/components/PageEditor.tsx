@@ -1266,12 +1266,16 @@ export default function PageEditor({
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() =>
+                onClick={async () => {
+                  // same newest-candidate resolution the canvas uses — the
+                  // static prop pins the pre-edit pipeline artifact while
+                  // WYSIWYG saves land in translated/<page>.png
+                  const name = await resolveResultName();
                   onDownload(
-                    `/translations/batch/${jobId}/pages/${encodeURIComponent(resultPath)}`,
+                    `/translations/batch/${jobId}/pages/${encodeURIComponent(name)}`,
                     `${page}-translated.png`,
-                  )
-                }
+                  );
+                }}
                 title="unduh halaman hasil (PNG)"
               >
                 PNG
