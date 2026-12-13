@@ -17,9 +17,11 @@ mkdir -p src-tauri/ort
 cp ../engine-rust/ort-dylib/libonnxruntime.so.1.32.0 src-tauri/ort/
 # CUDA execution provider: without these two the packaged engine silently
 # falls back to CPU ("Execution provider CUDA failed: ...providers_shared.so
-# No such file or directory" in the engine log). TensorRT is intentionally
-# not shipped (~200 MB we never enable).
-for lib in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so; do
+# No such file or directory" in the engine log). The TensorRT provider .so
+# IS shipped (small): it is inert unless the user seeds <app_data>/trt-libs
+# with the ~3 GB TRT runtime libs, which is how the 1920px detector opts in.
+for lib in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so \
+           libonnxruntime_providers_tensorrt.so; do
   cp ../engine-rust/ort-dylib/$lib src-tauri/ort/
 done
 
