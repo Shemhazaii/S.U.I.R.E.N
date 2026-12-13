@@ -118,6 +118,12 @@ int main(int argc, char **argv) {
     sq_append(cmd, sizeof(cmd), "--exclude-library=libggml*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libllama*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libmtmd*");
+    // The ORT TensorRT provider is shipped inert: its nvinfer deps resolve
+    // at RUNTIME from <app_data>/trt-libs, not inside the AppImage.
+    sq_append(cmd, sizeof(cmd), "--exclude-library=*/libnvinfer*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=*/libnvonnxparser*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libnvinfer*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libnvonnxparser*");
     int rc = system(cmd);
     if (rc != 0) { fprintf(stderr, "wrapper: payload rc=%d\n", rc); return (rc >> 8) ? (rc >> 8) : 1; }
 
