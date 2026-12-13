@@ -62,9 +62,8 @@ fn find_gguf(engine_root: &Path, preferred: Option<&str>) -> Option<PathBuf> {
             }
         }
     }
-    const PREF: [&str; 3] = [
+    const PREF: [&str; 2] = [
         "Hy-MT3-7B-Q4_K_M.gguf",
-        "Hy-MT3-1.8B-Q4_K_M.gguf",
         "HY-MT1.5-7B-Q4_K_M.gguf",
     ];
     for dir in [engine_root.join("models"), engine_root.join("files/models")] {
