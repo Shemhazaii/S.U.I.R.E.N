@@ -312,8 +312,8 @@ export default function PageEditor({
     size: 0, // 0 = auto-fit ke kotak
     fgOn: false,
     fg: '#111111',
-    outOn: false,
-    out: '#000000',
+    outOn: true,
+    out: '#ffffff',
     outW: 0, // 0 = lebar otomatis engine
   });
   const imgWrapRef = useRef<HTMLDivElement>(null);

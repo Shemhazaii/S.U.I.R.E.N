@@ -454,7 +454,7 @@ export default function Dashboard() {
       </Card>
         </section>
 
-        <section className="p-4 min-h-0 grid gap-2.5 content-start overflow-y-auto">
+        <section className="p-4 min-h-0 grid grid-cols-[minmax(0,1fr)] [&>*]:min-w-0 gap-2.5 content-start overflow-y-auto overflow-x-clip min-w-0">
           <div className="flex items-center justify-between gap-2 pb-1 border-b sticky top-0 bg-background z-10">
             <h2 className="text-sm font-semibold flex items-center gap-2">
               {t('jobs.title')}
@@ -493,7 +493,7 @@ export default function Dashboard() {
             return (
               <div key={j.jobId} className="rounded-md p-3 grid gap-2 border border-transparent hover:bg-accent/40 transition-colors">
                 <div className="flex items-center justify-between gap-2">
-                  <Link href={`/jobs?id=${encodeURIComponent(j.jobId)}`} className="font-medium hover:underline break-words min-w-0 flex items-center gap-2">
+                  <Link href={`/jobs?id=${encodeURIComponent(j.jobId)}`} className="font-medium hover:underline break-all min-w-0 flex items-center gap-2">
                     {j.kind === 'batch'
                       ? <FileArchive className="size-4 shrink-0 text-muted-foreground" />
                       : <FileImage className="size-4 shrink-0 text-muted-foreground" />}
