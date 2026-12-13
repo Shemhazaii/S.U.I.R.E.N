@@ -326,71 +326,16 @@ impl Models {
             &ip,
         )?;
 
-        // RfDetr Raw path: ONLY pixels the detector segmented as text get
-        // repainted. No OCR-box union at all — boxes pull balloon-edge
-        // doodles (hearts, sparkles) that OCR misreads as a text line into
-        // the mask, and the user wants those kept. What remains to fix is
-        // the 3px grow ring grazing longer art strokes: art_margin_-
-        // clearance cuts those back.
+        // RfDetr Raw path, final policy (user decision): ONLY the pixels
+        // the detector segmented as text (+3px Koharu grow) get repainted
+        // — no OCR-box union, no SFX halo grow, no art clearance. Balloon
+        // outlines/frames/tone survive because they are never in the mask;
+        // doodles welded to an SFX textline (hearts, chevrons) go with it,
+        // which is accepted. (White SFX outline halos can leave a faint
+        // ghost — cheaper than the blob artifacts every protective
+        // variant produced; diffusion inpainter is the real fix for that.)
         if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
-            // Bold SFX lettering carries a white outline stroke a few px
-            // wide around the black glyph; the instance mask hugs the
-            // black only and the halo survives as a white ghost. Grow the
-            // mask 3px MORE, but only inside onomatopoeia-flagged line
-            // boxes — balloon text keeps the tight Koharu 3px.
-            {
-                let (w, h) = (mask_refined.width as usize, mask_refined.height as usize);
-                let mut sfx_zone = vec![false; w * h];
-                for tb in &textblocks {
-                    if !tb.onomatopoeia {
-                        continue;
-                    }
-                    for quad in &tb.lines {
-                        let xs: Vec<i32> = quad.iter().map(|p| p.x as i32).collect();
-                        let ys: Vec<i32> = quad.iter().map(|p| p.y as i32).collect();
-                        let x0 = (*xs.iter().min().unwrap_or(&0) - 6).clamp(0, w as i32 - 1) as usize;
-                        let x1 = (*xs.iter().max().unwrap_or(&0) + 6).min(w as i32 - 1) as usize;
-                        let y0 = (*ys.iter().min().unwrap_or(&0) - 6).clamp(0, h as i32 - 1) as usize;
-                        let y1 = (*ys.iter().max().unwrap_or(&0) + 6).min(h as i32 - 1) as usize;
-                        for py in y0..=y1 {
-                            for px in x0..=x1 {
-                                sfx_zone[py * w + px] = true;
-                            }
-                        }
-                    }
-                }
-                let grown = tiered_fill::dilate_n_page(
-                    &mask_refined.data.iter().map(|v| *v > 127).collect::<Vec<bool>>(),
-                    w,
-                    h,
-                    3,
-                );
-                let mut halo_px = 0usize;
-                for (m, (g, z)) in mask_refined
-                    .data
-                    .iter_mut()
-                    .zip(grown.iter().zip(sfx_zone.iter()))
-                {
-                    if *m <= 127 && *g && *z {
-                        *m = 255;
-                        halo_px += 1;
-                    }
-                }
-                if halo_px > 0 {
-                    info!("Mask refinement: Raw path — +{halo_px} SFX white-halo px");
-                }
-            }
-            // Glyph zone for the art clearance = the RAW detector text
-            // segmentation ONLY (pre-grow). Balloon-edge doodles that the
-            // grow ring merely grazed keep only a few (or zero) raw px on
-            // them → they count as art and lose their mask pixels; real
-            // lettering that crosses a stroke overlaps raw by hundreds.
-            let glyph_zone: Vec<bool> = mask.data.iter().map(|r| *r > 127).collect();
-            let cleared_art =
-                tiered_fill::art_margin_clearance(&upscaled_img, &mut mask_refined, &glyph_zone);
-            info!(
-                "Mask refinement: Raw path — text pixels only, cut {cleared_art} grow-ring px off art strokes"
-            );
+            info!("Mask refinement: Raw path — detector text pixels only, no unions no clearance");
         }
 
         // Never repaint balloon strokes: clear any TextBox mask pixel sitting
