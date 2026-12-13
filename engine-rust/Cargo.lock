@@ -4328,6 +4328,7 @@ dependencies = [
  "interface-image",
  "interface-inpainter",
  "interface-model 0.12.2",
+ "log",
  "maplit",
  "ndarray",
  "ndarray-npy",

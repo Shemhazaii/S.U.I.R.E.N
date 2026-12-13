@@ -331,7 +331,9 @@ impl Models {
             // clearance only applies to the grown margin: a glyph that
             // actually touches a balloon outline must still be erased —
             // text removal wins over stroke preservation.
-            let mut core = vec![false; mask_refined.width as usize * mask_refined.height as usize];
+            let (core_w, core_h) =
+                (mask_refined.width as usize, mask_refined.height as usize);
+            let mut core = vec![false; core_w * core_h];
             for tb in &textblocks {
                 for quad in &tb.lines {
                     let pts: [[f64; 2]; 4] = [
@@ -355,6 +357,165 @@ impl Models {
                     }
                 }
             }
+            // The raw detector text mask sometimes covers glyphs an OCR line
+            // quad clipped (a word running past the quad edge). Union it back
+            // within 30px of the line boxes and mark those pixels
+            // authoritative: they survive the contrast trim and the stroke
+            // clearance — a detector-seen text pixel is never mere margin.
+            let mut auth = vec![false; core.len()];
+            {
+                let mut seed = core.clone();
+                // 30px: an OCR quad sometimes clips the last glyph of a line
+                // (boxes end mid-word); RfDetr's raw mask hugs glyphs only, so
+                // its pixels near a line box are that line's text, not art.
+                for _ in 0..30 {
+                    seed = tiered_fill::dilate_page(&seed, core_w, core_h);
+                }
+                for (a, (s, r)) in auth
+                    .iter_mut()
+                    .zip(seed.iter().zip(mask.data.iter()))
+                {
+                    *a = *s && *r > 127;
+                }
+                for (cell, a) in mask_refined.data.iter_mut().zip(auth.iter()) {
+                    if *a {
+                        *cell = 255;
+                    }
+                }
+            }
+            // OCR quads sometimes clip the last glyph of a line. Walk each
+            // line's band outward from its box edge: ink reachable with gaps
+            // of at most 3px belongs to that line. A column whose dark run
+            // exceeds a third of the band height is a balloon border or art
+            // stroke, not lettering — stop before masking it.
+            {
+                let mut lum = vec![0u32; core_w * core_h];
+                for i in 0..core_w * core_h {
+                    lum[i] = (upscaled_img.data[i * 3] as u32
+                        + upscaled_img.data[i * 3 + 1] as u32
+                        + upscaled_img.data[i * 3 + 2] as u32)
+                        / 3;
+                }
+                let ink = |x: usize, y: usize| lum[y * core_w + x] < 150;
+                for tb in &textblocks {
+                    for quad in &tb.lines {
+                        let pts: [[f64; 2]; 4] = [
+                            [quad[0].x as f64, quad[0].y as f64],
+                            [quad[1].x as f64, quad[1].y as f64],
+                            [quad[2].x as f64, quad[2].y as f64],
+                            [quad[3].x as f64, quad[3].y as f64],
+                        ];
+                        let xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
+                        let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+                        let bx0 = xs.iter().cloned().fold(f64::INFINITY, f64::min).max(0.0) as isize;
+                        let bx1 = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                            .min(core_w as f64 - 1.0) as isize;
+                        let by0 = ys.iter().cloned().fold(f64::INFINITY, f64::min).max(0.0) as isize;
+                        let by1 = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                            .min(core_h as f64 - 1.0) as isize;
+                        let band = (by1 - by0 + 1) as usize;
+                        for dir in [-1isize, 1isize] {
+                            let mut x = if dir < 0 { bx0 - 1 } else { bx1 + 1 };
+                            let mut gap = 0usize;
+                            let mut walked = 0isize;
+                            while x >= 0
+                                && (x as usize) < core_w
+                                && walked < 60
+                            {
+                                let mut run = 0usize;
+                                let mut hit = 0usize;
+                                let mut y = by0;
+                                while y <= by1 {
+                                    if ink(x as usize, y as usize) {
+                                        hit += 1;
+                                        run += 1;
+                                        if run > band / 3 {
+                                            break;
+                                        }
+                                    } else {
+                                        run = 0;
+                                    }
+                                    y += 1;
+                                }
+                                if run > band / 3 {
+                                    break;
+                                }
+                                if hit > 0 {
+                                    gap = 0;
+                                    let mut y = by0;
+                                    while y <= by1 {
+                                        if ink(x as usize, y as usize) {
+                                            auth[(y as usize) * core_w + x as usize] = true;
+                                        }
+                                        y += 1;
+                                    }
+                                } else {
+                                    gap += 1;
+                                    if gap > 3 {
+                                        break;
+                                    }
+                                }
+                                x += dir;
+                                walked += 1;
+                            }
+                        }
+                    }
+                }
+                for (cell, a) in mask_refined.data.iter_mut().zip(auth.iter()) {
+                    if *a {
+                        *cell = 255;
+                    }
+                }
+            }
+
+            let (trim_comps, released) = tiered_fill::contrast_refine(
+                &upscaled_img,
+                &mut mask_refined,
+                &core,
+                &auth,
+            );
+            info!(
+                "Mask refinement: TextBox contrast trim — {trim_comps} component(s), \
+                 {released} blank px released around glyphs"
+            );
+
+            // Ink halo: mask pixels inside the raw OCR boxes, grown 6px.
+            // Stroke clearance must skip it — a glyph that crosses a balloon
+            // outline keeps its fringe masked (text removal wins over stroke
+            // preservation), otherwise the cleared band leaves a crisp glyph
+            // remnant behind. 6px covers the box-edge slack around glyphs
+            // the OCR quad clipped.
+            let mut halo = vec![false; core.len()];
+            for i in 0..core.len() {
+                halo[i] = (core[i] || auth[i]) && mask_refined.data[i] > 127;
+            }
+            for _ in 0..6 {
+                let mut nxt = halo.clone();
+                for py in 1..mask_refined.height as usize - 1 {
+                    for px in 1..mask_refined.width as usize - 1 {
+                        let i = py * mask_refined.width as usize + px;
+                        if halo[i] {
+                            continue;
+                        }
+                        let mut nb = false;
+                        for dy in -1..=1isize {
+                            for dx in -1..=1isize {
+                                let ny = py as isize + dy;
+                                let nx = px as isize + dx;
+                                if halo[(ny * mask_refined.width as isize + nx) as usize] {
+                                    nb = true;
+                                    break;
+                                }
+                            }
+                            if nb {
+                                break;
+                            }
+                        }
+                        nxt[i] = nb;
+                    }
+                }
+                halo = nxt;
+            }
             if let Some(edges) = ::textline_merge::BalloonEdges::from_instances(
                 &bubble_instances,
                 upscaled_img.width,
@@ -364,7 +525,7 @@ impl Models {
                 for py in 0..mask_refined.height as usize {
                     for px in 0..mask_refined.width as usize {
                         let i = py * mask_refined.width as usize + px;
-                        if mask_refined.data[i] <= 127 || core[i] {
+                        if mask_refined.data[i] <= 127 || core[i] || halo[i] || auth[i] {
                             continue;
                         }
                         let gx = (px as f64 * edges.scale_x).round() as i64;

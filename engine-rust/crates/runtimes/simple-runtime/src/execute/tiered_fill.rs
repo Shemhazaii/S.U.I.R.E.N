@@ -403,3 +403,220 @@ mod tests {
         assert!((plan.base.data[o] as i32 - want).abs() <= 12);
     }
 }
+
+/// TextBox line boxes guarantee every glyph the OCR read gets covered, but
+/// they also swallow the blank paper around the glyphs: the model then has
+/// to repaint whole balloon interiors (its soft seams read as smudge), and
+/// the tiered cleanup's ring samples land on balloon strokes, so no
+/// component ever qualifies for the model-free flat fill. This trims the
+/// mask to actual ink: pixels whose color deviates from the component's
+/// background median. Inside the raw OCR boxes (`core`) high-contrast
+/// pixels always survive; in the grown margin only pixels adjacent to core
+/// ink do, so line art grazed by the margin stays untouched.
+pub fn contrast_refine(
+    img: &RawImage,
+    mask: &mut Mask,
+    core: &[bool],
+    auth: &[bool],
+) -> (usize, usize) {
+    const CONTRAST: i64 = 60;
+    const MARGIN_LINK: usize = 4;
+    const INK_GROW: usize = 2;
+
+    let w = img.width as i64;
+    let h = img.height as i64;
+    let n = (w * h) as usize;
+    let binary: Vec<bool> = mask.data.iter().map(|&v| v > 127).collect();
+
+    let mut labels = vec![-1i32; n];
+    let mut comps: Vec<(i64, i64, i64, i64, usize)> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) as usize;
+            if !binary[p] || labels[p] != -1 {
+                continue;
+            }
+            let id = comps.len() as i32;
+            let (mut x0, mut y0, mut x1, mut y1, mut size) = (x, y, x, y, 0usize);
+            stack.push(p as u32);
+            labels[p] = id;
+            while let Some(cur) = stack.pop() {
+                let cur = cur as i64;
+                let (cx, cy) = (cur % w, cur / w);
+                x0 = x0.min(cx);
+                y0 = y0.min(cy);
+                x1 = x1.max(cx);
+                y1 = y1.max(cy);
+                size += 1;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (cx + dx, cy + dy);
+                        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                            continue;
+                        }
+                        let np = (ny * w + nx) as usize;
+                        if binary[np] && labels[np] == -1 {
+                            labels[np] = id;
+                            stack.push(np as u32);
+                        }
+                    }
+                }
+            }
+            comps.push((x0, y0, x1, y1, size));
+        }
+    }
+
+    let mut touched = 0usize;
+    let mut removed = 0usize;
+
+    for (id, (x0, y0, x1, y1, size)) in comps.iter().enumerate() {
+        let id = id as i32;
+        if *size < 8 {
+            continue;
+        }
+        touched += 1;
+
+        // Per-channel background median over the component's pixels: the
+        // paper color behind it (text pixels are the minority in a box).
+        let mut meds = [0i64; 3];
+        for c in 0..3 {
+            let mut vals: Vec<i64> = Vec::with_capacity(*size);
+            for y in *y0..=*y1 {
+                let row = (y * w) as usize;
+                for x in *x0..=*x1 {
+                    let p = row + x as usize;
+                    if labels[p] == id {
+                        vals.push(img.data[p * 3 + c] as i64);
+                    }
+                }
+            }
+            vals.sort_unstable();
+            meds[c] = vals[vals.len() / 2];
+        }
+
+        let bw = (x1 - x0 + 1) as usize;
+        let bh = (y1 - y0 + 1) as usize;
+        let mut ink = vec![false; bw * bh];
+        let mut core_ink = vec![false; bw * bh];
+        let mut core_ink_count = 0usize;
+        for y in *y0..=*y1 {
+            for x in *x0..=*x1 {
+                let p = (y * w + x) as usize;
+                if labels[p] != id {
+                    continue;
+                }
+                let hi = (0..3).any(|c| (img.data[p * 3 + c] as i64 - meds[c]).abs() > CONTRAST);
+                if hi {
+                    let q = ((y - y0) as usize) * bw + (x - x0) as usize;
+                    ink[q] = true;
+                    if core[p] {
+                        core_ink[q] = true;
+                        core_ink_count += 1;
+                    }
+                }
+            }
+        }
+
+        if core_ink_count == 0 {
+            // Mid-tone lettering where the contrast estimate is useless:
+            // keep the raw OCR box and authoritative detector pixels, drop
+            // bare margin.
+            for y in *y0..=*y1 {
+                for x in *x0..=*x1 {
+                    let p = (y * w + x) as usize;
+                    if labels[p] == id && !core[p] && !auth[p] {
+                        mask.data[p] = 0;
+                        removed += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Margin ink survives only within MARGIN_LINK of core ink, then the
+        // whole kept set grows by INK_GROW to cover antialiased stroke edges.
+        let allowed = dilate_grid(&core_ink, bw, bh, MARGIN_LINK);
+        let mut kept = vec![false; bw * bh];
+        for y in *y0..=*y1 {
+            for x in *x0..=*x1 {
+                let p = (y * w + x) as usize;
+                if labels[p] != id {
+                    continue;
+                }
+                let q = ((y - y0) as usize) * bw + (x - x0) as usize;
+                kept[q] = auth[p] || (ink[q] && (core_ink[q] || allowed[q]));
+            }
+        }
+        let grown = dilate_grid(&kept, bw, bh, INK_GROW);
+        for y in *y0..=*y1 {
+            for x in *x0..=*x1 {
+                let p = (y * w + x) as usize;
+                if labels[p] != id {
+                    continue;
+                }
+                let q = ((y - y0) as usize) * bw + (x - x0) as usize;
+                if !grown[q] && !auth[p] {
+                    mask.data[p] = 0;
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    (touched, removed)
+}
+
+/// 8-connected dilation of a small bbox-local boolean grid.
+fn dilate_grid(g: &[bool], bw: usize, bh: usize, steps: usize) -> Vec<bool> {
+    let mut cur = g.to_vec();
+    for _ in 0..steps {
+        let mut nxt = vec![false; bw * bh];
+        for y in 0..bh {
+            for x in 0..bw {
+                if !cur[y * bw + x] {
+                    continue;
+                }
+                for dy in 0..3i64 {
+                    for dx in 0..3i64 {
+                        let ny = y as i64 + dy - 1;
+                        let nx = x as i64 + dx - 1;
+                        if ny >= 0 && nx >= 0 && (ny as usize) < bh && (nx as usize) < bw {
+                            nxt[ny as usize * bw + nx as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = nxt;
+    }
+    cur
+}
+
+/// Page-scale 8-connected dilation (single step).
+pub fn dilate_page(g: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let mut out = g.to_vec();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            if g[i] {
+                continue;
+            }
+            for dy in 0..3usize {
+                for dx in 0..3usize {
+                    if g[(y + dy - 1) * w + x + dx - 1] {
+                        out[i] = true;
+                        break;
+                    }
+                }
+                if out[i] {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}

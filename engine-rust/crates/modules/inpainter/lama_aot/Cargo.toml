@@ -15,6 +15,7 @@ maplit.workspace = true
 util.workspace = true
 ort-parallel.workspace = true
 async-trait.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 ndarray-npy.workspace = true
