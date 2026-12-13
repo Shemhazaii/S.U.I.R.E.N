@@ -124,6 +124,14 @@ fn ensure_model() -> anyhow::Result<(Arc<LlamaModel>, &'static LlamaBackend)> {
     let mut cparams = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(n_ctx))
         .with_n_batch(512);
+    // Flash attention: ~25% faster decode on small models and a much
+    // smaller KV cache, which fit_params converts into MORE offloaded
+    // layers. Opt out with LOCAL_LLAMA_FLASH_ATTN=0 if a GPU misbehaves.
+    if env_or("LOCAL_LLAMA_FLASH_ATTN", true) {
+        cparams = cparams.with_flash_attention_policy(
+            llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED,
+        );
+    }
     let mut margins = vec![0_usize; llama_cpp_2::max_devices().max(1)];
     if let Some(first) = margins.first_mut() {
         *first = margin;
@@ -197,9 +205,14 @@ fn generate_blocking(
         ],
         false,
     );
-    let cparams = LlamaContextParams::default()
+    let mut cparams = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(n_ctx))
         .with_n_batch(512);
+    if env_or("LOCAL_LLAMA_FLASH_ATTN", true) {
+        cparams = cparams.with_flash_attention_policy(
+            llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED,
+        );
+    }
     let mut ctx = model
         .new_context(backend, cparams)
         .map_err(|e| anyhow::anyhow!("local-llama context alloc failed: {e}"))?;
