@@ -147,6 +147,21 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     } else {
         ort_dir.display().to_string()
     };
+    // Optional TensorRT provider libs (RF-DETR @1920 fp16 detector path).
+    // Not bundled — ~3 GB; drop the extracted tensorrt_libs/ dir into
+    // <app_data>/trt-libs to enable, anything less falls back to CPU @1152.
+    let ld_path = {
+        let trt = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_default()
+            .join("trt-libs");
+        if trt.is_dir() {
+            format!("{}:{}", ld_path, trt.display())
+        } else {
+            ld_path
+        }
+    };
     let mut cmd = std::process::Command::new(sidecar_bin("simple-runtime"));
     cmd.args(["ws", "--port", "30790"])
         .current_dir(engine_root)
