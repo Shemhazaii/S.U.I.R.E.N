@@ -654,7 +654,7 @@ pub fn art_margin_clearance(
         stack.push(start);
         let mut members: Vec<usize> = Vec::new();
         let mut masked = 0usize;
-        let mut touches_core = false;
+        let mut touches = 0usize;
         while let Some(p) = stack.pop() {
             members.push(p);
             if mask.data[p] > 127 {
@@ -662,7 +662,7 @@ pub fn art_margin_clearance(
             }
             let (px, py) = (p % w, p / w);
             if near_core[p] {
-                touches_core = true;
+                touches += 1;
             }
             for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
                 let (nx, ny) = (px as isize + dx, py as isize + dy);
@@ -676,14 +676,17 @@ pub fn art_margin_clearance(
                 }
             }
         }
-        if touches_core {
-            continue;
-        }
-        let frac_masked = masked as f64 / members.len() as f64;
-        let graze = frac_masked <= 0.6;
-        let speck = members.len() <= 30;
-        if !graze && !speck {
-            continue;
+        // A component that only grazes the glyph zone is still art —
+        // balloon-edge doodles (heart, sparkle, chevron) picked up as
+        // SFX-adjacent noise keep at most ~100 raw px, while real
+        // lettering overlaps its segmentation by hundreds-to-thousands.
+        // For a doodle even full coverage must go: the mask reached it
+        // via grow bleed, not because anything is written on it.
+        if touches > 150 {
+            let frac_masked = masked as f64 / members.len() as f64;
+            if frac_masked > 0.6 && members.len() > 30 {
+                continue; // real lettering fully inside the mask
+            }
         }
         for p in members {
             if mask.data[p] > 127 {
@@ -693,4 +696,13 @@ pub fn art_margin_clearance(
         }
     }
     cleared
+}
+
+/// `dilate_page` applied n times.
+pub fn dilate_n_page(g: &[bool], w: usize, h: usize, n: usize) -> Vec<bool> {
+    let mut out = g.to_vec();
+    for _ in 0..n {
+        out = dilate_page(&out, w, h);
+    }
+    out
 }

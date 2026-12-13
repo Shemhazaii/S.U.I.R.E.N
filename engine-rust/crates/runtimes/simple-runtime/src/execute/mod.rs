@@ -326,60 +326,71 @@ impl Models {
             &ip,
         )?;
 
-        // RfDetr Raw path: the instance mask hugs glyphs but sometimes
-        // misses the WHITE outline strokes around bold SFX lettering
-        // (they segment as bubble, not text), leaving white streaks
-        // behind. Union the OCR line quads (kernel 0 — glyph-tight, no
-        // grow) to cover those, then cut the 3px grow ring back wherever
-        // it grazed a longer art stroke (outline/frame/speed line/tone).
+        // RfDetr Raw path: ONLY pixels the detector segmented as text get
+        // repainted. No OCR-box union at all — boxes pull balloon-edge
+        // doodles (hearts, sparkles) that OCR misreads as a text line into
+        // the mask, and the user wants those kept. What remains to fix is
+        // the 3px grow ring grazing longer art strokes: art_margin_-
+        // clearance cuts those back.
         if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
-            let quad_cfg = crate::settings::MaskRefinementSettings {
-                method: ::mask_refinement::Method::TextBox,
-                kernel_size: 0,
-                dilation_offset: 0.0,
-                ..mask_ref_cfg.clone()
-            };
-            let quads =
-                Models::run_mask_refinement(&upscaled_img, &mask, &textblocks, &quad_cfg, &ip)?;
-            if quads.data.len() == mask_refined.data.len() {
-                // Keep only the parts of the OCR quads that hug the
-                // detector's own glyph pixels (<=8px): that captures the
-                // white outline strokes drawn around the letters, but not
-                // the bubble interior, tone, or frame the full quad box
-                // would swallow.
-                let w = mask_refined.width as usize;
-                let h = mask_refined.height as usize;
-                let mut near_raw: Vec<bool> =
-                    mask_refined.data.iter().map(|v| *v > 127).collect();
-                for _ in 0..8 {
-                    near_raw = tiered_fill::dilate_page(&near_raw, w, h);
-                }
-                let mut quad_extra = 0usize;
-                for (m, (q, n)) in mask_refined
-                    .data
-                    .iter_mut()
-                    .zip(quads.data.iter().zip(near_raw.iter()))
-                {
-                    if *m <= 127 && *q > 127 && *n {
-                        *m = 255;
-                        quad_extra += 1;
+            // Bold SFX lettering carries a white outline stroke a few px
+            // wide around the black glyph; the instance mask hugs the
+            // black only and the halo survives as a white ghost. Grow the
+            // mask 3px MORE, but only inside onomatopoeia-flagged line
+            // boxes — balloon text keeps the tight Koharu 3px.
+            {
+                let (w, h) = (mask_refined.width as usize, mask_refined.height as usize);
+                let mut sfx_zone = vec![false; w * h];
+                for tb in &textblocks {
+                    if !tb.onomatopoeia {
+                        continue;
+                    }
+                    for quad in &tb.lines {
+                        let xs: Vec<i32> = quad.iter().map(|p| p.x as i32).collect();
+                        let ys: Vec<i32> = quad.iter().map(|p| p.y as i32).collect();
+                        let x0 = (*xs.iter().min().unwrap_or(&0) - 6).clamp(0, w as i32 - 1) as usize;
+                        let x1 = (*xs.iter().max().unwrap_or(&0) + 6).min(w as i32 - 1) as usize;
+                        let y0 = (*ys.iter().min().unwrap_or(&0) - 6).clamp(0, h as i32 - 1) as usize;
+                        let y1 = (*ys.iter().max().unwrap_or(&0) + 6).min(h as i32 - 1) as usize;
+                        for py in y0..=y1 {
+                            for px in x0..=x1 {
+                                sfx_zone[py * w + px] = true;
+                            }
+                        }
                     }
                 }
-                let glyph_zone: Vec<bool> = mask_refined
+                let grown = tiered_fill::dilate_n_page(
+                    &mask_refined.data.iter().map(|v| *v > 127).collect::<Vec<bool>>(),
+                    w,
+                    h,
+                    3,
+                );
+                let mut halo_px = 0usize;
+                for (m, (g, z)) in mask_refined
                     .data
-                    .iter()
-                    .zip(mask.data.iter())
-                    .map(|(m, r)| *m > 127 || *r > 127)
-                    .collect();
-                let cleared_art = tiered_fill::art_margin_clearance(
-                    &upscaled_img,
-                    &mut mask_refined,
-                    &glyph_zone,
-                );
-                info!(
-                    "Mask refinement: Raw path — +{quad_extra} outline px from OCR quads, cut {cleared_art} grow-ring px off art strokes"
-                );
+                    .iter_mut()
+                    .zip(grown.iter().zip(sfx_zone.iter()))
+                {
+                    if *m <= 127 && *g && *z {
+                        *m = 255;
+                        halo_px += 1;
+                    }
+                }
+                if halo_px > 0 {
+                    info!("Mask refinement: Raw path — +{halo_px} SFX white-halo px");
+                }
             }
+            // Glyph zone for the art clearance = the RAW detector text
+            // segmentation ONLY (pre-grow). Balloon-edge doodles that the
+            // grow ring merely grazed keep only a few (or zero) raw px on
+            // them → they count as art and lose their mask pixels; real
+            // lettering that crosses a stroke overlaps raw by hundreds.
+            let glyph_zone: Vec<bool> = mask.data.iter().map(|r| *r > 127).collect();
+            let cleared_art =
+                tiered_fill::art_margin_clearance(&upscaled_img, &mut mask_refined, &glyph_zone);
+            info!(
+                "Mask refinement: Raw path — text pixels only, cut {cleared_art} grow-ring px off art strokes"
+            );
         }
 
         // Never repaint balloon strokes: clear any TextBox mask pixel sitting
