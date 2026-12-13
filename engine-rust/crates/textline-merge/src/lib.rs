@@ -1095,6 +1095,15 @@ fn has_brackets(stripped_text: &str) -> bool {
         .chars()
         .any(|c| LEFT_SYMBOLS.contains(&c) || RIGHT_SYMBOLS.contains(&c))
 }
+
+/// Balloons sometimes contain speech that is only a number ("3,475.",
+/// "$500", "100%"). The upstream value heuristic wants letters and drops
+/// these, which blanks the balloon after inpaint with nothing to edit.
+/// A run of 2+ digits is treated as valuable speech.
+fn numeric_speech(stripped_text: &str) -> bool {
+    let digits = stripped_text.chars().filter(|c| c.is_ascii_digit()).count();
+    digits >= 2 && stripped_text.chars().all(|c| !c.is_alphabetic())
+}
 pub fn dispatch_main(
     textlines: &[QuadrilateralInfo],
     width: u16,
@@ -1144,7 +1153,7 @@ pub fn dispatch_main(
                 info!("Filtered out: {}", stripped_text);
                 info!("Reason: Text length is less than the minimum required length.");
                 None
-            } else if !is_valuable_text(&stripped_text) {
+            } else if !is_valuable_text(&stripped_text) && !numeric_speech(&stripped_text) {
                 info!("Filtered out: {}", stripped_text);
                 info!("Reason: Text is not considered valuable.");
                 None

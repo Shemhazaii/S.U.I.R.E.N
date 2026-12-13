@@ -37,6 +37,19 @@ fn min_coords(pts: &[MyPoint; 4]) -> MyPoint {
 }
 
 impl Quadrilateral {
+    pub fn from_rect(x: i64, y: i64, w: i64, h: i64, score: f64, vertical: bool) -> Self {
+        Self {
+            pts: [
+                MyPoint { x, y },
+                MyPoint { x: x + w, y },
+                MyPoint { x: x + w, y: y + h },
+                MyPoint { x, y: y + h },
+            ],
+            score,
+            vertical,
+        }
+    }
+
     pub fn scale(mut self, factor: f64) -> Self {
         self.pts = [
             self.pts[0].scale(factor),

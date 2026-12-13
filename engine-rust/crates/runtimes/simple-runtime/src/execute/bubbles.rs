@@ -717,3 +717,133 @@ fn component_bin(labels: &Mat, id: i32) -> Option<Mat> {
     let flat = Mat::from_slice(&bin).ok()?;
     flat.reshape(1, h as i32).ok().map(|m| m.clone_pointee())
 }
+
+/// The detector sometimes returns ONE wide region that straddles two
+/// conjoined balloons (score typically lower than the tight sub-boxes it
+/// also emitted for each balloon). Hayai recognizes one crop per region, so
+/// the wide region OCRs as a single mixed text line and the balloon pair
+/// edits/renders as ONE block. When a region's bbox contains 2+ confident,
+/// pairwise-disjoint child regions that form a clean horizontal chain,
+/// replace parent+children with one sub-region per balloon: cut the parent
+/// bbox at the gaps between the children's x-ranges (full parent height, so
+/// each crop keeps a whole balloon), and drop the now-redundant children to
+/// avoid duplicate OCR lines.
+pub fn split_conjoined_areas(
+    areas: Vec<interface_detector::textlines::Quadrilateral>,
+) -> Vec<interface_detector::textlines::Quadrilateral> {
+    const MIN_CHILD_RATIO: f64 = 0.04; // child area vs parent area
+    const MIN_CONTAIN: f64 = 0.9; // child bbox area inside parent
+    const MIN_SCORE_RATIO: f64 = 1.0; // best child must out-score parent
+    const MIN_GAP: i64 = 4; // x-gap between chained children
+    const MIN_SIDE: i64 = 40;
+
+    let bb = |q: &interface_detector::textlines::Quadrilateral| {
+        let a = q.aabb();
+        (a.x, a.y, a.x + a.w, a.y + a.h)
+    };
+    let inter = |a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)| {
+        (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))
+    };
+    let area = |r: (i64, i64, i64, i64)| ((r.2 - r.0).max(0) * (r.3 - r.1).max(0)) as f64;
+
+    let boxes: Vec<_> = areas.iter().map(bb).collect();
+    let mut drop = vec![false; areas.len()];
+    let mut inserts: Vec<interface_detector::textlines::Quadrilateral> = Vec::new();
+    let mut splits = 0usize;
+
+    for i in 0..areas.len() {
+        if drop[i] {
+            continue;
+        }
+        let p = boxes[i];
+        let pa = area(p);
+        if pa <= 0.0 {
+            continue;
+        }
+        // confident children fully inside this region
+        let mut kids: Vec<usize> = (0..areas.len())
+            .filter(|&j| {
+                j != i
+                    && !drop[j]
+                    && area(inter(p, boxes[j])) >= MIN_CONTAIN * area(boxes[j])
+                    && area(boxes[j]) >= MIN_CHILD_RATIO * pa
+            })
+            .collect();
+        if kids.len() < 2 {
+            continue;
+        }
+        let best = kids
+            .iter()
+            .map(|&j| areas[j].score())
+            .fold(f64::MIN, f64::max);
+        if areas[i].score() >= best {
+            continue;
+        }
+        // horizontal chain: sort by x, pairwise-disjoint, y-overlapping
+        kids.sort_by_key(|&j| boxes[j].0);
+        let mut chain_ok = true;
+        for win in kids.windows(2) {
+            let (a, b) = (boxes[win[0]], boxes[win[1]]);
+            let ix = (a.2.min(b.2) - a.0.max(b.0)).max(0);
+            let iy = (a.3.min(b.3) - a.1.max(b.1)).max(0);
+            let min_h = (a.3 - a.1).min(b.3 - b.1);
+            let _ = ix;
+            if (b.0 - a.2) < MIN_GAP {
+                // overlapping or too-close x ranges => not a clean chain
+                chain_ok = false;
+                break;
+            }
+            if min_h > 0 && iy * 2 < min_h {
+                chain_ok = false;
+                break;
+            }
+        }
+        if !chain_ok {
+            continue;
+        }
+        // cut the parent bbox at each gap between consecutive children
+        let mut xs = vec![p.0];
+        for win in kids.windows(2) {
+            xs.push((boxes[win[0]].2 + boxes[win[1]].0) / 2);
+        }
+        xs.push(p.2);
+        let mut subs = Vec::new();
+        for win in xs.windows(2) {
+            let (x0, x1) = (win[0], win[1]);
+            if x1 - x0 < MIN_SIDE {
+                subs.clear();
+                break;
+            }
+            subs.push(interface_detector::textlines::Quadrilateral::from_rect(
+                x0,
+                p.1,
+                x1 - x0,
+                p.3 - p.1,
+                areas[i].score(),
+                areas[i].vertical(),
+            ));
+        }
+        if subs.len() < 2 {
+            continue;
+        }
+        drop[i] = true;
+        for &j in &kids {
+            drop[j] = true;
+        }
+        inserts.extend(subs);
+        splits += 1;
+    }
+
+    if splits == 0 {
+        return areas;
+    }
+    let out = areas
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(_, q)| q)
+        .chain(inserts)
+        .collect();
+    info!("bubbles: split {splits} detector region(s) spanning conjoined balloons");
+    out
+}

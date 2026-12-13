@@ -111,6 +111,11 @@ impl Models {
         } else {
             (areas, mask)
         };
+        // A wide detector region straddling two conjoined balloons must be
+        // cut per balloon BEFORE the review gate, so its confident children
+        // (which may score under the gate) still drive the split.
+        let areas = bubbles::split_conjoined_areas(areas);
+
         // Koharu-style review gate: areas the detector is unsure about never
         // reach OCR/inpaint — their mask footprint is punched out (original
         // art survives) and they are re-emitted later as editor stub blocks.
