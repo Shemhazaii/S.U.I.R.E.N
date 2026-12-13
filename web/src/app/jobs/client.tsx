@@ -230,6 +230,9 @@ export default function JobDetailClient() {
         </div>
         {kind === 'batch' && (
           <div className="flex gap-1.5 shrink-0">
+            <Button size="sm" variant="secondary" onClick={() => download(`/translations/batch/${id}/result`, `translated-${(name || id).replace(/\.[^.]+$/, '')}.zip`)}>
+              <Download className="size-3.5 mr-1.5" /> ZIP
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => download(`/translations/batch/${id}/result.cbz`, `translated-${(name || id).replace(/\.[^.]+$/, '')}.cbz`)}>
               <Download className="size-3.5 mr-1.5" /> CBZ
             </Button>

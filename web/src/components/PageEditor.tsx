@@ -1243,14 +1243,24 @@ export default function PageEditor({
               <Download className="size-3.5" />
             </Button>
             {onDownload && kind === 'batch' && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
-                title="unduh semua halaman hasil (CBZ)"
-              >
-                CBZ
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onDownload(`/translations/batch/${jobId}/result`, `translated-${jobId.slice(0, 8)}.zip`)}
+                  title="unduh semua halaman hasil (ZIP)"
+                >
+                  ZIP
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
+                  title="unduh semua halaman hasil (CBZ)"
+                >
+                  CBZ
+                </Button>
+              </>
             )}
             {onDownload && kind === 'single' && (
               <Button
