@@ -67,6 +67,24 @@ pub struct JobView {
     /// ikut font global. Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sfx_style: Option<bool>,
+    /// Censor-bar decensor pre-stage (None = engine default off). Persisted
+    /// for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor: Option<bool>,
+    /// Use the uncensored Qwen-Image fine-tune for the decensor pass
+    /// (None = engine default on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_uncensored: Option<bool>,
+    /// Custom decensor edit prompt; None = engine default wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_prompt: Option<String>,
+    /// Er0mangaSeg segmentor for decensor bar detection (None = engine
+    /// default: heuristic). Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_seg: Option<bool>,
+    /// Segmentor probability cutoff (None = engine default 0.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_seg_threshold: Option<f64>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

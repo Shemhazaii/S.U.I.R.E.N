@@ -45,6 +45,7 @@ else
   [ -d "$ROOT/engine-rust/trt-libs" ] && TRT_LIBS=":$ROOT/engine-rust/trt-libs"
   ( cd "$ROOT/engine-rust" && ORT_DYLIB_PATH="$PWD/ort-dylib/libonnxruntime.so.1.32.0" \
       LD_LIBRARY_PATH="$PWD/ort-dylib:${LLAMA_LIBS%:}$TRT_LIBS" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
+      LOCAL_LLAMA_MARGIN_MB="${LOCAL_LLAMA_MARGIN_MB:-900}" LOCAL_LLAMA_N_CTX="${LOCAL_LLAMA_N_CTX:-2048}" \
       CUSTOM_OPENAI_API_BASE=http://localhost:8180/v1 \
       nohup ./target/release/simple-runtime ws --port 30790 >> "$LOGS/engine-rust.log" 2>&1 & \
     start_pid $! engine-rust )

@@ -85,6 +85,13 @@ fn rewrite(file: syn::File) -> String {
         pub fn load(paths: &[&::std::path::Path]) -> ::std::io::Result<()> {
             use ::std::{io::{Error, Result}, vec::Vec};
 
+            // Bindings are process-global: a second load (e.g. the diffusion
+            // context was released for VRAM and a later page reopens it) must
+            // succeed against the libraries already open, not re-dlopen.
+            if __LOADED.get().is_some() {
+                return Ok(());
+            }
+
             let libraries = paths
                 .iter()
                 .map(|path| {

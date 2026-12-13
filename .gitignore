@@ -20,3 +20,6 @@ desktop/src-tauri/ort/
 *.deb
 engine-rust/imgs/
 engine-rust/ort-libs/
+
+# local dev-stack env (APP_KEY)
+.dev-service.env

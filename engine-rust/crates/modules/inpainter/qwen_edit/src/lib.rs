@@ -75,7 +75,11 @@ const SD_ASSET: &str = concat!(
 
 pub struct QwenEditInpainter {
     loaded: Arc<Mutex<bool>>,
-    ctx: Arc<tokio::sync::OnceCell<koharu_diffusion::Context>>,
+    /// Cleared by release_weights to hand VRAM back (sd_ctx_free runs when
+    /// the last clone drops); the next inpaint call reloads it (~seconds).
+    ctx: Arc<Mutex<Option<koharu_diffusion::Context>>>,
+    /// Which transformer the context actually loaded.
+    uncensored: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for QwenEditInpainter {
@@ -88,7 +92,8 @@ impl QwenEditInpainter {
     pub fn new() -> Self {
         Self {
             loaded: Arc::new(Mutex::new(true)),
-            ctx: Arc::new(tokio::sync::OnceCell::new()),
+            ctx: Arc::new(Mutex::new(None)),
+            uncensored: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -108,6 +113,13 @@ impl Model for QwenEditInpainter {
                 ModelSource {
                     url: "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/bd53e520a64472adaff780da0b2f2d7eb1605e30/qwen-image-2.1-turbo-Q4_K_M.gguf",
                     hash: "8940e8b522af886e0c0f5afddf720e82dd223cb9a43580b5f61c4d740452ac20",
+                },
+            ),
+            (
+                "model_uncensored",
+                ModelSource {
+                    url: "https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/resolve/79d823a994650dd1d9ba3222f2950a4cc088570a/qwen-image-2.1-step90000-Q4_K_M.gguf",
+                    hash: "05be65dea694885d0e81e783b172e68cf8d6a36a1143f778138df31f0cc81c3d",
                 },
             ),
             (
@@ -169,7 +181,7 @@ struct Crop {
 /// overlaps, cap component count (else one union box). Each window keeps its
 /// own scale later — a whole-page mask union must never be crushed into one
 /// 1024px latent, that turned faces into blank hallucinations at page scale.
-fn mask_windows(mask: &Mask, iw: u32, ih: u32) -> Vec<Crop> {
+fn mask_windows(mask: &Mask, iw: u32, ih: u32, context: u32) -> Vec<Crop> {
     let w = mask.width as usize;
     let h = mask.height as usize;
     let mut seen = vec![false; w * h];
@@ -206,10 +218,10 @@ fn mask_windows(mask: &Mask, iw: u32, ih: u32) -> Vec<Crop> {
                 }
             }
             boxes.push((
-                min_x.saturating_sub(CONTEXT),
-                min_y.saturating_sub(CONTEXT),
-                (max_x + CONTEXT + 1).min(iw),
-                (max_y + CONTEXT + 1).min(ih),
+                min_x.saturating_sub(context),
+                min_y.saturating_sub(context),
+                (max_x + context + 1).min(iw),
+                (max_y + context + 1).min(ih),
             ));
         }
     }
@@ -312,6 +324,12 @@ fn device() -> Option<String> {
 
 #[async_trait::async_trait]
 impl Inpainter for QwenEditInpainter {
+    async fn release_weights(&self) {
+        let mut slot = self.ctx.lock().await;
+        if slot.take().is_some() {
+            log::info!("qwen_edit: sd.cpp context released (VRAM handed back)");
+        }
+    }
     async fn inpaint(
         &self,
         image: &RawImage,
@@ -321,16 +339,37 @@ impl Inpainter for QwenEditInpainter {
     ) -> anyhow::Result<RawImage> {
         let iw = image.width as u32;
         let ih = image.height as u32;
-        let windows = mask_windows(&mask, iw, ih);
+        let windows = mask_windows(&mask, iw, ih, options.context.unwrap_or(CONTEXT));
         if windows.is_empty() {
             return Err(anyhow!("empty mask for diffusion inpaint"));
         }
 
         // 1. Resolve (and lazily download) every file, then open the context
         //    exactly once per process.
-        let ctx = self
-            .ctx
-            .get_or_try_init(|| async {
+        // The first diffusion call decides the transformer variant for the
+        // whole process (sd.cpp contexts are process-wide; swapping weights
+        // at runtime does not reliably free VRAM). Later calls with a
+        // different variant reuse what is loaded and log it.
+        let want_uncensored = options.variant.as_deref() == Some("uncensored")
+            || std::env::var("SUIREN_QWEN_VARIANT").as_deref() == Ok("uncensored");
+        let model_key = if want_uncensored {
+            "model_uncensored"
+        } else {
+            "model"
+        };
+        let mut slot = self.ctx.lock().await;
+        if slot.is_some()
+            && want_uncensored != self.uncensored.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!(
+                "qwen_edit: variant {:?} requested but process already loaded the other transformer",
+                options.variant
+            );
+        }
+        let ctx = match slot.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                let opened = async move {
                 let (model, llm, vision, vae, lib) = {
                     let db = interface_model::db::ModelDb {};
                     let sources = self.models();
@@ -358,7 +397,7 @@ impl Inpainter for QwenEditInpainter {
                     // heavy downloads block; move off the runtime
                     spawn_blocking!(move || -> anyhow::Result<_> {
                         Ok((
-                            one("model")?,
+                            one(model_key)?,
                             one("text_encoder")?,
                             one("vision")?,
                             one("vae")?,
@@ -366,6 +405,8 @@ impl Inpainter for QwenEditInpainter {
                         ))
                     })??
                 };
+                self.uncensored
+                    .store(want_uncensored, std::sync::atomic::Ordering::Relaxed);
 
                 koharu_diffusion_sys::load(&[&lib])
                     .map_err(|e| anyhow!("cannot load stable-diffusion library {lib:?}: {e}"))?;
@@ -405,9 +446,14 @@ impl Inpainter for QwenEditInpainter {
                 .await??;
                 log::info!("sd.cpp Qwen-Image-2.1 context ready");
                 Ok::<_, anyhow::Error>(opened)
-            })
-            .await
-            .context("diffusion setup (model download / sd.cpp context)")?;
+                }
+                .await
+                .context("diffusion setup (model download / sd.cpp context)")?;
+                *slot = Some(opened.clone());
+                opened
+            }
+        };
+        drop(slot);
 
         // 2. per-window loop: each window keeps its own scale (small regions
         //    stay near 1:1), references the CURRENT output (earlier windows'
@@ -439,7 +485,13 @@ impl Inpainter for QwenEditInpainter {
             // sd.cpp generation, serialized process-wide
             let seed = seed_base.wrapping_add(n as u32);
             let params = ImageParams::new(prompt.clone())
-                .negative_prompt(DEFAULT_NEGATIVE)
+                .negative_prompt(
+                    options
+                        .negative
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| DEFAULT_NEGATIVE.to_owned()),
+                )
                 .size(gw, gh)
                 .references(vec![reference])
                 .cfg(1.0)

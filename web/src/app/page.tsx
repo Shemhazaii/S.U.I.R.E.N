@@ -220,6 +220,12 @@ export default function Dashboard() {
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter === 'diffusion') form.append('inpainter', 'diffusion');
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
+    if (pipe.decensor) form.append('decensor', '1');
+    if (!pipe.decensorUncensored) form.append('decensorUncensored', '0');
+    if (pipe.decensorPrompt.trim()) form.append('decensorPrompt', pipe.decensorPrompt.trim());
+    if (pipe.decensorSeg) form.append('decensorSeg', '1');
+    if (pipe.decensorSeg && pipe.decensorSegThreshold.trim())
+      form.append('decensorSegThreshold', pipe.decensorSegThreshold.trim());
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);

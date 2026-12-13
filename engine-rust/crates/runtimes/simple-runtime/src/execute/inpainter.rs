@@ -62,6 +62,7 @@ impl Models {
             inpainting_size: config.inpainting_size,
             color: config.inpaint_color,
             prompt: config.prompt.clone(),
+            ..Default::default()
         };
 
         let mut windowed = false;

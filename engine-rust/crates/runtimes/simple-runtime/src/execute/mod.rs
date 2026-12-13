@@ -1,4 +1,5 @@
 mod bubbles;
+mod decensor;
 mod detector;
 mod dict;
 mod inpainter;
@@ -85,6 +86,21 @@ impl Models {
             save_json(config, &debug_path.join("0_config.json"))?;
             save_img(&img, &debug_path.join("0_input.png"))?;
         }
+
+        // Decensor first: the redrawn art (not the black bars) is what every
+        // later stage sees, so detection/OCR/inpaint never fight bar pixels.
+        let img = if config.decensor.enabled {
+            let (dec, bars, regions) = self.run_decensor(&img, &config.decensor, &ip).await?;
+            if regions > 0 {
+                log::info!("decensor: {bars} bar(s) across {regions} region(s) redrawn");
+                if let Some(debug_path) = &debug_path {
+                    save_img(&dec, &debug_path.join("0b_decensored.png"))?;
+                }
+            }
+            dec
+        } else {
+            img
+        };
 
         let det = self.run_detector(&img, &config.detector, &ip).await?;
         let areas = det.textlines;

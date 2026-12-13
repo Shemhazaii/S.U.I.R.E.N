@@ -25,6 +25,7 @@ pub struct ContextParams {
     pub(crate) device: Option<String>,
     pub(crate) mmap: bool,
     pub(crate) int8: bool,
+    pub(crate) plain_checkpoint: bool,
 }
 
 impl ContextParams {
@@ -39,7 +40,15 @@ impl ContextParams {
             device: None,
             mmap: false,
             int8: false,
+            plain_checkpoint: false,
         }
+    }
+
+    /// Load the model as a classic checkpoint (SD1.5/SDXL .safetensors/.ckpt):
+    /// sd.cpp takes it as `model_path` instead of `diffusion_model_path`.
+    pub fn plain_checkpoint(mut self) -> Self {
+        self.plain_checkpoint = true;
+        self
     }
 
     /// The language model that encodes the prompt.
@@ -94,6 +103,9 @@ pub struct ImageParams {
     pub(crate) negative_prompt: String,
     pub(crate) size: Option<(u32, u32)>,
     pub(crate) references: Vec<RgbImage>,
+    pub(crate) init_image: Option<RgbImage>,
+    pub(crate) mask_image: Option<RgbImage>,
+    pub(crate) strength: Option<f32>,
     pub(crate) cfg: Option<f32>,
     pub(crate) flow_shift: Option<f32>,
     pub(crate) sample_method: Option<SampleMethod>,
@@ -112,6 +124,9 @@ impl ImageParams {
             negative_prompt: String::new(),
             size: None,
             references: Vec::new(),
+            init_image: None,
+            mask_image: None,
+            strength: None,
             cfg: None,
             flow_shift: None,
             sample_method: None,
@@ -137,6 +152,24 @@ impl ImageParams {
     /// The images the model edits or draws from.
     pub fn references(mut self, images: Vec<RgbImage>) -> Self {
         self.references = images;
+        self
+    }
+
+    /// The image to inpaint (img2img-style); pair with `mask_image`.
+    pub fn init_image(mut self, image: RgbImage) -> Self {
+        self.init_image = Some(image);
+        self
+    }
+
+    /// The region to repaint inside `init_image`; white is repainted.
+    pub fn mask_image(mut self, image: RgbImage) -> Self {
+        self.mask_image = Some(image);
+        self
+    }
+
+    /// How much of `init_image` to denoise, 0..1.
+    pub fn strength(mut self, strength: f32) -> Self {
+        self.strength = Some(strength);
         self
     }
 

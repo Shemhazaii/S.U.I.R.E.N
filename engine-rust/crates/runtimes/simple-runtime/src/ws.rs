@@ -1056,6 +1056,17 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             // consumed by prompt-capable (diffusion) inpainters; LaMa ignores it
             "prompt": cmd.get("inpaint_prompt").and_then(|v| v.as_str())
         },
+        "decensor": {
+            "enabled": cmd.get("decensor").and_then(|v| v.as_bool()).unwrap_or(false),
+            "use_uncensored": cmd.get("decensor_uncensored").and_then(|v| v.as_bool()).unwrap_or(true),
+            "prompt": cmd.get("decensor_prompt").and_then(|v| v.as_str()),
+            "negative": cmd.get("decensor_negative").and_then(|v| v.as_str()),
+            "max_regions": cmd.get("decensor_max_regions").and_then(|v| v.as_u64()).unwrap_or(12),
+            "dilate_px": cmd.get("decensor_dilate").and_then(|v| v.as_u64()).unwrap_or(6),
+            "window_context": cmd.get("decensor_context").and_then(|v| v.as_u64()).unwrap_or(288),
+            "seg_model": cmd.get("decensor_seg").and_then(|v| v.as_bool()).unwrap_or(false),
+            "seg_threshold": cmd.get("decensor_seg_threshold").and_then(|v| v.as_f64()).unwrap_or(0.5)
+        },
         "translator": {
             "target": {
                 "translator": if backend == "local_llama" { "LocalLlama" } else { "CustomOpenAi" },

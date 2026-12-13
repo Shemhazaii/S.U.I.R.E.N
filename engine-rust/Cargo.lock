@@ -7188,6 +7188,7 @@ dependencies = [
  "mask-refinement",
  "master-ocr",
  "native",
+ "ndarray",
  "ocr-48px",
  "opencv",
  "ort",

@@ -1,0 +1,597 @@
+// Censor-bar decensor: heuristic detection of stacked solid black bars
+// (clean-room reimplementation of the bar-v4 detector: per-row dark runs ->
+// strip merge -> geometry/density filters -> vertical stack voting), then one
+// diffusion edit pass that redraws what the bars cover. Runs before the
+// detector so OCR and inpainting never see bar pixels, and the redrawn
+// anatomy is available to every later stage.
+//
+// Detection here is deliberately conservative: a region only repaints when at
+// least two bars stack vertically in the same x-range — single dark strips
+// (speed lines, frames, hair) never trigger a generation on their own.
+
+use interface_image::{Mask, RawImage};
+
+use crate::{
+    execute::ImageProcessor,
+    settings::{DecensorSettings, Inpainter},
+    setup::Models,
+};
+
+// ---------------------------------------------------------------------------
+// Learned segmentor path (P2): Er0mangaSeg (mmpretrain ConvNeXt-tiny + mmseg
+// UPerHead, classes 0=bg 1=bars) exported to ONNX (see
+// ~/Projects/suiren/tools/er0seg). Replaces the stacked-bar heuristic when
+// `decensor.seg_model` is on; the heuristic stays as the fallback.
+// ---------------------------------------------------------------------------
+
+/// Fixed export size of the ONNX graph (train/test size of the source model).
+const SEG_SIZE: usize = 1024;
+/// mmseg SegDataPreProcessor constants, BGR order (bgr_to_rgb=True reverses
+/// the config's RGB mean/std; the tensor channel order stays BGR).
+const SEG_MEAN: [f32; 3] = [103.530, 116.280, 123.675];
+const SEG_STD: [f32; 3] = [57.375, 57.120, 58.395];
+/// Connected components smaller than this (page pixels) are noise.
+const SEG_MIN_AREA: usize = 120;
+
+static SEG_SESSION: std::sync::OnceLock<
+    std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>>,
+> = std::sync::OnceLock::new();
+
+/// Pixels darker than this count as bar candidates.
+const DARK_THR: u8 = 120;
+/// Minimum horizontal run length for one row of a bar.
+const MIN_RUN: i64 = 40;
+/// Rows within this gap still belong to one strip.
+const ROW_GAP: i64 = 1;
+/// Horizontal tolerance when merging runs into strips.
+const X_TOL: i64 = 8;
+/// Bar body filters (height, width, aspect, coverage, density).
+const MIN_THICK: i64 = 6;
+const MAX_THICK: i64 = 34;
+const MIN_WIDTH: i64 = 60;
+const MAX_WIDTH: i64 = 420;
+const MIN_COVERAGE: f64 = 0.55;
+const MIN_DENSITY: f64 = 0.55;
+const MIN_ASPECT: f64 = 2.5;
+/// Stacking: x-overlap and vertical gap between bars in one stack.
+const MIN_IOU_W: f64 = 0.6;
+const MIN_GAP: i64 = 8;
+const MAX_GAP: i64 = 60;
+/// A stack needs at least this many bars to be treated as censoring.
+const MIN_STACK: usize = 2;
+
+/// Load (once per process) the Er0mangaSeg ONNX session. CPU execution
+/// provider on purpose: ~2s/page with zero VRAM, which keeps the 8 GB-card
+/// budget free for sd.cpp and the detector (an ORT CUDA EP loaded before
+/// sd.cpp is fine, but CPU removes any VRAM pressure on the 5060 and the
+/// cost is negligible against the rest of the pipeline).
+fn seg_slot() -> std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>> {
+    SEG_SESSION
+        .get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(None)))
+        .clone()
+}
+
+/// Fit the page into SEG_SIZE x SEG keeping aspect, pad with raw 0s (mmseg
+/// pad_val=0 happens BEFORE normalization), convert RGB->BGR, normalize,
+/// CHW float32. Returns (tensor, scale, nw, nh).
+fn seg_preprocess(img: &RawImage) -> (Vec<f32>, f64, usize, usize) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let scale = (SEG_SIZE as f64 / w as f64).min(SEG_SIZE as f64 / h as f64);
+    let nw = (w as f64 * scale).round().max(1.0) as usize;
+    let nh = (h as f64 * scale).round().max(1.0) as usize;
+    let ch = img.channels.max(3) as usize;
+
+    let mut chw = vec![0f32; 3 * SEG_SIZE * SEG_SIZE];
+    // Bilinear sample (half-pixel centers) from the page into the padded square.
+    for y in 0..nh {
+        let sy = ((y as f64 + 0.5) / scale) - 0.5;
+        let y0 = sy.floor().max(0.0) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = (sy - y0 as f64).clamp(0.0, 1.0);
+        for x in 0..nw {
+            let sx = ((x as f64 + 0.5) / scale) - 0.5;
+            let x0 = sx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = (sx - x0 as f64).clamp(0.0, 1.0);
+            for c in 0..3 {
+                // channel 0 of the tensor = B = src channel 2 (BGR order)
+                let sc = 2 - c;
+                let p00 = (y0 * w + x0) * ch + sc;
+                let p01 = (y0 * w + x1) * ch + sc;
+                let p10 = (y1 * w + x0) * ch + sc;
+                let p11 = (y1 * w + x1) * ch + sc;
+                let v = img.data[p00] as f64 * (1.0 - fx) * (1.0 - fy)
+                    + img.data[p01] as f64 * fx * (1.0 - fy)
+                    + img.data[p10] as f64 * (1.0 - fx) * fy
+                    + img.data[p11] as f64 * fx * fy;
+                chw[c * SEG_SIZE * SEG_SIZE + y * SEG_SIZE + x] =
+                    (v as f32 - SEG_MEAN[c]) / SEG_STD[c];
+            }
+        }
+    }
+    (chw, scale, nw, nh)
+}
+
+/// Build the censor-bar repaint mask from the segmentor: run the model,
+/// softmax class-1 probability, threshold, drop small connected components,
+/// keep the largest `max_regions` components, paint them white and dilate.
+/// Returns (mask, components_kept, regions).
+pub fn build_seg_mask(
+    img: &RawImage,
+    model_path: &std::path::Path,
+    thr: f32,
+    dilate_px: u32,
+    max_regions: usize,
+) -> anyhow::Result<(Mask, usize, usize)> {
+    use ndarray::Array4;
+    use ort::{inputs, value::Tensor};
+    let slot = seg_slot();
+    let mut guard = slot.lock().expect("seg session mutex");
+    if guard.is_none() {
+        let s = base_util::onnx::new_session(&[])
+            .map_err(|e| anyhow::anyhow!("seg session builder: {e}"))?
+            .commit_from_file(model_path)?;
+        *guard = Some(s);
+    }
+    let session = guard.as_mut().expect("seg session loaded");
+    let (chw, scale, _nw, _nh) = seg_preprocess(img);
+    let arr = Array4::from_shape_vec((1, 3, SEG_SIZE, SEG_SIZE), chw)
+        .map_err(|e| anyhow::anyhow!("seg input shape: {e}"))?;
+    let tensor = Tensor::from_array(arr).map_err(|e| anyhow::anyhow!("seg tensor: {e}"))?;
+    let input_name = session
+        .inputs
+        .first()
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "image".to_string());
+    let out = session
+        .run(inputs! { input_name.as_str() => tensor })
+        .map_err(|e| anyhow::anyhow!("seg run: {e}"))?;
+    let arr = out[0]
+        .try_extract_array::<f32>()
+        .map_err(|e| anyhow::anyhow!("seg output tensor: {e}"))?;
+    let dims = arr.shape().to_vec();
+    if dims.len() != 4 || dims[0] != 1 || dims[1] < 2 {
+        return Err(anyhow::anyhow!("unexpected seg output shape {dims:?}"));
+    }
+    let (oh, ow) = (dims[2], dims[3]);
+    let flat = arr.iter().copied().collect::<Vec<f32>>();
+
+    // Probability of class 1 ("bars") at each model-grid cell.
+    let mut prob = vec![0f32; oh * ow];
+    for i in 0..oh * ow {
+        let l0 = flat[i];
+        let l1 = flat[oh * ow + i];
+        // softmax over two classes, only class 1 needed
+        let m = l0.max(l1);
+        let e0 = (l0 - m).exp();
+        let e1 = (l1 - m).exp();
+        prob[i] = e1 / (e0 + e1);
+    }
+
+    // Page-space binary mask by nearest-cell lookup.
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut sel = vec![false; w * h];
+    for y in 0..h {
+        let iy = ((y as f64 * scale) / (SEG_SIZE as f64 / oh as f64)) as usize;
+        if iy >= oh {
+            continue;
+        }
+        for x in 0..w {
+            let ix = ((x as f64 * scale) / (SEG_SIZE as f64 / ow as f64)) as usize;
+            if ix < ow && prob[iy * ow + ix] >= thr {
+                sel[y * w + x] = true;
+            }
+        }
+    }
+
+    // Connected components (4-neighbour BFS), keep the largest ones.
+    let mut comp = vec![-1i32; w * h];
+    let mut areas: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..(w * h) {
+        if !sel[i] || comp[i] >= 0 {
+            continue;
+        }
+        let id = areas.len() as i32;
+        areas.push(0);
+        stack.push(i);
+        comp[i] = id;
+        while let Some(p) = stack.pop() {
+            areas[id as usize] += 1;
+            let px = p % w;
+            let py = p / w;
+            if px > 0 && sel[p - 1] && comp[p - 1] < 0 {
+                comp[p - 1] = id;
+                stack.push(p - 1);
+            }
+            if px + 1 < w && sel[p + 1] && comp[p + 1] < 0 {
+                comp[p + 1] = id;
+                stack.push(p + 1);
+            }
+            if py > 0 && sel[p - w] && comp[p - w] < 0 {
+                comp[p - w] = id;
+                stack.push(p - w);
+            }
+            if py + 1 < h && sel[p + w] && comp[p + w] < 0 {
+                comp[p + w] = id;
+                stack.push(p + w);
+            }
+        }
+    }
+    let mut keep_ids: Vec<usize> = (0..areas.len())
+        .filter(|&c| areas[c] >= SEG_MIN_AREA)
+        .collect();
+    keep_ids.sort_by_key(|&c| std::cmp::Reverse(areas[c]));
+    let regions = keep_ids.len().min(max_regions.max(1));
+    keep_ids.truncate(regions);
+    let keep: Vec<bool> = {
+        let mut k = vec![false; areas.len()];
+        for id in keep_ids {
+            k[id] = true;
+        }
+        k
+    };
+
+    let mut mask = vec![0u8; w * h];
+    let mut bars = 0usize;
+    for i in 0..(w * h) {
+        if comp[i] >= 0 && keep[comp[i] as usize] {
+            mask[i] = 255;
+            bars += 1;
+        }
+    }
+    let _ = bars; // bars for the seg path == painted pixels, report components
+
+    // Dilate (same radius policy as the heuristic path).
+    let dil = dilate_px as i64;
+    if dil > 0 {
+        let dilated = mask.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if dilated[y * w + x] != 0 {
+                    continue;
+                }
+                let mut hit = false;
+                'd: for dy in -dil..=dil {
+                    let yy = y as i64 + dy;
+                    if yy < 0 || yy >= h as i64 {
+                        continue;
+                    }
+                    for dx in -dil..=dil {
+                        let xx = x as i64 + dx;
+                        if xx < 0 || xx >= w as i64 {
+                            continue;
+                        }
+                        if dilated[(yy * w as i64 + xx) as usize] != 0 {
+                            hit = true;
+                            break 'd;
+                        }
+                    }
+                }
+                if hit {
+                    mask[y * w + x] = 255;
+                }
+            }
+        }
+    }
+    Ok((
+        Mask {
+            width: w as u16,
+            height: h as u16,
+            data: mask,
+        },
+        regions,
+        regions,
+    ))
+}
+
+pub const DEFAULT_DECENSOR_PROMPT: &str =
+    "Remove the black censor bars covering the body and draw what they hide, \
+     continuing the surrounding manga lineart and screentones seamlessly. \
+     Monochrome black and white manga style.";
+pub const DEFAULT_DECENSOR_NEGATIVE: &str =
+    "censor bars, black bars, mosaic, pixelation, blur, blank white, empty, low quality, color";
+
+#[derive(Clone, Copy, Debug)]
+struct Strip {
+    x0: i64,
+    x1: i64,
+    y0: i64,
+    y1: i64,
+    rows: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bar {
+    x0: i64,
+    x1: i64,
+    y0: i64,
+    y1: i64,
+}
+
+/// Detect stacked bar regions and paint a repaint mask: dark pixels inside
+/// every stacked region's bars, dilated by `dilate_px`.
+/// Returns (mask, bars, regions).
+pub fn build_bar_mask(img: &RawImage, dilate_px: u32, max_regions: usize) -> (Mask, usize, usize) {
+    let w = img.width as i64;
+    let h = img.height as i64;
+    let n = (w * h) as usize;
+
+    // 1. grayscale dark mask
+    let mut dark = vec![false; n];
+    let ch = img.channels.max(3) as usize;
+    for i in 0..n {
+        let p = i * ch;
+        if p + 2 >= img.data.len() {
+            break;
+        }
+        let (r, g, b) = (img.data[p] as u32, img.data[p + 1] as u32, img.data[p + 2] as u32);
+        let lum = (r + g + b) / 3;
+        if lum < DARK_THR as u32 {
+            dark[i] = true;
+        }
+    }
+
+    // 2. per-row horizontal runs of dark pixels
+    let mut row_runs: Vec<Vec<(i64, i64)>> = vec![Vec::new(); h as usize];
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if dark[(y * w + x) as usize] {
+                let x0 = x;
+                while x < w && dark[(y * w + x) as usize] {
+                    x += 1;
+                }
+                if x - x0 >= MIN_RUN {
+                    row_runs[y as usize].push((x0, x - 1));
+                }
+            } else {
+                x += 1;
+            }
+        }
+    }
+
+    // 3. merge runs into strips: consecutive rows (gap <= ROW_GAP) with
+    //    overlapping runs; the strip bbox is the UNION extent of its runs.
+    let mut strips: Vec<Strip> = Vec::new();
+    for y in 0..h {
+        for &(x0, x1) in &row_runs[y as usize] {
+            let mut merged = false;
+            for s in strips.iter_mut() {
+                if y - s.y1 <= ROW_GAP && s.x0 <= x1 + X_TOL && s.x1 >= x0 - X_TOL {
+                    s.y1 = s.y1.max(y);
+                    s.x0 = s.x0.min(x0);
+                    s.x1 = s.x1.max(x1);
+                    s.rows += 1;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                strips.push(Strip {
+                    x0,
+                    x1,
+                    y0: y,
+                    y1: y,
+                    rows: 1,
+                });
+            }
+        }
+    }
+
+    // 4. geometry + density filter -> bars
+    let mut bars: Vec<Bar> = Vec::new();
+    for s in &strips {
+        let th = s.y1 - s.y0 + 1;
+        let tw = s.x1 - s.x0 + 1;
+        if th < MIN_THICK || th > MAX_THICK || tw < MIN_WIDTH || tw > MAX_WIDTH {
+            continue;
+        }
+        let coverage = s.rows as f64 / th as f64;
+        let mut dark_px = 0usize;
+        let bbox = (th * tw) as usize;
+        for yy in s.y0..=s.y1 {
+            for xx in s.x0..=s.x1 {
+                if dark[(yy * w + xx) as usize] {
+                    dark_px += 1;
+                }
+            }
+        }
+        let density = dark_px as f64 / bbox as f64;
+        if coverage >= MIN_COVERAGE
+            && density >= MIN_DENSITY
+            && tw as f64 / th as f64 >= MIN_ASPECT
+        {
+            bars.push(Bar {
+                x0: s.x0,
+                x1: s.x1,
+                y0: s.y0,
+                y1: s.y1,
+            });
+        }
+    }
+
+    // 5. stack voting: union bars sharing an x-range with a vertical gap
+    let nb = bars.len();
+    let mut parent: Vec<usize> = (0..nb).collect();
+    fn find(parent: &mut Vec<usize>, mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..nb {
+        for j in i + 1..nb {
+            let (a, b) = (bars[i], bars[j]);
+            let ov = a.x1.min(b.x1) - a.x0.max(b.x0);
+            let narrow = (a.x1 - a.x0).min(b.x1 - b.x0).max(1);
+            let iou_w = ov as f64 / narrow as f64;
+            let gap = (a.y0 - b.y1).max(b.y0 - a.y1);
+            if iou_w >= MIN_IOU_W && (MIN_GAP..=MAX_GAP).contains(&gap) {
+                let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut groups: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..nb {
+        groups.entry(find(&mut parent, i)).or_default().push(i);
+    }
+    let mut regions: Vec<(i64, i64, i64, i64, usize)> = Vec::new(); // x0,y0,x1,y1,n
+    for g in groups.values() {
+        if g.len() < MIN_STACK {
+            continue;
+        }
+        let x0 = g.iter().map(|&i| bars[i].x0).min().unwrap();
+        let y0 = g.iter().map(|&i| bars[i].y0).min().unwrap();
+        let x1 = g.iter().map(|&i| bars[i].x1).max().unwrap();
+        let y1 = g.iter().map(|&i| bars[i].y1).max().unwrap();
+        regions.push((x0, y0, x1, y1, g.len()));
+    }
+    // cost ceiling: largest stacks first
+    regions.sort_by_key(|r| -(r.2 - r.0) * (r.3 - r.1));
+    regions.truncate(max_regions.max(1));
+
+    // 6. mask = the bars' own dark pixels (not the empty gaps in a stack),
+    //    dilated so antialiased bar edges are covered
+    let mut mask = vec![0u8; n];
+    let in_region = |b: &Bar| -> bool {
+        regions.iter().any(|&(rx0, ry0, rx1, ry1, _)| {
+            b.x0 >= rx0 && b.x1 <= rx1 && b.y0 >= ry0 && b.y1 <= ry1
+        })
+    };
+    for b in bars.iter().filter(|b| in_region(b)) {
+        for yy in b.y0..=b.y1 {
+            for xx in b.x0..=b.x1 {
+                if dark[(yy * w + xx) as usize] {
+                    mask[(yy * w + xx) as usize] = 255;
+                }
+            }
+        }
+    }
+    let dil = dilate_px.min(32) as usize;
+    for _ in 0..dil {
+        let src = mask.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if src[(y * w + x) as usize] > 127 {
+                    continue;
+                }
+                let near = (-1i64..=1).any(|dy| {
+                    (x + dy >= 0
+                        && x + dy < w
+                        && y + dy >= 0
+                        && y + dy < h
+                        && src[((y + dy) * w + (x + dy)) as usize] > 127)
+                });
+                if near {
+                    mask[(y * w + x) as usize] = 255;
+                }
+            }
+        }
+    }
+
+    (
+        Mask {
+            width: img.width,
+            height: img.height,
+            data: mask,
+        },
+        nb,
+        regions.len(),
+    )
+}
+
+impl Models {
+    /// Detect censor bars and redraw them with the diffusion edit model.
+    /// Returns (page, bars, regions); regions == 0 leaves the page untouched.
+    pub async fn run_decensor(
+        &self,
+        img: &RawImage,
+        config: &DecensorSettings,
+        ip: &ImageProcessor,
+    ) -> anyhow::Result<(RawImage, usize, usize)> {
+        let probe = img.clone();
+        let dilate = config.dilate_px;
+        let max_regions = config.max_regions;
+        let seg = config.seg_model;
+        let seg_thr = config.seg_threshold as f32;
+        let seg_model_path = if seg {
+            let root = std::env::var("ENGINE_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            [
+                "models/er0manga/er0manga_convnext_tiny_upernet.onnx",
+                "files/models/er0manga/er0manga_convnext_tiny_upernet.onnx",
+            ]
+            .iter()
+            .map(|p| root.join(p))
+            .find(|p| p.is_file())
+        } else {
+            None
+        };
+        let (mask, bars, regions) = tokio::task::spawn_blocking(move || {
+            if seg {
+                match seg_model_path {
+                    Some(path) => match build_seg_mask(&probe, &path, seg_thr, dilate, max_regions)
+                    {
+                        Ok(r) => {
+                            log::info!("decensor: segmentor mask -> {} region(s)", r.2);
+                            r
+                        }
+                        Err(e) => {
+                            log::warn!("decensor: segmentor failed ({e}), using heuristic");
+                            build_bar_mask(&probe, dilate, max_regions)
+                        }
+                    },
+                    None => {
+                        log::warn!(
+                            "decensor: no segmentor model under models/er0manga, using heuristic"
+                        );
+                        build_bar_mask(&probe, dilate, max_regions)
+                    }
+                }
+            } else {
+                build_bar_mask(&probe, dilate, max_regions)
+            }
+        })
+        .await?;
+        if regions == 0 {
+            return Ok((img.clone(), bars, 0));
+        }
+        log::info!("decensor: {bars} bar(s) in {regions} stacked region(s); redrawing");
+        let opts = interface_inpainter::InpainterOptions {
+            inpainting_size: 1024,
+            color: [255, 255, 255],
+            prompt: Some(
+                config
+                    .prompt
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_DECENSOR_PROMPT.to_owned()),
+            ),
+            negative: Some(
+                config
+                    .negative
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_DECENSOR_NEGATIVE.to_owned()),
+            ),
+            variant: if config.use_uncensored {
+                Some("uncensored".to_owned())
+            } else {
+                None
+            },
+            context: Some(config.window_context),
+        };
+        let inpainter = self.get_inpainter(Inpainter::QwenEdit);
+        let out = inpainter.inpaint(img, mask, opts, ip).await?;
+        // The rest of the pipeline needs the VRAM (ORT CUDA EP fails when
+        // sd.cpp keeps residency); reloading the context costs ~2s.
+        inpainter.release_weights().await;
+        Ok((out, bars, regions))
+    }
+}

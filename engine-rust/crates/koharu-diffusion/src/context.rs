@@ -92,7 +92,11 @@ impl Context {
         // what the generating thread logged.
         LOG.call_once(|| unsafe { sys::sd_set_log_callback(Some(log), ptr::null_mut(), false) });
         let options = Options::context().ok_or(LoadError::NullResult)?;
-        options.set("diffusion_model_path", params.diffusion_model.as_path())?;
+        if params.plain_checkpoint {
+            options.set("model_path", params.diffusion_model.as_path())?;
+        } else {
+            options.set("diffusion_model_path", params.diffusion_model.as_path())?;
+        }
         options.set("vae_path", params.vae.as_deref())?;
         options.set("llm_path", params.llm.as_deref())?;
         options.set("llm_vision_path", params.llm_vision.as_deref())?;
@@ -144,6 +148,9 @@ impl Context {
         options.set("width", params.size.map(|(width, _)| width))?;
         options.set("height", params.size.map(|(_, height)| height))?;
         options.set("ref_images", params.references.as_slice())?;
+        options.set("init_image", params.init_image.as_ref())?;
+        options.set("mask_image", params.mask_image.as_ref())?;
+        options.set("strength", params.strength)?;
         options.set("sample.guidance.txt_cfg", params.cfg)?;
         options.set("sample.flow_shift", params.flow_shift)?;
         options.set("sample.method", params.sample_method)?;

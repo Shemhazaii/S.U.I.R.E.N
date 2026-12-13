@@ -15,6 +15,11 @@ export type Pipeline = {
   onomatopoeia: boolean;
   onomatopoeiaThreshold: string; // '' = detector built-in default
   onomatopoeiaStyle: boolean; // true = SFX restyle w/ matched face, false = global font
+  decensor: boolean; // pre-pipeline censor-bar removal
+  decensorUncensored: boolean; // use the uncensored fine-tune (recommended)
+  decensorPrompt: string; // '' = engine default instruction
+  decensorSeg: boolean; // Er0mangaSeg segmentor instead of bar heuristic
+  decensorSegThreshold: string; // '' = engine default cutoff (0.5)
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -29,6 +34,11 @@ export const DEFAULT_PIPELINE: Pipeline = {
   onomatopoeia: true,
   onomatopoeiaThreshold: '',
   onomatopoeiaStyle: true,
+  decensor: false,
+  decensorUncensored: true,
+  decensorPrompt: '',
+  decensorSeg: false,
+  decensorSegThreshold: '',
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

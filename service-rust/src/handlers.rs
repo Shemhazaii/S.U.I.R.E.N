@@ -182,6 +182,17 @@ pub struct BatchForm {
     pub onomatopoeiaThreshold: Option<String>,
     /// SFX style-match: "0" = onomatope ikut font global; else engine default.
     pub sfxStyle: Option<String>,
+    /// Censor-bar decensor pre-stage: "1"/"on" enables; empty/off = off.
+    pub decensor: Option<String>,
+    /// "0"/"off" = use the regular Qwen weights for decensor; else the
+    /// uncensored fine-tune (default).
+    pub decensorUncensored: Option<String>,
+    /// Custom decensor edit instruction; empty = engine default wording.
+    pub decensorPrompt: Option<String>,
+    /// "1"/"on" = use the Er0mangaSeg segmentor for decensor bar detection.
+    pub decensorSeg: Option<String>,
+    /// Segmentor probability cutoff (0-1); empty = engine default 0.5.
+    pub decensorSegThreshold: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -206,6 +217,17 @@ pub struct SingleForm {
     pub onomatopoeiaThreshold: Option<String>,
     /// SFX style-match: "0" = onomatope ikut font global; else engine default.
     pub sfxStyle: Option<String>,
+    /// Censor-bar decensor pre-stage: "1"/"on" enables; empty/off = off.
+    pub decensor: Option<String>,
+    /// "0"/"off" = use the regular Qwen weights for decensor; else the
+    /// uncensored fine-tune (default).
+    pub decensorUncensored: Option<String>,
+    /// Custom decensor edit instruction; empty = engine default wording.
+    pub decensorPrompt: Option<String>,
+    /// "1"/"on" = use the Er0mangaSeg segmentor for decensor bar detection.
+    pub decensorSeg: Option<String>,
+    /// Segmentor probability cutoff (0-1); empty = engine default 0.5.
+    pub decensorSegThreshold: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -364,6 +386,15 @@ pub async fn submit_single(
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
+        decensor: onomatopoeia_choice(form.decensor),
+        decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
+        decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
+        decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_threshold: form
+            .decensorSegThreshold
+            .as_ref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| (0.05..=0.95).contains(v)),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -436,6 +467,15 @@ pub async fn submit_single(
     }
     if let Some(p) = &job.inpaint_prompt {
         cmd["inpaint_prompt"] = json!(p);
+    }
+    if let Some(d) = job.decensor {
+        cmd["decensor"] = json!(d);
+    }
+    if let Some(u) = job.decensor_uncensored {
+        cmd["decensor_uncensored"] = json!(u);
+    }
+    if let Some(p) = &job.decensor_prompt {
+        cmd["decensor_prompt"] = json!(p);
     }
     match suiren.send(cmd) {
         Ok(()) => {
@@ -588,6 +628,15 @@ pub async fn submit_batch(
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
+        decensor: onomatopoeia_choice(form.decensor),
+        decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
+        decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
+        decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_threshold: form
+            .decensorSegThreshold
+            .as_ref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| (0.05..=0.95).contains(v)),
         status: "QUEUED".into(),
         created_at: created.clone(),
         updated_at: created,
@@ -655,6 +704,15 @@ pub async fn submit_batch(
     }
     if let Some(p) = &job.inpaint_prompt {
         cmd["inpaint_prompt"] = json!(p);
+    }
+    if let Some(d) = job.decensor {
+        cmd["decensor"] = json!(d);
+    }
+    if let Some(u) = job.decensor_uncensored {
+        cmd["decensor_uncensored"] = json!(u);
+    }
+    if let Some(p) = &job.decensor_prompt {
+        cmd["decensor_prompt"] = json!(p);
     }
             suiren.send(cmd)
         }
@@ -1317,6 +1375,15 @@ pub async fn retry_page(
     if let Some(p) = &job.inpaint_prompt {
         cmd["inpaint_prompt"] = json!(p);
     }
+    if let Some(d) = job.decensor {
+        cmd["decensor"] = json!(d);
+    }
+    if let Some(u) = job.decensor_uncensored {
+        cmd["decensor_uncensored"] = json!(u);
+    }
+    if let Some(p) = &job.decensor_prompt {
+        cmd["decensor_prompt"] = json!(p);
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);
         warn!("retry dispatch failed: {e}");
@@ -1399,6 +1466,21 @@ fn apply_job_options(cmd: &mut Value, job: &JobView) {
     }
     if let Some(p) = &job.inpaint_prompt {
         cmd["inpaint_prompt"] = json!(p);
+    }
+    if let Some(d) = job.decensor {
+        cmd["decensor"] = json!(d);
+    }
+    if let Some(u) = job.decensor_uncensored {
+        cmd["decensor_uncensored"] = json!(u);
+    }
+    if let Some(p) = &job.decensor_prompt {
+        cmd["decensor_prompt"] = json!(p);
+    }
+    if let Some(s) = job.decensor_seg {
+        cmd["decensor_seg"] = json!(s);
+    }
+    if let Some(t) = job.decensor_seg_threshold {
+        cmd["decensor_seg_threshold"] = json!(t);
     }
 }
 

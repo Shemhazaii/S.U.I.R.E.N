@@ -6,7 +6,11 @@ edition = "2021"
 [dependencies]
 koharu-diffusion = { path = "../koharu-diffusion" }
 koharu-diffusion-sys = { path = "../koharu-diffusion-sys" }
-local-llama = { path = "../translator/local-llama" }
-interface-translator = { path = "../interface/translator" }
+local-llama = { path = "../translator/local-llama", optional = true }
+interface-translator = { path = "../interface/translator", optional = true }
 image = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[features]
+# Co-load the translator GGUF alongside the diffusion context (VRAM coexistence test)
+llama-test = ["dep:local-llama", "dep:interface-translator"]

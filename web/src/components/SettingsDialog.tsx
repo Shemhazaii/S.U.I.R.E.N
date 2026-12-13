@@ -261,6 +261,59 @@ export function SettingsDialog({
                   <p className="text-[11px] text-muted-foreground">{t('settings.inpaintPromptHint')}</p>
                 </div>
               )}
+              <label className="flex items-center gap-2 text-xs text-muted-foreground pt-1 border-t border-border/40">
+                <input
+                  type="checkbox"
+                  checked={pipe.decensor}
+                  onChange={(e) => patchPipe({ decensor: e.target.checked })}
+                />
+                {t('settings.decensor')}
+              </label>
+              {pipe.decensor && (
+                <div className="grid gap-1 pl-6 pt-1">
+                  <p className="text-[11px] text-muted-foreground">{t('settings.decensorHint')}</p>
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={pipe.decensorUncensored}
+                      onChange={(e) => patchPipe({ decensorUncensored: e.target.checked })}
+                    />
+                    {t('settings.decensorUncensored')}
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={pipe.decensorSeg}
+                      onChange={(e) => patchPipe({ decensorSeg: e.target.checked })}
+                    />
+                    {t('settings.decensorSeg')}
+                  </label>
+                  {pipe.decensorSeg && (
+                    <div className="grid gap-1 pl-4">
+                      <p className="text-[11px] text-muted-foreground">{t('settings.decensorSegHint')}</p>
+                      <span className="text-xs text-muted-foreground">{t('settings.decensorSegThr')}</span>
+                      <input
+                        type="number"
+                        min={0.05}
+                        max={0.95}
+                        step={0.05}
+                        value={pipe.decensorSegThreshold}
+                        onChange={(e) => patchPipe({ decensorSegThreshold: e.target.value })}
+                        placeholder="0.5"
+                        className="w-24 rounded-md border border-input bg-transparent px-2 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                      />
+                    </div>
+                  )}
+                  <span className="text-xs text-muted-foreground">{t('settings.decensorPrompt')}</span>
+                  <textarea
+                    value={pipe.decensorPrompt}
+                    onChange={(e) => patchPipe({ decensorPrompt: e.target.value })}
+                    rows={2}
+                    placeholder={t('settings.decensorPrompt.ph')}
+                    className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                  />
+                </div>
+              )}
               <div className="grid gap-1 pt-1 border-t border-border/40">
                 <span className="text-xs text-muted-foreground">{t('form.injectPrompt')}</span>
                 <textarea

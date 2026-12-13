@@ -68,6 +68,10 @@ impl Options {
                     sys::sd_opt_set_tensors(options, name.as_ptr(), images.as_ptr(), images.len())
                 }
             }
+            Value::Image(image) => {
+                let image = Tensor::new(image).ok_or(OptionError::Image)?;
+                unsafe { sys::sd_opt_set_tensor(options, name.as_ptr(), image.0.as_ptr().cast_const()) }
+            }
         };
         match status {
             sys::SD_STATUS_OK => Ok(()),
@@ -92,6 +96,7 @@ pub(crate) enum Value<'a> {
     Text(&'a str),
     Path(&'a Path),
     Images(&'a [RgbImage]),
+    Image(&'a RgbImage),
 }
 
 impl<'a, T: Into<Value<'a>>> From<Option<T>> for Value<'a> {
@@ -153,6 +158,12 @@ impl<'a> From<&'a [RgbImage]> for Value<'a> {
             true => Self::Unset,
             false => Self::Images(images),
         }
+    }
+}
+
+impl<'a> From<&'a RgbImage> for Value<'a> {
+    fn from(image: &'a RgbImage) -> Self {
+        Self::Image(image)
     }
 }
 
