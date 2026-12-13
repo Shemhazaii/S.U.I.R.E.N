@@ -91,6 +91,8 @@ impl Models {
         let mask = det.mask;
         let bubble_mask = det.bubbles;
         let bubble_instances = det.bubble_instances;
+        let balloon_edges =
+            ::textline_merge::BalloonEdges::from_instances(&bubble_instances, img.width, img.height);
         let ono_mask = det.onomatopoeia;
         if let Some(debug_path) = &debug_path {
             save_mask(&mask, &debug_path.join("1_mask_raw.png"))?;
@@ -159,6 +161,7 @@ impl Models {
                 upscaled_img.height,
                 &config.ocr,
                 &config.translator,
+                balloon_edges.as_ref(),
             )?
         };
         for q in &gated {

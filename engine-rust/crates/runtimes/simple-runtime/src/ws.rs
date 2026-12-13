@@ -602,6 +602,11 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
             .await
             .map_err(|e| format!("detect: {e}"))?;
         let areas = det.textlines;
+        let balloon_edges = ::textline_merge::BalloonEdges::from_instances(
+            &det.bubble_instances,
+            img.width,
+            img.height,
+        );
         if areas.is_empty() {
             return Ok(vec![]);
         }
@@ -621,6 +626,7 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
                 img.height,
                 &settings.ocr,
                 &settings.translator,
+                balloon_edges.as_ref(),
             )
             .map_err(|e| format!("merge: {e}"))?;
         // full-page mode: keep only blocks whose center lands inside the

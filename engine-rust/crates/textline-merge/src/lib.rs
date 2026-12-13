@@ -26,10 +26,11 @@ pub fn dispatch(
     width: u16,
     height: u16,
     det: &dyn Detector,
+    edges: Option<&BalloonEdges>,
 ) -> anyhow::Result<Vec<TextBlock>> {
     let len = textlines.len();
     let items: anyhow::Result<Vec<TextBlock>> =
-        merge_bboxes_text_region(&textlines, width, height)?
+        merge_bboxes_text_region(&textlines, width, height, edges)?
             .into_iter()
             .map(|(txtlns, fg_color, bg_color)| {
                 let mut total_logprobs = 0.0;
@@ -629,10 +630,93 @@ impl TextBlock {
     }
 }
 
+/// Union of all balloon-instance outline strokes, rasterized as a bit grid.
+/// Used to forbid textline merges whose connecting path crosses >=2 balloon
+/// outlines (two distinct, touching/overlapping balloons), while still
+/// allowing lines inside one balloon (0 crossings) or grazing one edge (1).
+pub struct BalloonEdges {
+    pub width: usize,
+    pub height: usize,
+    /// grid space == mask space; textline coords are scaled by these factors
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub bits: Vec<bool>,
+}
+
+impl BalloonEdges {
+    /// Build from per-instance balloon masks at mask resolution; `page_w`/
+    /// `page_h` are the coordinate space of the textlines (page scale).
+    pub fn from_instances(instances: &[interface_image::Mask], page_w: u16, page_h: u16) -> Option<Self> {
+        let mut cur: Option<interface_image::Mask> = None;
+        for m in instances {
+            let w = m.width as usize;
+            let h = m.height as usize;
+            let g = cur.get_or_insert_with(|| interface_image::Mask {
+                width: m.width,
+                height: m.height,
+                data: vec![0; w * h],
+            });
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let i = y * w + x;
+                    if m.data[i] == 0 {
+                        continue;
+                    }
+                    let edge = m.data[i - 1] == 0
+                        || m.data[i + 1] == 0
+                        || m.data[i - w] == 0
+                        || m.data[i + w] == 0;
+                    if edge {
+                        g.data[i] = 1;
+                    }
+                }
+            }
+        }
+        let cur = cur?;
+        let bits = cur.data.iter().map(|v| *v != 0).collect();
+        Some(Self {
+            width: cur.width as usize,
+            height: cur.height as usize,
+            scale_x: cur.width as f64 / page_w.max(1) as f64,
+            scale_y: cur.height as f64 / page_h.max(1) as f64,
+            bits,
+        })
+    }
+
+    /// Number of contiguous edge-pixel runs crossed along the sampled segment.
+    pub fn crossing_runs(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> u32 {
+        let gx0 = x0 * self.scale_x;
+        let gy0 = y0 * self.scale_y;
+        let gx1 = x1 * self.scale_x;
+        let gy1 = y1 * self.scale_y;
+        let steps = (((gx1 - gx0).powi(2) + (gy1 - gy0).powi(2)).sqrt() / 2.0).ceil().max(1.0) as u32;
+        let mut runs = 0u32;
+        let mut in_run = false;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let x = (gx0 + (gx1 - gx0) * t) as isize;
+            let y = (gy0 + (gy1 - gy0) * t) as isize;
+            let hit = x >= 0
+                && y >= 0
+                && (x as usize) < self.width
+                && (y as usize) < self.height
+                && self.bits[y as usize * self.width + x as usize];
+            if hit && !in_run {
+                runs += 1;
+                in_run = true;
+            } else if !hit {
+                in_run = false;
+            }
+        }
+        runs
+    }
+}
+
 fn merge_bboxes_text_region<'a>(
     bboxes: &'a [&'a QuadrilateralInfo],
     width: u16,
     height: u16,
+    edges: Option<&BalloonEdges>,
 ) -> anyhow::Result<
     Vec<(
         Vec<&'a QuadrilateralInfo>,
@@ -657,6 +741,13 @@ fn merge_bboxes_text_region<'a>(
             2.0,
             1.3,
         ) {
+            if let Some(edges) = edges {
+                let a = ubox.pos.lock().centroid();
+                let b = vbox.pos.lock().centroid();
+                if edges.crossing_runs(a.x, a.y, b.x, b.y) >= 2 {
+                    continue;
+                }
+            }
             graph.add_edge((u as u32).into(), (v as u32).into(), ());
         }
     }
@@ -939,12 +1030,13 @@ pub fn dispatch_main(
     skip_languages: Vec<Language>,
     remove_text: &Vec<String>,
     det: &dyn Detector,
+    edges: Option<&BalloonEdges>,
 ) -> anyhow::Result<Vec<TextBlock>> {
     let textlines = textlines
         .iter()
         .filter(|v| v.prob >= prob_thesh)
         .collect::<Vec<_>>();
-    let text_regions = dispatch(textlines, width, height, det)?;
+    let text_regions = dispatch(textlines, width, height, det, edges)?;
     Ok(text_regions
         .into_iter()
         .filter_map(|mut region| {
@@ -1062,6 +1154,35 @@ mod tests {
     use crate::dispatch;
 
     #[test]
+    fn balloon_edges_crossings() {
+        use crate::BalloonEdges;
+        use interface_image::Mask;
+        // two 20x20 filled squares (balloons) at y=0..20 and y=25..45, w=20,h=45
+        let w = 20usize;
+        let h = 45usize;
+        let mut data = vec![0u8; w * h];
+        for y in 2..18 {
+            for x in 2..18 {
+                data[y * w + x] = 1;
+                data[(y + 25) * w + x] = 1;
+            }
+        }
+        let m = Mask {
+            width: w as u16,
+            height: h as u16,
+            data,
+        };
+        let edges = BalloonEdges::from_instances(&[m.clone()], 20, 45).unwrap();
+        // same balloon interior: 0 crossings
+        assert_eq!(edges.crossing_runs(5.0, 5.0, 14.0, 14.0), 0);
+        // balloon1 center -> balloon2 center: exits b1, enters b2 = 2 runs
+        assert!(edges.crossing_runs(10.0, 10.0, 10.0, 35.0) >= 2);
+        // no instances -> None
+        assert!(BalloonEdges::from_instances(&[], 20, 45).is_none());
+        let _ = m;
+    }
+
+    #[test]
     fn obb_tall_box_keeps_w_horizontal() {
         // regression: minimum_rotated_rect may return the ring starting on the
         // vertical edge; w must still be the near-horizontal extent (UI box
@@ -1131,7 +1252,7 @@ mod tests {
         })
         .collect();
         let d = LangIdDetector::new().unwrap();
-        let out = dispatch(v.iter().collect::<Vec<_>>(), 1080, 6587, &d).unwrap();
+        let out = dispatch(v.iter().collect::<Vec<_>>(), 1080, 6587, &d, None).unwrap();
         assert_eq!(out.len(), 9)
     }
 }

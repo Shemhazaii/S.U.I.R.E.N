@@ -15,6 +15,7 @@ impl Models {
         height: u16,
         config: &OCRSettings,
         config2: &TranslatorSettings,
+        edges: Option<&textline_merge::BalloonEdges>,
     ) -> anyhow::Result<Vec<TextBlock>> {
         assert!(!textlines.is_empty());
         info!("Run Textline Merge: {} textlines in", textlines.len());
@@ -27,6 +28,7 @@ impl Models {
             config2.filter_lang.iter().map(|v| v.0).collect(),
             &config.post_processing.filter_text,
             &self.lang_detector,
+            edges,
         )?;
         info!("Textline Merge: {} blocks out", blocks.len());
         for b in &blocks {
