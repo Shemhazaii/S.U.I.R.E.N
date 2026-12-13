@@ -124,9 +124,31 @@ int main(int argc, char **argv) {
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libnvonnxparser*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libnvinfer*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libnvonnxparser*");
+    // The gtk plugin's "deploy dependencies for existing files" pass ignores
+    // --exclude-library, and the inert ORT TensorRT provider resolves
+    // libnvinfer/libnvonnxparser only at RUNTIME (from <app_data>/trt-libs).
+    // Hide the provider while the payload scans, then put it back so
+    // appimagetool still packs it.
+    {
+        char mv[9000];
+        snprintf(mv, sizeof(mv),
+            "for f in \"%s\"/usr/lib/*/ort/libonnxruntime_providers_tensorrt.so; do "
+            "[ -f \"$f\" ] && mv \"$f\" /tmp/ldwrap_trt_prov_$$.so; done; true",
+            appdir);
+        if (system(mv) != 0) fprintf(stderr, "wrapper: stash warning\n");
+    }
     int rc = system(cmd);
     if (rc != 0) { fprintf(stderr, "wrapper: payload rc=%d\n", rc); return (rc >> 8) ? (rc >> 8) : 1; }
-
+    {
+        char back[9000];
+        snprintf(back, sizeof(back),
+            "for d in \"%s\"/usr/lib/*/ort; do "
+            "[ -d \"$d\" ] && for s in /tmp/ldwrap_trt_prov_*.so; do "
+            "[ -f \"$s\" ] && cp \"$s\" \"$d/libonnxruntime_providers_tensorrt.so\" && chmod 755 \"$d/libonnxruntime_providers_tensorrt.so\"; "
+            "done; done; rm -f /tmp/ldwrap_trt_prov_*.so; true",
+            appdir);
+        if (system(back) != 0) fprintf(stderr, "wrapper: restore warning\n");
+    }
     // Strip whatever input plugins still deployed of the CUDA stack and the
     // system duplicates of the bundled llama libs (runtime keeps its own set
     // in the resource dir; libcuda/cublas must come from the host driver).
