@@ -211,6 +211,13 @@ impl Models {
         page: &mut PageState,
         config: &Settings,
     ) -> anyhow::Result<()> {
+        // The detector session can pin GBs of VRAM (RF-DETR @1920 on the TRT
+        // EP holds ~2.7 GB) and ORT never hands the arena back after a
+        // stage — the in-process GGUF translator sizes its GPU offload from
+        // FREE VRAM, so drop the detector before loading it. Detection is
+        // done at this point; the next detect stage reloads the session
+        // transparently (TRT engine-cache deserialization ~2 s).
+        self.get_detector(config.detector.detector).unload().await;
         let blocks = std::mem::take(&mut page.textblocks);
         page.textblocks = self.run_translators(blocks, &config.translator).await?;
         Ok(())

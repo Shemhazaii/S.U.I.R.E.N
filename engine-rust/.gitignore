@@ -15,3 +15,7 @@ crates/runtimes/simple-runtime/debug
 debug/
 nvidia-cu12/
 ort-dylib/
+
+trt-libs/
+libggml*.so*
+libllama*.so*

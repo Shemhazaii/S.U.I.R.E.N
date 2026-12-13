@@ -61,6 +61,25 @@ pub fn new_session(providers: &[Providers]) -> anyhow::Result<SessionBuilder> {
     Ok(new_session_(Session::builder()?, providers)?)
 }
 
+/// TensorRT EP with fp16 + on-disk engine cache, as a HARD requirement:
+/// returns Err (never a silent CPU/CUDA fallback) when the TRT provider
+/// libraries are not loadable. Used by the RF-DETR @1920 path — the CUDA EP
+/// cannot run that graph at 1920px on an 8 GB card (unfused SDPA needs a
+/// 15.8 GB activation buffer), so falling back to CUDA would just OOM.
+pub fn new_trt_fp16_session(cache_dir: &std::path::Path) -> anyhow::Result<SessionBuilder> {
+    prewarm(&[Providers::TensorRT]);
+    let trt = TensorRTExecutionProvider::default()
+        .with_device_id(0)
+        .with_fp16(true)
+        .with_engine_cache(true)
+        .with_engine_cache_path(cache_dir.display().to_string())
+        .build()
+        .error_on_failure();
+    let builder = new_session_(Session::builder()?, &[])?
+        .with_execution_providers(vec![trt])?;
+    Ok(builder)
+}
+
 /// Burn the "first ORT session" CUDA-registration quirk on a throwaway
 /// session: ort's CUDA EP registration runs before the first session's
 /// logger is installed, so ORT's C++ aborts it with "Attempt to use

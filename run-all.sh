@@ -38,8 +38,13 @@ else
   # llama/ggml are built as shared libs (LLAMA_BUILD_SHARED_LIBS=1, see
   # .cargo/config.toml); expose their cmake output dir to the loader.
   LLAMA_LIBS="$(ls -d "$ROOT/engine-rust/target/release/build"/llama-cpp-sys-2-*/out/build/bin 2>/dev/null | tr '\n' ':')"
+  # TensorRT 10.13 (cu13) provider libs, used by the RF-DETR @1920 fp16
+  # detector path; absent on machines without the trt-libs seed -> the
+  # engine falls back to the CPU @1152 session.
+  TRT_LIBS=""
+  [ -d "$ROOT/engine-rust/trt-libs" ] && TRT_LIBS=":$ROOT/engine-rust/trt-libs"
   ( cd "$ROOT/engine-rust" && ORT_DYLIB_PATH="$PWD/ort-dylib/libonnxruntime.so.1.32.0" \
-      LD_LIBRARY_PATH="$PWD/ort-dylib:${LLAMA_LIBS%:}" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
+      LD_LIBRARY_PATH="$PWD/ort-dylib:${LLAMA_LIBS%:}$TRT_LIBS" ENGINE_ROOT="$PWD" ENGINE_EP="${ENGINE_EP:-cuda}" \
       CUSTOM_OPENAI_API_BASE=http://localhost:8180/v1 \
       nohup ./target/release/simple-runtime ws --port 30790 >> "$LOGS/engine-rust.log" 2>&1 & \
     start_pid $! engine-rust )

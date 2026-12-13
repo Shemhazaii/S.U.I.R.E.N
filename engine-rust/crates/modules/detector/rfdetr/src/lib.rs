@@ -7,18 +7,33 @@
 //! detector's quads are whole lettering blocks/lines the model reads as one
 //! unit) and union their masks into the inpaint text-mask.
 //!
-//! ONNX contract (exported via `rfdetr==1.7.0` from the HF safetensors,
-//! resolution=1152 so ONNX Runtime CPU can run it without materializing the
-//! 1920-grid attention matrices):
-//!   input  [1, 3, 1152, 1152] f32, ImageNet-normalized (x/255 - mean)/std,
+//! ONNX contract (exported via `rfdetr==1.7.0` from the HF safetensors):
+//!   input  [1, 3, RES, RES] f32, ImageNet-normalized (x/255 - mean)/std,
 //!          stretched (NOT letterboxed) to a square — matches rfdetr predict()
 //!   dets   [1, 300, 4] f32  normalized cx, cy, w, h
 //!   labels [1, 300, 5] f32  RAW LOGITS, classes 0..3 (4th slot unused/bg)
-//!   masks  [1, 300, 288, 288] f32 raw per-query mask logits (upsampled)
+//!   masks  [1, 300, RES/4, RES/4] f32 raw per-query mask logits (upsampled)
+//!
+//! Two resolutions are wired: 1152 (CPU, always available) and 1920 via the
+//! TensorRT fp16 EP (measured on an RTX 5060 8 GB: 0.2 s/page vs 4 s, peak
+//! 2.7 GB VRAM, strictly tighter masks and +2 more onomatopoeia found on a
+//! busy page). The CUDA EP cannot run 1920: ONNX decomposes SDPA into QK^T
+//! matmuls whose activation buffer is 15.8 GB. TRT fuses the attention, so
+//! 1920 fits. Load order: TRT fp16 @1920 when the provider libs + model are
+//! present, otherwise CPU @1152. Set SUIREN_RFDETR_TRT=0 to force CPU.
 
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
+};
 
-use base_util::onnx::{new_session, Providers};
+use base_util::{
+    onnx::{new_session, new_trt_fp16_session, Providers},
+    project::root_path,
+};
 
 use interface_detector::{textlines::Quadrilateral, DefaultOptions, Detection, Detector};
 use interface_image::{ImageOp, Interpolation, Mask, RawImageCow};
@@ -26,13 +41,16 @@ use interface_model::{
     impl_model_helpers, impl_model_load_helpers, Model, ModelLoad, ModelRead, ModelSource,
     ModelWrap,
 };
-use log::info;
+use log::{info, warn};
 use maplit::hashmap;
 use ndarray::{s, stack, Array2, Axis};
 use ort::{session::RunOptions, value::Tensor};
 use ort_parallel::AsyncSessionPool;
 
-const RES: u16 = 1152;
+/// CPU session resolution — always available (unfused-attention ONNX safe).
+const RES_CPU: u16 = 1152;
+/// TensorRT fp16 session resolution (needs the TRT EP + 1920 export).
+const RES_TRT: u16 = 1920;
 const MEANS: [f32; 3] = [0.485, 0.456, 0.406];
 const STDS: [f32; 3] = [0.229, 0.224, 0.225];
 /// Recommended per-class thresholds from the model card (sigmoid scores).
@@ -47,6 +65,8 @@ const TH_BUBBLE: f32 = 0.40;
 pub struct RfDetrDetector {
     providers: Arc<Vec<Providers>>,
     model: ModelWrap<AsyncSessionPool>,
+    /// Resolution of the currently loaded session (input square + mask grid).
+    res: AtomicU16,
 }
 
 impl RfDetrDetector {
@@ -54,6 +74,7 @@ impl RfDetrDetector {
         RfDetrDetector {
             providers,
             model: Default::default(),
+            res: AtomicU16::new(RES_CPU),
         }
     }
 }
@@ -63,17 +84,60 @@ impl ModelLoad for RfDetrDetector {
     impl_model_load_helpers!(model, AsyncSessionPool);
 
     async fn reload(&self) -> anyhow::Result<interface_model::ModelRead<'_, Self::T>> {
+        // Prefer the 1920px TensorRT fp16 session: ~20x faster than the CPU
+        // session and measurably better (strictly tighter text masks, more
+        // onomatopoeia found). The TRT builder is created BEFORE downloading
+        // the 176 MB export so machines without the TRT provider libs (e.g.
+        // the Windows build) never fetch it. The pool holds ONE session: a
+        // TRT execution context pins ~2.7 GB VRAM, two would starve the
+        // translator. Set SUIREN_RFDETR_TRT=0 to force the CPU session.
+        if !std::env::var("SUIREN_RFDETR_TRT").is_ok_and(|v| v.eq_ignore_ascii_case("0")) {
+            let cache = root_path().join("models").join("cache").join("trt");
+            // Probe the EP first (a SessionBuilder is not Send, so it must
+            // not be held across the download await; the probe's builder is
+            // dropped immediately).
+            if new_trt_fp16_session(&cache).is_ok() {
+                match self.download_model("model_trt", "model_1920.onnx").await {
+                    Ok(p) => {
+                        std::fs::create_dir_all(&cache).ok();
+                        // First run builds the TRT engine for this GPU (~2-3
+                        // min, logged by TRT itself); afterwards ORT just
+                        // deserializes the cached engine (~2 s).
+                        let built = (|| -> anyhow::Result<AsyncSessionPool> {
+                            Ok(AsyncSessionPool::commit_from_file(new_trt_fp16_session(&cache)?, &p, 1)?)
+                        })();
+                        match built {
+                            Ok(s) => {
+                                self.res.store(RES_TRT, Ordering::Relaxed);
+                                info!(
+                                    "rfdetr: TensorRT fp16 session @{}px (engine cache {})",
+                                    RES_TRT,
+                                    cache.display()
+                                );
+                                *self.model.write().await = Some(s);
+                                return Ok(self.get_model().await.expect("set before"));
+                            }
+                            Err(e) => {
+                                warn!("rfdetr: TRT engine build failed ({e:#}); falling back to CPU @{}px", RES_CPU)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("rfdetr: {}px model unavailable ({e:#}); falling back to CPU @{}px", RES_TRT, RES_CPU)
+                    }
+                }
+            } else {
+                info!("rfdetr: TensorRT EP unavailable; using CPU @{}px", RES_CPU)
+            }
+        }
         let p = self.download_model("model", "model.onnx").await?;
-        // CPU sessions on purpose. The exported graph decomposes SDPA into
-        // QK^T matmuls (~6 GB VRAM at 1152px). Measured 2026-12-11 WITH the
-        // in-process local_llama (job c86dcbe9, 8GB card): detect on CUDA is
-        // fast (~10 s) but ORT never frees the CUDA arena after the stage,
-        // so the translate stage's fit-to-free sees only ~0.8 GB and loads
-        // Hy-MT3 mostly to RAM (RSS 7.2 GB) — page 63 s vs 32 s with CPU
-        // detection. CUDA detection only pays off if the detector session is
-        // explicitly dropped before translate. Koharu's 1920px accuracy comes
-        // from libtorch CUDA fused SDPA — impossible for us via ONNX on 8 GB.
+        // CPU session on purpose at 1152. Without the TRT EP the exported
+        // graph decomposes SDPA into QK^T matmuls: ~6 GB VRAM at 1152 and
+        // a 15.8 GB activation buffer at 1920 (measured 2026-12-13, 8 GB
+        // card) — CUDA is not an option for either ONNX resolution here.
+        // 1920 accuracy requires TRT's fused attention (see module docs).
         let s = AsyncSessionPool::commit_from_file(new_session(&[])?, &p, 2)?;
+        self.res.store(RES_CPU, Ordering::Relaxed);
         *self.model.write().await = Some(s);
         Ok(self.get_model().await.expect("set before"))
     }
@@ -90,7 +154,14 @@ impl Model for RfDetrDetector {
             "model" => ModelSource {
                 url: "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
                 hash: "e1444c52a759692dd64d015389c1763d3409ca85ebed8189ca025f4b25e1606b",
-            }
+            },
+            // 1920px ONNX export of the same weights (see
+            // ~/Projects/koharu-layout/onnx), published as a release asset.
+            // Feeds the TensorRT fp16 path only.
+            "model_trt" => ModelSource {
+                url: "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/layout-onnx-1/rfdetr-seg-2xlarge-1920.onnx",
+                hash: "4ddd6b8f266134f5762872592d4a8c68a0363e72ef19b2ae8fe92a30c87c7f0a",
+            },
         }
     }
 }
@@ -110,9 +181,13 @@ impl Detector for RfDetrDetector {
     ) -> anyhow::Result<Detection> {
         let view = img.view();
         let (im_w, im_h) = (view.width as f32, view.height as f32);
+        // Load FIRST: the first load is what picks TRT/CPU and stores `res`.
+        let session = self.load().await?;
+        let session = session.deref();
+        let res = self.res.load(Ordering::Relaxed);
 
         // stretch to square exactly like rfdetr's predict() (F.resize, no pad)
-        let resized = img_processor.resize(view, RES, RES, Interpolation::Bilinear)?;
+        let resized = img_processor.resize(view, res, res, Interpolation::Bilinear)?;
         let rview = resized.view();
         let nd = rview.as_ndarray()?; // [H, W, 3] u8
         let mut t = nd.permuted_axes([2, 0, 1]).mapv(|v| v as f32 / 255.0); // [3, H, W]
@@ -122,8 +197,6 @@ impl Detector for RfDetrDetector {
         }
         let batch = stack(Axis(0), &[t.view()])?;
 
-        let session = self.load().await?;
-        let session = session.deref();
         let opt = RunOptions::new()?;
         let tensor = Tensor::from_array(batch)?;
         let outputs = session
