@@ -212,6 +212,9 @@ async fn process(
 
 #[async_trait::async_trait]
 impl Upscaler for EsrGan {
+    async fn unload(&self) {
+        *self.model.write().await = None;
+    }
     async fn upscale(
         &self,
         image: &RawImage,

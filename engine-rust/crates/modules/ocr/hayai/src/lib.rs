@@ -440,6 +440,12 @@ impl HayaiOCR {
 
 #[async_trait::async_trait]
 impl Ocr for HayaiOCR {
+    async fn unload(&self) {
+        // Drop the 5 TRT session pools (vis x3 + prefill + step) so the
+        // translator stage gets their VRAM; next detect reloads from the
+        // engine cache (~1-2 s per the ModelLoad::load path).
+        *self.models.write().await = None;
+    }
     async fn detect(
         &self,
         image: &interface_image::RawImage,

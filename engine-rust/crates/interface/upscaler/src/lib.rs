@@ -4,6 +4,8 @@ use interface_image::{ImageOp, RawImage};
 
 #[async_trait::async_trait]
 pub trait Upscaler {
+    /// Free the loaded session (VRAM) after the upscale stage; default no-op.
+    async fn unload(&self) {}
     async fn upscale(
         &self,
         image: &RawImage,

@@ -229,6 +229,13 @@ impl Models {
         // done at this point; the next detect stage reloads the session
         // transparently (TRT engine-cache deserialization ~2 s).
         self.get_detector(config.detector.detector).unload().await;
+        // OCR (Hayai: 5 TRT session pools, ~1.5-2 GB) is done for this page
+        // too — without this the translator fit only offloads half its
+        // layers and decodes mostly on CPU.
+        self.get_ocr(config.ocr.ocr).unload().await;
+        if let Some(up) = config.upscaler.upscaler {
+            self.get_upscaler(up).unload().await;
+        }
         let blocks = std::mem::take(&mut page.textblocks);
         page.textblocks = self.run_translators(blocks, &config.translator).await?;
         Ok(())

@@ -12,6 +12,11 @@ pub struct OcrOptions {
 
 #[async_trait::async_trait]
 pub trait Ocr {
+    /// Free the loaded session pool (VRAM) after the OCR stage. Default: no-op
+    /// for modules that keep nothing resident; session-heavy modules (Hayai)
+    /// override so the translator stage can offload all its layers to GPU.
+    /// The next OCR call reloads transparently via ModelLoad::load.
+    async fn unload(&self) {}
     async fn detect(
         &self,
         image: &RawImage,
