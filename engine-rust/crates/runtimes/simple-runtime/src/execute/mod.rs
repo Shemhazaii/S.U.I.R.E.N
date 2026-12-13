@@ -295,14 +295,16 @@ impl Models {
         let rfdetr_wide = matches!(config.detector.detector, crate::settings::Detector::RfDetr)
             && config.mask_refinement.method == ::mask_refinement::Method::FitText;
         let mask_ref_cfg = if rfdetr_wide {
-            info!("Mask refinement: RfDetr glyph mask detected, switching FitText -> Raw (11px grow inside balloons, 5px outside)");
+            info!("Mask refinement: RfDetr — switching FitText -> TextBox (OCR line boxes + small grow; bubble geometry NEVER enters the mask)");
             crate::settings::MaskRefinementSettings {
-                method: ::mask_refinement::Method::Raw,
-                // The RfDetr mask head is a fixed 288px grid upsampled to page
-                // size: stair-stepped and ~2-4px short of the stroke edges on
-                // brush SFX. Grow wider than Koharu's 3px (their masks come
-                // from a 1920px input) so windowed LaMa gets the whole glyph.
-                kernel_size: 11,
+                method: ::mask_refinement::Method::TextBox,
+                // OCR quadrilaterals hug the glyphs; the grow only covers
+                // anti-aliased stroke edges and slight box slack. Balloon
+                // strokes are subtracted from the grown margin afterwards
+                // (execute/mod.rs), so a wider grow cannot damage bubble
+                // outlines; glyphs inside the core always win.
+                kernel_size: 12,
+                dilation_offset: 0.0,
                 ..config.mask_refinement.clone()
             }
         } else {
@@ -317,11 +319,83 @@ impl Models {
             &ip,
         )?;
 
+        // Never repaint balloon strokes: clear any TextBox mask pixel sitting
+        // on a detector balloon outline (±1 grid cell to also catch the
+        // antialiased edge around the stroke). The text boxes themselves are
+        // inset from the borders; only grown corners graze them.
+        if mask_ref_cfg.method == ::mask_refinement::Method::TextBox {
+            // Core = union of the raw OCR line boxes (no grow). Stroke
+            // clearance only applies to the grown margin: a glyph that
+            // actually touches a balloon outline must still be erased —
+            // text removal wins over stroke preservation.
+            let mut core = vec![false; mask_refined.width as usize * mask_refined.height as usize];
+            for tb in &textblocks {
+                for quad in &tb.lines {
+                    let pts: [[f64; 2]; 4] = [
+                        [quad[0].x as f64, quad[0].y as f64],
+                        [quad[1].x as f64, quad[1].y as f64],
+                        [quad[2].x as f64, quad[2].y as f64],
+                        [quad[3].x as f64, quad[3].y as f64],
+                    ];
+                    let xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
+                    let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+                    let x0 = xs.iter().cloned().fold(f64::INFINITY, f64::min).max(0.0) as usize;
+                    let y0 = ys.iter().cloned().fold(f64::INFINITY, f64::min).max(0.0) as usize;
+                    let x1 = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                        .min(mask_refined.width as f64 - 1.0) as usize;
+                    let y1 = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                        .min(mask_refined.height as f64 - 1.0) as usize;
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            core[y * mask_refined.width as usize + x] = true;
+                        }
+                    }
+                }
+            }
+            if let Some(edges) = ::textline_merge::BalloonEdges::from_instances(
+                &bubble_instances,
+                upscaled_img.width,
+                upscaled_img.height,
+            ) {
+                let mut cleared = 0usize;
+                for py in 0..mask_refined.height as usize {
+                    for px in 0..mask_refined.width as usize {
+                        let i = py * mask_refined.width as usize + px;
+                        if mask_refined.data[i] <= 127 || core[i] {
+                            continue;
+                        }
+                        let gx = (px as f64 * edges.scale_x).round() as i64;
+                        let gy = (py as f64 * edges.scale_y).round() as i64;
+                        let mut hit = false;
+                        'nbr: for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let (x, y) = (gx + dx, gy + dy);
+                                if x >= 0
+                                    && y >= 0
+                                    && (y as usize) < edges.height
+                                    && (x as usize) < edges.width
+                                    && edges.bits[y as usize * edges.width + x as usize]
+                                {
+                                    hit = true;
+                                    break 'nbr;
+                                }
+                            }
+                        }
+                        if hit {
+                            mask_refined.data[i] = 0;
+                            cleared += 1;
+                        }
+                    }
+                }
+                info!("Mask refinement: cleared {cleared} px sitting on balloon outlines");
+            }
+        }
+
         // The wide grow cleans glyph halos on white balloons but, left
         // unbounded, it erodes bubble outlines and nearby coat/hair line
         // art. Clip it to the balloon interiors and fall back to a tight
         // grow for everything outside (SFX, text over backgrounds).
-        if rfdetr_wide {
+        if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
             if let Some(bm) = &bubble_mask {
                 let tight_cfg = crate::settings::MaskRefinementSettings {
                     method: ::mask_refinement::Method::Raw,

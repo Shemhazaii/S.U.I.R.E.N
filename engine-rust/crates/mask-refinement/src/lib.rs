@@ -40,6 +40,12 @@ pub enum Method {
     /// and bubble borders around the letters. Mirrors Koharu's fixed 3px
     /// lettering-mask grow (koharu-pipeline detect/layers, GROW=3).
     Raw,
+    /// Mask built ONLY from the OCR line quadrilaterals (axis-aligned fill)
+    /// grown by `kernel_size` px — never the detector segmentation mask and
+    /// never bubble-class geometry. Bubble interiors, outlines, tails and
+    /// the separator lines between overlapping bubbles stay untouched; the
+    /// single goal is complete glyph removal inside the text boxes.
+    TextBox,
 }
 
 pub fn expand(furi: bool, lines: &[[MyPoint; 4]], mask: &Mask) -> Vec<Quadrilateral> {
@@ -158,6 +164,32 @@ pub fn dispatch(
             (size.0 as i64, size.1 as i64),
             textlines.iter().map(|v| v.aabb()).collect::<Vec<_>>(),
         ),
+        Method::TextBox => {
+            let mut filled = complete_mask_fill(
+                (size.0 as i64, size.1 as i64),
+                textlines.iter().map(|v| v.aabb()).collect::<Vec<_>>(),
+            );
+            if kernel_size > 0 {
+                let k = 2 * kernel_size + 1;
+                let ones = vec![1_u8; (k as usize) * (k as usize)];
+                let kern = Mat::from_slice(&ones)?;
+                let kern = kern.reshape(1, k)?;
+                let m = Mat::from_slice(&filled)?;
+                let m = m.reshape(1, size.1 as i32)?;
+                let mut grown = Mat::default();
+                dilate(
+                    &m,
+                    &mut grown,
+                    &kern,
+                    Point::new(-1, -1),
+                    1,
+                    BORDER_CONSTANT,
+                    morphology_default_border_value()?,
+                )?;
+                filled = base_util::opencv_utils::as_slice::<u8>(&mut grown).to_vec();
+            }
+            filled
+        }
         Method::Raw => {
             // The detector's own mask, binarized and grown by kernel_size
             // pixels on every side (OpenCV dilate grows by half the kernel,
