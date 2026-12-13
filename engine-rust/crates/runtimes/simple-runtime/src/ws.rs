@@ -602,6 +602,7 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
             .await
             .map_err(|e| format!("detect: {e}"))?;
         let areas = det.textlines;
+        let block_level = det.block_level_regions;
         let balloon_edges = ::textline_merge::BalloonEdges::from_instances(
             &det.bubble_instances,
             img.width,
@@ -619,6 +620,7 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
         if textlines.is_empty() {
             return Ok(vec![]);
         }
+        let regions = crate::execute::textline_merge::detector_regions(block_level, &areas, &textlines);
         let blocks = models
             .run_textline_merge(
                 &textlines,
@@ -627,6 +629,7 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
                 &settings.ocr,
                 &settings.translator,
                 balloon_edges.as_ref(),
+                regions.as_deref(),
             )
             .map_err(|e| format!("merge: {e}"))?;
         // full-page mode: keep only blocks whose center lands inside the

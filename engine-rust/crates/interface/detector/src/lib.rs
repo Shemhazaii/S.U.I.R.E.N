@@ -61,6 +61,14 @@ pub struct Detection {
     /// the unioned `bubbles` mask, so touching/overlapping balloons stay
     /// separate objects.
     pub bubble_instances: Vec<Mask>,
+    /// True when the detector's `textlines` are whole lettering BLOCKS the
+    /// model reads as one unit (RF-DETR's text class), not individual text
+    /// lines (DBNet & friends). Block-level outputs must not be re-joined by
+    /// geometric textline merging: two separate detector regions are two
+    /// blocks unless one nests in the other (same-block fragment), which is
+    /// exactly what Koharu's layout stage does (suppress duplicates, never
+    /// merge text).
+    pub block_level_regions: bool,
 }
 
 impl Detection {
@@ -71,6 +79,7 @@ impl Detection {
             bubbles: None,
             onomatopoeia: None,
             bubble_instances: Vec::new(),
+            block_level_regions: false,
         }
     }
 }
@@ -114,6 +123,7 @@ pub trait Detector: Model {
         let mut bubbles = det.bubbles;
         let mut onomatopoeia = det.onomatopoeia;
         let mut bubble_instances = det.bubble_instances;
+        let block_level_regions = det.block_level_regions;
 
         if pp_opt.auto_rotate {
             let rerun = if !textlines.is_empty() {
@@ -180,6 +190,7 @@ pub trait Detector: Model {
             bubbles,
             onomatopoeia,
             bubble_instances,
+            block_level_regions,
         })
     }
     async fn infer(

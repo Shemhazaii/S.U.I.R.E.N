@@ -27,10 +27,11 @@ pub fn dispatch(
     height: u16,
     det: &dyn Detector,
     edges: Option<&BalloonEdges>,
+    regions: Option<&[u32]>,
 ) -> anyhow::Result<Vec<TextBlock>> {
     let len = textlines.len();
     let items: anyhow::Result<Vec<TextBlock>> =
-        merge_bboxes_text_region(&textlines, width, height, edges)?
+        merge_bboxes_text_region(&textlines, width, height, edges, regions)?
             .into_iter()
             .map(|(txtlns, fg_color, bg_color)| {
                 let mut total_logprobs = 0.0;
@@ -712,11 +713,68 @@ impl BalloonEdges {
     }
 }
 
+/// A detector region nesting this share inside another (as a share of its
+/// own area) is a fragment of the same lettering block, not a second block
+/// (Koharu layout `NESTED = 0.8`).
+const FRAGMENT_NESTED: f64 = 0.8;
+
+/// Fraction of quad `a`'s area sampled inside quad `b` (point-in-quad on a
+/// fixed grid over `a`'s bbox — cheap, and quads here are near-rectangles).
+fn quad_nesting(a: &interface_detector::textlines::Quadrilateral, b: &interface_detector::textlines::Quadrilateral) -> f64 {
+    let ap = a.pts();
+    let bp = b.pts();
+    let xs = [ap[0].x, ap[1].x, ap[2].x, ap[3].x];
+    let ys = [ap[0].y, ap[1].y, ap[2].y, ap[3].y];
+    let (x1, x2) = (xs.iter().min().copied().unwrap_or(0), xs.iter().max().copied().unwrap_or(0));
+    let (y1, y2) = (ys.iter().min().copied().unwrap_or(0), ys.iter().max().copied().unwrap_or(0));
+    if x2 <= x1 || y2 <= y1 {
+        return 0.0;
+    }
+    const N: u32 = 8;
+    let (mut inside, mut total) = (0u32, 0u32);
+    for i in 0..N {
+        for j in 0..N {
+            let x = x1 as f64 + (x2 - x1) as f64 * (i as f64 + 0.5) / N as f64;
+            let y = y1 as f64 + (y2 - y1) as f64 * (j as f64 + 0.5) / N as f64;
+            if in_quad(ap, x, y) {
+                total += 1;
+                if in_quad(bp, x, y) {
+                    inside += 1;
+                }
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        inside as f64 / total as f64
+    }
+}
+
+fn in_quad(q: &[interface_detector::textlines::MyPoint; 4], x: f64, y: f64) -> bool {
+    // ray-casting even-odd
+    let mut inside = false;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let (ax, ay) = (a.x as f64, a.y as f64);
+        let (bx, by) = (b.x as f64, b.y as f64);
+        if (ay > y) != (by > y) {
+            let xint = ax + (y - ay) * (bx - ax) / (by - ay);
+            if x < xint {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 fn merge_bboxes_text_region<'a>(
     bboxes: &'a [&'a QuadrilateralInfo],
     width: u16,
     height: u16,
     edges: Option<&BalloonEdges>,
+    regions: Option<&[u32]>,
 ) -> anyhow::Result<
     Vec<(
         Vec<&'a QuadrilateralInfo>,
@@ -741,6 +799,22 @@ fn merge_bboxes_text_region<'a>(
             2.0,
             1.3,
         ) {
+            // Block-level detectors (RF-DETR's text class): each region is
+            // already a whole lettering block the model chose. Two separate
+            // regions are two blocks — joining them is what turns touching
+            // balloons into one text slot — so join only same-region sublines
+            // or a region that nests in the other (same-block fragment,
+            // Koharu's suppress NESTED=0.8). Line-level detectors keep the
+            // old behavior.
+            if let Some(rs) = regions {
+                if rs[u] != rs[v] {
+                    let na = quad_nesting(&*ubox.pos.lock(), &*vbox.pos.lock());
+                    let nb = quad_nesting(&*vbox.pos.lock(), &*ubox.pos.lock());
+                    if na.max(nb) < FRAGMENT_NESTED {
+                        continue;
+                    }
+                }
+            }
             if let Some(edges) = edges {
                 let a = ubox.pos.lock().centroid();
                 let b = vbox.pos.lock().centroid();
@@ -1031,12 +1105,27 @@ pub fn dispatch_main(
     remove_text: &Vec<String>,
     det: &dyn Detector,
     edges: Option<&BalloonEdges>,
+    regions: Option<&[u32]>,
 ) -> anyhow::Result<Vec<TextBlock>> {
-    let textlines = textlines
-        .iter()
-        .filter(|v| v.prob >= prob_thesh)
-        .collect::<Vec<_>>();
-    let text_regions = dispatch(textlines, width, height, det, edges)?;
+    let kept: Vec<&QuadrilateralInfo> =
+        textlines.iter().filter(|v| v.prob >= prob_thesh).collect();
+    // Keep the region tags aligned with the prob-filtered slice.
+    let regions_f: Option<Vec<u32>> = regions.map(|r| {
+        textlines
+            .iter()
+            .zip(r.iter())
+            .filter(|(v, _)| v.prob >= prob_thesh)
+            .map(|(_, &g)| g)
+            .collect()
+    });
+    let text_regions = dispatch(
+        kept,
+        width,
+        height,
+        det,
+        edges,
+        regions_f.as_deref(),
+    )?;
     Ok(text_regions
         .into_iter()
         .filter_map(|mut region| {
@@ -1252,7 +1341,7 @@ mod tests {
         })
         .collect();
         let d = LangIdDetector::new().unwrap();
-        let out = dispatch(v.iter().collect::<Vec<_>>(), 1080, 6587, &d, None).unwrap();
+        let out = dispatch(v.iter().collect::<Vec<_>>(), 1080, 6587, &d, None, None).unwrap();
         assert_eq!(out.len(), 9)
     }
 }

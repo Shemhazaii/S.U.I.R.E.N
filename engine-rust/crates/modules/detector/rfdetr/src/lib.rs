@@ -338,6 +338,7 @@ impl Detector for RfDetrDetector {
             bubbles: Some(bubbles),
             onomatopoeia: Some(onomatopoeia),
             bubble_instances,
+            block_level_regions: true,
         })
     }
 }

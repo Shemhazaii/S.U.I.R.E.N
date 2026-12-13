@@ -5,7 +5,7 @@ mod inpainter;
 mod mask_refinement;
 mod ocr;
 mod sfx_style;
-mod textline_merge;
+pub(crate) mod textline_merge;
 mod tiered_fill;
 mod translator;
 mod upscaler;
@@ -88,6 +88,7 @@ impl Models {
 
         let det = self.run_detector(&img, &config.detector, &ip).await?;
         let areas = det.textlines;
+        let block_level = det.block_level_regions;
         let mask = det.mask;
         let bubble_mask = det.bubbles;
         let bubble_instances = det.bubble_instances;
@@ -155,6 +156,7 @@ impl Models {
         let mut textblocks = if textlines.is_empty() {
             Vec::new()
         } else {
+            let regions = textline_merge::detector_regions(block_level, &areas, &textlines);
             self.run_textline_merge(
                 &textlines,
                 upscaled_img.width,
@@ -162,6 +164,7 @@ impl Models {
                 &config.ocr,
                 &config.translator,
                 balloon_edges.as_ref(),
+                regions.as_deref(),
             )?
         };
         for q in &gated {

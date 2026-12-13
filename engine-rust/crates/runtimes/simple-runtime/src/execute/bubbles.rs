@@ -234,9 +234,14 @@ pub fn assign_detected_bubbles(
     }
 }
 
-/// Split one labelled balloon between its claiming text blocks via marker
-/// watershed: each block's lettering seeds a basin, boundaries follow the
-/// shape's medial axis. Returns (polygon, block index) per claimant.
+/// Split one labelled balloon between its claiming text blocks. First try
+/// Koharu's rooms recipe (rooms.rs): conjoined balloons drawn overlapping
+/// show NOTCHes where their outlines cross — deep convexity defects of the
+/// outline (>= 0.04 of sqrt(area)); part them along the chord between the
+/// notch tips, requiring the chord to leave >=0.9 of each claimant's
+/// lettering box on one side. If no valid chord exists (fused blob, spiky
+/// outlines), fall back to marker watershed seeded by each claimant's
+/// lettering box. Returns (polygon, block index) per claimant.
 fn split_lobe_polygons(
     labels: &Mat,
     owner: i32,
@@ -256,6 +261,9 @@ fn split_lobe_polygons(
                 *bin.at_2d_mut::<u8>(y, x).ok()? = 255;
             }
         }
+    }
+    if let Some(lobes) = notch_chord_split(&bin, w, h, boxes) {
+        return Some(lobes);
     }
     // Watershed on the distance transform: basins grow from the markers and
     // merge along the medial axis, giving a fair split of the merged blob.
@@ -343,6 +351,200 @@ fn split_lobe_polygons(
         return None;
     }
     Some(out)
+}
+
+/// Notch depth for "two drawn balloon outlines cross here", as a share of
+/// the outline's sqrt(area) (Koharu rooms `NOTCH = 0.04`, hand-tuned on 40
+/// labelled conjoined Manga109 balloons).
+const NOTCH: f64 = 0.04;
+
+/// A chord parts claimants only when it leaves at least this share of each
+/// one's lettering box on one side (Koharu rooms `SIDE = 0.9`).
+const SIDE: f64 = 0.9;
+
+/// Koharu rooms recipe: part a conjoined balloon (two balloons drawn
+/// overlapping, emitted by the detector as ONE instance) along the chord
+/// between the outline notches where the two outlines cross, then take each
+/// claimant's component. Notches are deep convexity defects of the
+/// external outline. A chord is accepted only when it mostly runs inside
+/// the blob, leaves >=SIDE of every claimant's lettering box on one side,
+/// and actually separates the claimants. Returns (polygon, block index)
+/// per claimant, or None when no chord qualifies (caller falls back to
+/// marker watershed).
+fn notch_chord_split(
+    bin: &Mat,
+    w: i32,
+    h: i32,
+    boxes: &[(i32, i32, i32, i32)],
+) -> Option<Vec<(Vec<[f64; 2]>, usize)>> {
+    use opencv::core::{Point, Scalar, Vec4i, Vector};
+    let mut contours = Vector::<Vector<Point>>::new();
+    imgproc::find_contours(
+        bin,
+        &mut contours,
+        imgproc::RETR_EXTERNAL,
+        imgproc::CHAIN_APPROX_NONE,
+        Point::default(),
+    )
+    .ok()?;
+    let outline = contours.iter().max_by(|a, b| {
+        poly_area(a)
+            .partial_cmp(&poly_area(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })?;
+    if outline.len() < 8 {
+        return None;
+    }
+    let area = poly_area(&outline);
+    if area <= 0.0 {
+        return None;
+    }
+    let sqrt_area = area.sqrt();
+    // Hull as contour indices (return_points = false) — what
+    // convexity_defects expects alongside the original contour.
+    let mut hull = Vector::<Point>::new();
+    opencv::geometry::convex_hull(&outline, &mut hull, false, false).ok()?;
+    let mut defects = Vector::<Vec4i>::new();
+    opencv::geometry::convexity_defects(&outline, &hull, &mut defects).ok()?;
+    let mut notches: Vec<(f64, Point)> = Vec::new();
+    for d in defects.iter() {
+        // Vec4i is a raw array newtype in these bindings: (start, end, far, depth*256)
+        let depth = (d.0[3] as f64) / 256.0;
+        if depth >= NOTCH * sqrt_area {
+            let far = d.0[2].max(0) as usize;
+            if far < outline.len() {
+                if let Ok(p) = outline.get(far) {
+                    notches.push((depth, p));
+                }
+            }
+        }
+    }
+    if notches.len() < 2 {
+        return None;
+    }
+    notches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    notches.truncate(8);
+    for i in 0..notches.len() {
+        for j in (i + 1)..notches.len() {
+            let (pa, pb) = (notches[i].1, notches[j].1);
+            let chord_len = (((pb.x - pa.x) as f64).powi(2) + ((pb.y - pa.y) as f64).powi(2)).sqrt();
+            if chord_len < 0.3 * sqrt_area {
+                continue;
+            }
+            // The chord must mostly run through the blob's interior; its
+            // endpoints sit on the outline, so sample the middle band only.
+            let steps = (chord_len / 2.0).max(1.0) as i32;
+            let (mut hits, mut tot) = (0u32, 0u32);
+            for s in 0..=steps {
+                let t = 0.05 + 0.9 * (s as f64) / (steps as f64);
+                let x = (pa.x as f64 + (pb.x - pa.x) as f64 * t).round() as i32;
+                let y = (pa.y as f64 + (pb.y - pa.y) as f64 * t).round() as i32;
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    continue;
+                }
+                tot += 1;
+                if *bin.at_2d::<u8>(y, x).ok()? > 0 {
+                    hits += 1;
+                }
+            }
+            if tot == 0 || (hits as f64) / (tot as f64) < 0.85 {
+                continue;
+            }
+            let side_of = |px: f64, py: f64| -> f64 {
+                ((pb.x - pa.x) as f64) * (py - pa.y as f64)
+                    - ((pb.y - pa.y) as f64) * (px - pa.x as f64)
+            };
+            let mut signs: Vec<i32> = Vec::with_capacity(boxes.len());
+            let mut ok = true;
+            for &(x1, y1, x2, y2) in boxes {
+                let (mut pos, mut neg) = (0u32, 0u32);
+                let y1 = y1.max(0);
+                let y2 = y2.min(h - 1);
+                let x1 = x1.max(0);
+                let x2 = x2.min(w - 1);
+                let mut y = y1;
+                while y <= y2 {
+                    let mut x = x1;
+                    while x <= x2 {
+                        let cr = side_of(x as f64, y as f64);
+                        if cr > 0.0 {
+                            pos += 1;
+                        } else if cr < 0.0 {
+                            neg += 1;
+                        }
+                        x += 4;
+                    }
+                    y += 4;
+                }
+                let tot = pos + neg;
+                if tot == 0 || (pos.max(neg) as f64) / (tot as f64) < SIDE {
+                    ok = false;
+                    break;
+                }
+                signs.push(if pos > neg { 1 } else { -1 });
+            }
+            if !ok || signs.iter().all(|s| *s == signs[0]) {
+                continue;
+            }
+            // Cut along the chord and take each claimant's component.
+            let mut cut = bin.clone();
+            imgproc::line(
+                &mut cut,
+                pa,
+                pb,
+                Scalar::all(0.0),
+                3,
+                imgproc::LINE_8,
+                0,
+            )
+            .ok()?;
+            let mut comp = Mat::default();
+            let ncomp = imgproc::connected_components(&cut, &mut comp, 8, opencv::core::CV_32S)
+                .ok()?;
+            if ncomp < 2 {
+                continue;
+            }
+            let mut ids: Vec<i32> = Vec::with_capacity(boxes.len());
+            let mut ok2 = true;
+            for &(x1, y1, x2, y2) in boxes {
+                let mut found = 0i32;
+                'scan: for y in y1.max(0)..=y2.min(h - 1) {
+                    for x in x1.max(0)..=x2.min(w - 1) {
+                        if *cut.at_2d::<u8>(y, x).ok()? > 0 {
+                            found = *comp.at_2d::<i32>(y, x).ok()?;
+                            break 'scan;
+                        }
+                    }
+                }
+                if found <= 0 {
+                    ok2 = false;
+                    break;
+                }
+                ids.push(found);
+            }
+            if !ok2 {
+                continue;
+            }
+            let mut uniq = ids.clone();
+            uniq.sort();
+            uniq.dedup();
+            if uniq.len() != ids.len() {
+                continue;
+            }
+            let out: Option<Vec<(Vec<[f64; 2]>, usize)>> = ids
+                .iter()
+                .enumerate()
+                .map(|(k, &id)| component_contour(&comp, id).map(|p| (p, k)))
+                .collect();
+            let out = out?;
+            if out.len() != boxes.len() {
+                continue;
+            }
+            info!("bubbles: parted conjoined balloon along outline notches");
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// Fraction of a block's line boxes that must sit on the detector's

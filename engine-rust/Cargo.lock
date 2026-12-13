@@ -7688,6 +7688,7 @@ dependencies = [
  "anyhow",
  "geo",
  "interface-detector",
+ "interface-image",
  "interface-ocr",
  "interface-translator",
  "itertools 0.14.0",
