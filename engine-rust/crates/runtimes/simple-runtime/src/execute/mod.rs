@@ -326,16 +326,135 @@ impl Models {
             &ip,
         )?;
 
-        // RfDetr Raw path, final policy (user decision): ONLY the pixels
-        // the detector segmented as text (+3px Koharu grow) get repainted
-        // — no OCR-box union, no SFX halo grow, no art clearance. Balloon
-        // outlines/frames/tone survive because they are never in the mask;
-        // doodles welded to an SFX textline (hearts, chevrons) go with it,
-        // which is accepted. (White SFX outline halos can leave a faint
-        // ghost — cheaper than the blob artifacts every protective
-        // variant produced; diffusion inpainter is the real fix for that.)
+        // RfDetr Raw path: the detector's text segmentation (+3px Koharu
+        // grow) is the base mask — balloon outlines/frames/tone are never
+        // in it, so they stay razor sharp. Because RfDetr textline recall
+        // sometimes misses a whole line, OCR lines are refilled as an ink
+        // backstop (dark glyph pixels inside the quads ONLY — never the
+        // white balloon interior), then outline/art clearance trims any
+        // slack that grabbed strokes. Balloon-edge doodles welded to an
+        // SFX textline (hearts, chevrons) go with it — accepted.
         if rfdetr_wide && mask_ref_cfg.method == ::mask_refinement::Method::Raw {
-            info!("Mask refinement: Raw path — detector text pixels only, no unions no clearance");
+            // Recall backstop: RfDetr textline detection sometimes misses a
+            // whole line (a 34-page run left 12/15 balloons with original
+            // text). Refill OCR lines — but ONLY dark ink pixels inside the
+            // quads, never the white balloon interior, and no wide grow:
+            // the TextBox-era smudge came from painting whole boxes + 12px
+            // into outlines and tone.
+            let (w, h) = (mask_refined.width as usize, mask_refined.height as usize);
+            let mut ink = vec![false; w * h];
+            for i in 0..w * h {
+                let lum = (upscaled_img.data[i * 3] as u32
+                    + upscaled_img.data[i * 3 + 1] as u32
+                    + upscaled_img.data[i * 3 + 2] as u32)
+                    / 3;
+                ink[i] = lum < 150;
+            }
+            let mut added = vec![false; w * h];
+            let mut n_added = 0usize;
+            for tb in &textblocks {
+                // SFX blocks are exactly where the detector is strongest and
+                // where an ink backstop would grab hatching/tone around the
+                // lettering — keep the tight raw mask there.
+                if tb.onomatopoeia {
+                    continue;
+                }
+                for quad in &tb.lines {
+                    let xs: Vec<i32> = quad.iter().map(|p| p.x as i32).collect();
+                    let ys: Vec<i32> = quad.iter().map(|p| p.y as i32).collect();
+                    let x0 = (*xs.iter().min().unwrap_or(&0)).max(0) as usize;
+                    let x1 = (*xs.iter().max().unwrap_or(&0)).min(w as i32 - 1) as usize;
+                    let y0 = (*ys.iter().min().unwrap_or(&0)).max(0) as usize;
+                    let y1 = (*ys.iter().max().unwrap_or(&0)).min(h as i32 - 1) as usize;
+                    for py in y0..=y1 {
+                        for px in x0..=x1 {
+                            let i = py * w + px;
+                            if ink[i] && mask_refined.data[i] <= 127 && !added[i] {
+                                added[i] = true;
+                                mask_refined.data[i] = 255;
+                                n_added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // Same 3px edge grow the detector mask got.
+            let grown = tiered_fill::dilate_n_page(&added, w, h, 3);
+            let mut glyph_zone = mask.data.iter().map(|r| *r > 127).collect::<Vec<bool>>();
+            for (gz, (a, g)) in
+                glyph_zone.iter_mut().zip(added.iter().zip(grown.iter()))
+            {
+                if *a || *g {
+                    *gz = true;
+                }
+            }
+            let fringe = grown.iter().filter(|g| **g).count() - added.iter().filter(|a| **a).count();
+            info!(
+                "Mask refinement: Raw recall backstop — +{n_added} OCR ink px (+{fringe} grow px) where the detector missed text"
+            );
+            // Protect the immediate glyph zone (detector text + refilled
+            // glyphs +3px) and clear everything else that sits on a balloon
+            // outline — box ink that grabbed an outline crossing the line.
+            if let Some(edges) = ::textline_merge::BalloonEdges::from_instances(
+                &bubble_instances,
+                upscaled_img.width,
+                upscaled_img.height,
+            ) {
+                let mut near = glyph_zone.clone();
+                for _ in 0..3 {
+                    near = tiered_fill::dilate_page(&near, w, h);
+                }
+                let mut cleared = 0usize;
+                for py in 0..h {
+                    for px in 0..w {
+                        let i = py * w + px;
+                        if mask_refined.data[i] <= 127 || near[i] {
+                            continue;
+                        }
+                        let gx = (px as f64 * edges.scale_x).round() as i64;
+                        let gy = (py as f64 * edges.scale_y).round() as i64;
+                        let mut hit = false;
+                        'nbr: for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let (x, y) = (gx + dx, gy + dy);
+                                if x >= 0
+                                    && y >= 0
+                                    && (y as usize) < edges.height
+                                    && (x as usize) < edges.width
+                                    && edges.bits[y as usize * edges.width + x as usize]
+                                {
+                                    hit = true;
+                                    break 'nbr;
+                                }
+                            }
+                        }
+                        if hit {
+                            mask_refined.data[i] = 0;
+                            cleared += 1;
+                        }
+                    }
+                }
+                if cleared > 0 {
+                    info!("Mask refinement: Raw path — cleared {cleared} px sitting on balloon outlines");
+                }
+            }
+            // Grow rings and box slack that landed on art strokes/tone get
+            // cut back; components overlapping the glyph zone survive.
+            let authoritative: Vec<bool> = mask
+                .data
+                .iter()
+                .zip(added.iter())
+                .map(|(r, a)| *r > 127 || *a)
+                .collect();
+            let cleared_art = tiered_fill::art_margin_clearance(
+                &upscaled_img,
+                &mut mask_refined,
+                &glyph_zone,
+                &authoritative,
+            );
+            if cleared_art > 0 {
+                info!("Mask refinement: Raw path — cut {cleared_art} px off art strokes outside the glyph zone");
+            }
         }
 
         // Never repaint balloon strokes: clear any TextBox mask pixel sitting
@@ -658,6 +777,7 @@ impl Models {
                     &upscaled_img,
                     &mut mask_refined,
                     &near,
+                    &auth,
                 );
                 if cleared_art > 0 {
                     info!(

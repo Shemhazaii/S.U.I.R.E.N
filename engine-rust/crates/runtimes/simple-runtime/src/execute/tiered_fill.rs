@@ -636,6 +636,7 @@ pub fn art_margin_clearance(
     img: &RawImage,
     mask: &mut Mask,
     near_core: &[bool],
+    authoritative: &[bool],
 ) -> usize {
     let (w, h) = (mask.width as usize, mask.height as usize);
     let mut ink = vec![false; w * h];
@@ -655,6 +656,7 @@ pub fn art_margin_clearance(
         let mut members: Vec<usize> = Vec::new();
         let mut masked = 0usize;
         let mut touches = 0usize;
+        let mut auth_hit = false;
         while let Some(p) = stack.pop() {
             members.push(p);
             if mask.data[p] > 127 {
@@ -663,6 +665,9 @@ pub fn art_margin_clearance(
             let (px, py) = (p % w, p / w);
             if near_core[p] {
                 touches += 1;
+            }
+            if authoritative[p] {
+                auth_hit = true;
             }
             for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
                 let (nx, ny) = (px as isize + dx, py as isize + dy);
@@ -675,6 +680,12 @@ pub fn art_margin_clearance(
                     stack.push(np);
                 }
             }
+        }
+        // Anything containing an authoritative text pixel (detector-verified
+        // or OCR-refilled glyph) is lettering — small glyphs would otherwise
+        // fail the graze test purely because of their size.
+        if auth_hit {
+            continue;
         }
         // A component that only grazes the glyph zone is still art —
         // balloon-edge doodles (heart, sparkle, chevron) picked up as
