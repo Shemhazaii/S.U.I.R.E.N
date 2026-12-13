@@ -705,6 +705,7 @@ pub async fn get_batch_status(
 
 pub async fn get_batch_result(
     registry: Inject<Registry>,
+    storage: Inject<Storage>,
     Params(job_id): Params<String>,
 ) -> laravel::Result<Response> {
     let job = match registry.get(&job_id) {
@@ -731,13 +732,18 @@ pub async fn get_batch_result(
             }),
         ));
     }
-    let archive = storage_archive(&job_id);
-    if !archive.is_file() {
-        return Ok(json_response(
-            StatusCode::BAD_GATEWAY,
-            json!({ "error": "Batch result archive is missing" }),
-        ));
-    }
+    // Re-pack at download time so jobs packaged before a packaging-rule change
+    // (e.g. originals/ exclusion) never serve a stale archive.
+    let archive = match storage.package_batch(&job_id) {
+        Ok(a) => a,
+        Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
+        Err(_) => {
+            return Ok(json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": "Batch result archive is missing" }),
+            ));
+        }
+    };
     Ok(File::download(&archive)
         .name(format!("translated-{job_id}.zip"))
         .into_response())
@@ -748,6 +754,7 @@ pub async fn get_batch_result(
 /// comic readers key on. No repackaging needed.
 pub async fn get_batch_result_cbz(
     registry: Inject<Registry>,
+    storage: Inject<Storage>,
     Params(job_id): Params<String>,
 ) -> laravel::Result<Response> {
     let job = match registry.get(&job_id) {
@@ -774,13 +781,18 @@ pub async fn get_batch_result_cbz(
             }),
         ));
     }
-    let archive = storage_archive(&job_id);
-    if !archive.is_file() {
-        return Ok(json_response(
-            StatusCode::BAD_GATEWAY,
-            json!({ "error": "Batch result archive is missing" }),
-        ));
-    }
+    // Re-pack at download time so jobs packaged before a packaging-rule change
+    // (e.g. originals/ exclusion) never serve a stale archive.
+    let archive = match storage.package_batch(&job_id) {
+        Ok(a) => a,
+        Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
+        Err(_) => {
+            return Ok(json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": "Batch result archive is missing" }),
+            ));
+        }
+    };
     Ok(File::download(&archive)
         .name(format!("translated-{job_id}.cbz"))
         .content_type("application/vnd.comicbook+zip")

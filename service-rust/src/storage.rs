@@ -213,7 +213,9 @@ impl Storage {
                 let mut comps = rel.iter();
                 if let Some(top) = comps.next() {
                     let top = top.to_string_lossy();
-                    if rel.iter().count() > 1 && (top == "blocks" || top == "backgrounds") {
+                    if rel.iter().count() > 1
+                        && (top == "blocks" || top == "backgrounds" || top == "originals")
+                    {
                         continue;
                     }
                 }
