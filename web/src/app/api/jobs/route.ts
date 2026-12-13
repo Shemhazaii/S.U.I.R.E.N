@@ -55,3 +55,13 @@ export async function POST(req: NextRequest) {
   }
   return NextResponse.json({ ok: true });
 }
+
+export async function DELETE(req: NextRequest) {
+  const jobId = req.nextUrl.searchParams.get('jobId');
+  if (!jobId) {
+    return NextResponse.json({ error: 'jobId wajib ada' }, { status: 400 });
+  }
+  const jobs = await readJobs();
+  await writeJobs(jobs.filter((j) => j.jobId !== jobId));
+  return NextResponse.json({ ok: true });
+}

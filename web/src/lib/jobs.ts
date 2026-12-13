@@ -63,6 +63,32 @@ export async function fetchStatus(job: JobRecord): Promise<BatchStatus | null> {
   return res.ok ? res.json() : null;
 }
 
+// Job-level actions served by translation-service: re-run everything,
+// resume only the missing/failed pages, or delete the job + its files.
+export async function jobAction(
+  job: JobRecord,
+  action: 'retry' | 'continue' | 'delete'
+): Promise<{ ok: boolean; error?: string }> {
+  const base = job.kind === 'batch'
+    ? apiUrl(`/translations/batch/${job.jobId}`)
+    : apiUrl(`/translations/${job.jobId}`);
+  const url = action === 'delete' ? base : `${base}/${action}`;
+  try {
+    const res = await fetch(url, { method: action === 'delete' ? 'DELETE' : 'POST' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    if (!isDesktop) {
+      // browser build also keeps a local job list — keep it in sync
+      if (action === 'delete') {
+        await fetch(`/api/jobs?jobId=${encodeURIComponent(job.jobId)}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
 export const LANGS = [
   { code: 'ja', label: 'Jepang' },
   { code: 'zh', label: 'Mandarin' },

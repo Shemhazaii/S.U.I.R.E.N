@@ -11,10 +11,13 @@ import {
   FileImage,
   Languages,
   Loader2,
+  Play,
+  RotateCcw,
   Send,
   Sparkles,
   ScanText,
   Frame,
+  Trash2,
   Type,
   UploadCloud,
   XCircle,
@@ -32,7 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { fmtAge, fetchStatus, isDone, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { fmtAge, fetchStatus, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { TKey } from '@/lib/i18n';
@@ -96,6 +99,16 @@ export default function Dashboard() {
   const loadJobs = useCallback(async () => {
     setJobs(await listJobs());
   }, []);
+
+  // job-level actions: continue = resume failed/missing pages (batch),
+  // retry = re-run everything, delete = drop the job + its stored files.
+  async function actOnJob(j: JobRecord, action: 'retry' | 'continue' | 'delete') {
+    if (action === 'delete' && !window.confirm(t('jobs.deleteConfirm'))) return;
+    setError('');
+    const r = await jobAction(j, action);
+    if (!r.ok) setError(`${t('jobs.errAct')}: ${r.error}`);
+    loadJobs();
+  }
 
   useEffect(() => {
     loadJobs();
@@ -487,6 +500,38 @@ export default function Dashboard() {
                     {j.name}
                   </Link>
                   <div className="flex items-center gap-2 shrink-0">
+                    {isFinished && (
+                      <div className="flex items-center gap-0.5">
+                        {j.kind === 'batch' &&
+                          (st?.status === 'FAILED' ||
+                            (st?.status === 'COMPLETED' && (st.failedImages ?? 0) > 0)) && (
+                            <button
+                              type="button"
+                              onClick={() => actOnJob(j, 'continue')}
+                              title={t('jobs.continue')}
+                              className="p-1.5 rounded-md text-muted-foreground hover:text-emerald-500 hover:bg-accent transition-colors"
+                            >
+                              <Play className="size-4" />
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          onClick={() => actOnJob(j, 'retry')}
+                          title={t('jobs.retry')}
+                          className="p-1.5 rounded-md text-muted-foreground hover:text-amber-500 hover:bg-accent transition-colors"
+                        >
+                          <RotateCcw className="size-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => actOnJob(j, 'delete')}
+                          title={t('jobs.delete')}
+                          className="p-1.5 rounded-md text-muted-foreground hover:text-red-500 hover:bg-accent transition-colors"
+                        >
+                          <Trash2 className="size-4" />
+                        </button>
+                      </div>
+                    )}
                     <Badge variant="secondary">{j.sourceLang}→{j.targetLang}</Badge>
                     <StatusBadge status={st?.status || 'QUEUED'} />
                   </div>

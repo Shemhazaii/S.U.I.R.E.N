@@ -29,12 +29,24 @@ pub fn routes(route: &mut Router) {
             "/v1/translations/{jobId}/result",
             handlers::get_single_result,
         );
+        // job-level actions (delete / retry / continue)
+        route.delete("/v1/translations/{jobId}", handlers::delete_single);
+        route.post("/v1/translations/{jobId}/retry", handlers::retry_single);
 
         // batch (ZIP/CBZ) translation
         route
             .post("/v1/translations/batch", handlers::submit_batch)
             .middleware(LimitUploads::megabytes(500));
         route.get("/v1/translations/batch/{jobId}", handlers::get_batch_status);
+        route.delete("/v1/translations/batch/{jobId}", handlers::delete_batch);
+        route.post(
+            "/v1/translations/batch/{jobId}/retry",
+            handlers::retry_batch,
+        );
+        route.post(
+            "/v1/translations/batch/{jobId}/continue",
+            handlers::continue_batch,
+        );
         route.get(
             "/v1/translations/batch/{jobId}/result",
             handlers::get_batch_result,

@@ -151,6 +151,15 @@ impl Registry {
         self.persist();
     }
 
+    /// Remove a job from the registry (used by the delete endpoint).
+    pub fn remove(&self, job_id: &str) -> bool {
+        let removed = self.jobs.lock().unwrap().remove(job_id).is_some();
+        if removed {
+            self.persist();
+        }
+        removed
+    }
+
     pub fn get(&self, job_id: &str) -> Option<JobView> {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }

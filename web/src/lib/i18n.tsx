@@ -84,6 +84,11 @@ const STRINGS = {
     'jobs.waiting': 'menunggu status…',
     'jobs.pages': 'halaman',
     'jobs.failed': 'gagal',
+    'jobs.retry': 'Ulangi semua',
+    'jobs.continue': 'Lanjutkan',
+    'jobs.delete': 'Hapus',
+    'jobs.deleteConfirm': 'Hapus job ini beserta file aslinya dan hasilnya?',
+    'jobs.errAct': 'Aksi job gagal',
 
     'login.username': 'Username',
     'login.password': 'Password',
@@ -254,6 +259,11 @@ const STRINGS = {
     'jobs.waiting': 'waiting for status…',
     'jobs.pages': 'pages',
     'jobs.failed': 'failed',
+    'jobs.retry': 'Retry all',
+    'jobs.continue': 'Continue',
+    'jobs.delete': 'Delete',
+    'jobs.deleteConfirm': 'Delete this job with its original files and results?',
+    'jobs.errAct': 'Job action failed',
 
     'login.username': 'Username',
     'login.password': 'Password',

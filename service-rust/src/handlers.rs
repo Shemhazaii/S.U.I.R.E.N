@@ -1347,6 +1347,464 @@ pub async fn retry_page(
     }
 }
 
+// ---------------------------------------------------------------- job-level actions
+// delete / retry / continue for whole jobs (the per-page retry endpoint
+// above stays the editor's tool; these operate on the job as a unit).
+
+/// Mirrors the option fields the submit handlers put on engine commands so
+/// retry/continue reuse exactly the persisted pipeline config.
+fn apply_job_options(cmd: &mut Value, job: &JobView) {
+    if let Some(f) = &job.font_family {
+        cmd["options"] = json!({ "font_family": f });
+    }
+    if let Some(c) = &job.custom_openai {
+        cmd["custom_openai"] = c.clone();
+    }
+    cmd["proofread"] = json!(job.proofread);
+    if let Some(o) = &job.ocr {
+        cmd["ocr"] = json!(o);
+    }
+    if let Some(d) = &job.detector {
+        cmd["detector"] = json!(d);
+    }
+    if let Some(rb) = job.review_below {
+        cmd["review_below"] = json!(rb);
+    }
+    if let Some(o) = job.onomatopoeia {
+        cmd["onomatopoeia"] = json!(o);
+    }
+    if let Some(t) = job.onomatopoeia_threshold {
+        cmd["onomatopoeia_threshold"] = json!(t);
+    }
+    if let Some(s) = job.sfx_style {
+        cmd["sfx_style"] = json!(s);
+    }
+    if let Some(p) = &job.inject_prompt {
+        cmd["inject_prompt"] = json!(p);
+    }
+    if let Some(i) = &job.inpainter {
+        cmd["inpainter"] = json!(i);
+    }
+    if let Some(p) = &job.inpaint_prompt {
+        cmd["inpaint_prompt"] = json!(p);
+    }
+}
+
+fn collect_supported_images(root: &Path, out: &mut Vec<PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if name != "backgrounds" && name != "blocks" {
+                    stack.push(path);
+                }
+            } else if Storage::is_supported_image(&path) {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn terminal_job_or_error(
+    registry: &Registry,
+    job_id: &str,
+    want_kind: &str,
+) -> Result<JobView, Response> {
+    let job = match registry.get(job_id) {
+        Some(job) if job.kind == want_kind => job,
+        _ => return Err(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if !job.is_terminal() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Cannot modify a job while it is running",
+        ));
+    }
+    Ok(job)
+}
+
+pub async fn delete_batch(
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    if let Err(resp) = terminal_job_or_error(&registry, &job_id, "batch") {
+        return Ok(resp);
+    }
+    let _ = std::fs::remove_dir_all(storage.uploads(&job_id));
+    let _ = std::fs::remove_dir_all(storage.results(&job_id));
+    registry.remove(&job_id);
+    Ok(ok_json(json!({ "ok": true, "jobId": job_id })))
+}
+
+pub async fn delete_single(
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    if let Err(resp) = terminal_job_or_error(&registry, &job_id, "single") {
+        return Ok(resp);
+    }
+    let _ = std::fs::remove_dir_all(storage.uploads(&job_id));
+    let _ = std::fs::remove_dir_all(storage.results(&job_id));
+    registry.remove(&job_id);
+    Ok(ok_json(json!({ "ok": true, "jobId": job_id })))
+}
+
+pub async fn retry_batch(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    let job = match terminal_job_or_error(&registry, &job_id, "batch") {
+        Ok(job) => job,
+        Err(resp) => return Ok(resp),
+    };
+    let extracted = storage.extracted(&job_id);
+    let translated = storage.translated(&job_id);
+    let total = storage.count_images(&extracted) as i64;
+    if total == 0 {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "Original images are no longer available for this job",
+        ));
+    }
+    let (folder_path, output_folder) =
+        match (storage.engine_rel(&extracted), storage.engine_rel(&translated)) {
+            (Some(f), Some(o)) => (f, o),
+            _ => {
+                return Ok(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Storage path is not mapped to the engine files root",
+                ))
+            }
+        };
+    // Discard previous outputs; originals under uploads/ are kept.
+    let _ = std::fs::remove_dir_all(&translated);
+    let _ = std::fs::create_dir_all(&translated);
+    let _ = std::fs::remove_file(storage.archive(&job_id));
+    registry.update(&job_id, |j| {
+        j.status = "QUEUED".into();
+        j.total_images = total;
+        j.completed_images = 0;
+        j.failed_images = 0;
+        j.current_image_index = 0;
+        j.current_image_path = None;
+        j.current_stage = None;
+        j.current_step = 0;
+        j.current_total_steps = 0;
+        j.progress_detail = None;
+        j.error_message = None;
+        j.output_path = None;
+    });
+    let mut cmd = json!({
+        "type": "translate_manga_folder",
+        "job_id": job_id,
+        "folder_path": folder_path,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+        "output_folder": output_folder,
+    });
+    apply_job_options(&mut cmd, &job);
+    match suiren.send(cmd) {
+        Ok(()) => {
+            registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+        }
+        Err(e) => {
+            registry.fail(&job_id, &e);
+        }
+    }
+    let job = registry.get(&job_id).unwrap_or(job);
+    Ok(with_location(
+        StatusCode::ACCEPTED,
+        response_view(&job),
+        &job.status_url,
+    ))
+}
+
+pub async fn retry_single(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    let job = match terminal_job_or_error(&registry, &job_id, "single") {
+        Ok(job) => job,
+        Err(resp) => return Ok(resp),
+    };
+    let mut source: Option<PathBuf> = None;
+    for dir in [
+        storage.uploads(&job_id),
+        storage.results(&job_id).join("originals"),
+    ] {
+        if source.is_some() || !dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && Storage::is_supported_image(&path) {
+                    source = Some(path);
+                    break;
+                }
+            }
+        }
+        if source.is_some() {
+            break;
+        }
+    }
+    let Some(src) = source else {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "Original image is no longer available for this job",
+        ));
+    };
+    let Some(file_path) = storage.engine_rel(&src) else {
+        return Ok(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Storage path is not mapped to the engine files root",
+        ));
+    };
+    let _ = std::fs::remove_file(storage.results(&job_id).join("translated.png"));
+    registry.update(&job_id, |j| {
+        j.status = "QUEUED".into();
+        j.total_images = 1;
+        j.completed_images = 0;
+        j.failed_images = 0;
+        j.current_stage = None;
+        j.current_step = 0;
+        j.current_total_steps = 0;
+        j.progress_detail = None;
+        j.error_message = None;
+        j.output_path = None;
+    });
+    let mut cmd = json!({
+        "type": "translate_manga_image",
+        "job_id": job_id,
+        "file_path": file_path,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+        "save_step_outputs": false,
+        "persist_result": false,
+    });
+    apply_job_options(&mut cmd, &job);
+    match suiren.send(cmd) {
+        Ok(()) => {
+            registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+        }
+        Err(e) => {
+            registry.fail(&job_id, &e);
+        }
+    }
+    let job = registry.get(&job_id).unwrap_or(job);
+    Ok(with_location(
+        StatusCode::ACCEPTED,
+        response_view(&job),
+        &job.status_url,
+    ))
+}
+
+pub async fn continue_batch(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" => job,
+        _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    let resumable = job.status == "FAILED" || (job.status == "COMPLETED" && job.failed_images > 0);
+    if !resumable {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            if job.is_terminal() {
+                "Job has nothing left to continue"
+            } else {
+                "Job is already running"
+            },
+        ));
+    }
+    let extracted = storage.extracted(&job_id);
+    let translated = storage.translated(&job_id);
+    let mut src_paths = Vec::new();
+    collect_supported_images(&extracted, &mut src_paths);
+    let mut done_paths = Vec::new();
+    collect_supported_images(&translated, &mut done_paths);
+    let done_stems: std::collections::HashSet<String> = done_paths
+        .iter()
+        .map(|p| stem(&p.file_name().unwrap_or_default().to_string_lossy()))
+        .collect();
+    let total = src_paths.len() as i64;
+    if total == 0 {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "Original images are no longer available for this job",
+        ));
+    }
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut present = 0usize;
+    for p in &src_paths {
+        let page = stem(&p.file_name().unwrap_or_default().to_string_lossy());
+        if done_stems.contains(&page) {
+            present += 1;
+            continue;
+        }
+        match storage.engine_rel(p) {
+            Some(rel) => missing.push((page, rel)),
+            None => {
+                return Ok(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Storage path is not mapped to the engine files root",
+                ))
+            }
+        }
+    }
+    if missing.is_empty() {
+        match storage.package_batch(&job_id) {
+            Ok(archive) => {
+                registry.update(&job_id, |j| {
+                    j.status = "COMPLETED".into();
+                    j.total_images = total;
+                    j.completed_images = total;
+                    j.failed_images = 0;
+                    j.error_message = None;
+                    j.output_path = Some(archive.to_string_lossy().into_owned());
+                });
+            }
+            Err(e) => {
+                registry.fail(&job_id, &format!("Result packaging failed: {e}"));
+            }
+        }
+        let job = registry.get(&job_id).unwrap_or(job);
+        return Ok(ok_json(response_view(&job)));
+    }
+    // Claim the job so a second click cannot race this resume.
+    registry.update(&job_id, |j| {
+        j.status = "TRANSLATING".into();
+        j.total_images = total;
+        j.completed_images = present as i64;
+        j.failed_images = 0;
+        j.error_message = None;
+        j.output_path = None;
+        j.current_stage = Some("continuing".into());
+    });
+    let cfg = job;
+    let n_resume = missing.len();
+    let resp_job_id = job_id.clone();
+    let suiren: std::sync::Arc<Suiren> = suiren.into();
+    let storage: std::sync::Arc<Storage> = storage.into();
+    let registry: std::sync::Arc<Registry> = registry.into();
+    tokio::spawn(async move {
+        let mut done = present as i64;
+        let mut failed = 0i64;
+        for (page, file_path) in missing {
+            registry.update(&job_id, |j| {
+                j.current_image_path = Some(file_path.clone());
+                j.current_stage = Some("continuing".into());
+                j.progress_detail = Some(format!("page {page}"));
+            });
+            let rx = suiren.begin_retry(&job_id);
+            let mut cmd = json!({
+                "type": "translate_manga_image",
+                "job_id": job_id.clone(),
+                "file_path": file_path,
+                "source_lang": cfg.source_lang,
+                "target_lang": cfg.target_lang,
+                "translator": cfg.translator,
+                "save_step_outputs": false,
+                "persist_result": false,
+                "output_folder": format!("files/results/{job_id}/translated"),
+                "retry_page": page,
+            });
+            apply_job_options(&mut cmd, &cfg);
+            if suiren.send(cmd).is_err() {
+                suiren.abandon_retry(&job_id);
+                failed += 1;
+                registry.update(&job_id, |j| {
+                    j.completed_images = done;
+                    j.failed_images = failed;
+                });
+                continue;
+            }
+            match timeout(Duration::from_secs(900), rx).await {
+                Ok(Ok(result)) if result.get("error").is_none() => {
+                    done += 1;
+                }
+                Ok(Ok(result)) => {
+                    warn!(
+                        "continue: page {page} failed: {}",
+                        result.get("error").and_then(|v| v.as_str()).unwrap_or("engine retry failed")
+                    );
+                    suiren.abandon_retry(&job_id);
+                    failed += 1;
+                }
+                Ok(Err(_)) => {
+                    suiren.abandon_retry(&job_id);
+                    failed += 1;
+                }
+                Err(_) => {
+                    warn!("continue: page {page} timed out");
+                    suiren.abandon_retry(&job_id);
+                    failed += 1;
+                }
+            }
+            registry.update(&job_id, |j| {
+                j.completed_images = done;
+                j.failed_images = failed;
+            });
+        }
+        let archive = storage.package_batch(&job_id);
+        registry.update(&job_id, |j| {
+            j.completed_images = done;
+            j.failed_images = failed;
+            match archive {
+                Ok(a) => {
+                    j.status = "COMPLETED".into();
+                    j.current_stage = None;
+                    j.progress_detail = None;
+                    j.output_path = Some(a.to_string_lossy().into_owned());
+                    if failed > 0 {
+                        j.error_message = Some(format!("{failed} page(s) failed during continue"));
+                    }
+                }
+                Err(e) => {
+                    j.status = "FAILED".into();
+                    j.error_message = Some(format!("Result packaging failed: {e}"));
+                }
+            }
+        });
+    });
+    Ok(json_response(
+        StatusCode::ACCEPTED,
+        json!({ "jobId": resp_job_id, "resumedPages": n_resume }),
+    ))
+}
+
 pub async fn save_translated(
     storage: Inject<Storage>,
     registry: Inject<Registry>,

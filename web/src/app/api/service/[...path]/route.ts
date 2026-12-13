@@ -68,3 +68,10 @@ export async function PUT(
 ) {
   return proxy(req, ctx, 'PUT');
 }
+
+export async function DELETE(
+  req: NextRequest,
+  ctx: { params: Promise<{ path: string[] }> }
+) {
+  return proxy(req, ctx, 'DELETE');
+}
