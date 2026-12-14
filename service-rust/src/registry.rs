@@ -82,9 +82,12 @@ pub struct JobView {
     /// default: heuristic). Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_seg: Option<bool>,
-    /// Segmentor probability cutoff (None = engine default 0.5).
+    /// Segmentor probability cutoff (None = engine default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_seg_threshold: Option<f64>,
+    /// Also repaint mosaic/pixelation censoring (None = engine default: off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_seg_mosaic: Option<bool>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

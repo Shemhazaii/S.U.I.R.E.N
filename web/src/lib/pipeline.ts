@@ -19,7 +19,8 @@ export type Pipeline = {
   decensorUncensored: boolean; // use the uncensored fine-tune (recommended)
   decensorPrompt: string; // '' = engine default instruction
   decensorSeg: boolean; // Er0mangaSeg segmentor instead of bar heuristic
-  decensorSegThreshold: string; // '' = engine default cutoff (0.5)
+  decensorSegThreshold: string; // '' = engine default cutoff
+  decensorMosaic: boolean; // also repaint mosaic/pixelated censoring
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -39,6 +40,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorPrompt: '',
   decensorSeg: true,
   decensorSegThreshold: '',
+  decensorMosaic: false,
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

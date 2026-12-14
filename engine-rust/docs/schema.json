@@ -14,7 +14,8 @@
         "negative": null,
         "prompt": null,
         "seg_model": true,
-        "seg_threshold": 0.5,
+        "seg_mosaic": false,
+        "seg_threshold": 0.35,
         "use_uncensored": true,
         "window_context": 288
       }
@@ -160,11 +161,16 @@
           "type": "boolean",
           "default": true
         },
+        "seg_mosaic": {
+          "description": "Also repaint mosaic/pixelation censoring (`seg_mosaic` detector).\nOff by default: it fires on some uncensored screentone fields and only\ncatches fine mosaics reliably.",
+          "type": "boolean",
+          "default": false
+        },
         "seg_threshold": {
           "description": "Class-1 probability cutoff for the segmentor mask.",
           "type": "number",
           "format": "double",
-          "default": 0.5
+          "default": 0.35
         },
         "use_uncensored": {
           "description": "Load the uncensored Qwen-Image fine-tune for the job's diffusion\ncontext (needed for the model to actually redraw censored anatomy).",

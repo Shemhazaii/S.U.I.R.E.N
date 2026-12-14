@@ -299,9 +299,18 @@ export function SettingsDialog({
                         step={0.05}
                         value={pipe.decensorSegThreshold}
                         onChange={(e) => patchPipe({ decensorSegThreshold: e.target.value })}
-                        placeholder="0.5"
+                        placeholder="0.35"
                         className="w-24 rounded-md border border-input bg-transparent px-2 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
                       />
+                      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <input
+                          type="checkbox"
+                          checked={pipe.decensorMosaic}
+                          onChange={(e) => patchPipe({ decensorMosaic: e.target.checked })}
+                        />
+                        {t('settings.decensorMosaic')}
+                      </label>
+                      <p className="text-[11px] text-muted-foreground">{t('settings.decensorMosaicHint')}</p>
                     </div>
                   )}
                   <span className="text-xs text-muted-foreground">{t('settings.decensorPrompt')}</span>

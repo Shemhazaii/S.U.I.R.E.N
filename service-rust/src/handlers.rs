@@ -191,8 +191,10 @@ pub struct BatchForm {
     pub decensorPrompt: Option<String>,
     /// "1"/"on" = use the Er0mangaSeg segmentor for decensor bar detection.
     pub decensorSeg: Option<String>,
-    /// Segmentor probability cutoff (0-1); empty = engine default 0.5.
+    /// Segmentor probability cutoff (0-1); empty = engine default.
     pub decensorSegThreshold: Option<String>,
+    /// "1"/"on" = also repaint mosaic/pixelated censoring (default off).
+    pub decensorMosaic: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -226,8 +228,10 @@ pub struct SingleForm {
     pub decensorPrompt: Option<String>,
     /// "1"/"on" = use the Er0mangaSeg segmentor for decensor bar detection.
     pub decensorSeg: Option<String>,
-    /// Segmentor probability cutoff (0-1); empty = engine default 0.5.
+    /// Segmentor probability cutoff (0-1); empty = engine default.
     pub decensorSegThreshold: Option<String>,
+    /// "1"/"on" = also repaint mosaic/pixelated censoring (default off).
+    pub decensorMosaic: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -390,6 +394,7 @@ pub async fn submit_single(
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
         decensor_seg_threshold: form
             .decensorSegThreshold
             .as_ref()
@@ -434,49 +439,7 @@ pub async fn submit_single(
         "save_step_outputs": false,
         "persist_result": false,
     });
-    if let Some(f) = &job.font_family {
-        cmd["options"] = json!({ "font_family": f });
-    }
-    if let Some(c) = &job.custom_openai {
-        cmd["custom_openai"] = c.clone();
-    }
-    cmd["proofread"] = json!(job.proofread);
-    if let Some(o) = &job.ocr {
-        cmd["ocr"] = json!(o);
-    }
-    if let Some(d) = &job.detector {
-        cmd["detector"] = json!(d);
-    }
-    if let Some(rb) = job.review_below {
-        cmd["review_below"] = json!(rb);
-    }
-    if let Some(o) = job.onomatopoeia {
-        cmd["onomatopoeia"] = json!(o);
-    }
-    if let Some(t) = job.onomatopoeia_threshold {
-        cmd["onomatopoeia_threshold"] = json!(t);
-    }
-    if let Some(s) = job.sfx_style {
-        cmd["sfx_style"] = json!(s);
-    }
-    if let Some(p) = &job.inject_prompt {
-        cmd["inject_prompt"] = json!(p);
-    }
-    if let Some(i) = &job.inpainter {
-        cmd["inpainter"] = json!(i);
-    }
-    if let Some(p) = &job.inpaint_prompt {
-        cmd["inpaint_prompt"] = json!(p);
-    }
-    if let Some(d) = job.decensor {
-        cmd["decensor"] = json!(d);
-    }
-    if let Some(u) = job.decensor_uncensored {
-        cmd["decensor_uncensored"] = json!(u);
-    }
-    if let Some(p) = &job.decensor_prompt {
-        cmd["decensor_prompt"] = json!(p);
-    }
+    apply_job_options(&mut cmd, &job);
     match suiren.send(cmd) {
         Ok(()) => {
             registry.update(&job_id, |j| j.status = "SUBMITTED".into());
@@ -632,6 +595,7 @@ pub async fn submit_batch(
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
         decensor_seg_threshold: form
             .decensorSegThreshold
             .as_ref()
@@ -671,49 +635,7 @@ pub async fn submit_batch(
                 "translator": job.translator,
                 "output_folder": output_folder,
             });
-            if let Some(f) = &job.font_family {
-                cmd["options"] = json!({ "font_family": f });
-            }
-            if let Some(c) = &job.custom_openai {
-                cmd["custom_openai"] = c.clone();
-            }
-            cmd["proofread"] = json!(job.proofread);
-    if let Some(o) = &job.ocr {
-        cmd["ocr"] = json!(o);
-    }
-    if let Some(d) = &job.detector {
-        cmd["detector"] = json!(d);
-    }
-    if let Some(rb) = job.review_below {
-        cmd["review_below"] = json!(rb);
-    }
-    if let Some(o) = job.onomatopoeia {
-        cmd["onomatopoeia"] = json!(o);
-    }
-    if let Some(t) = job.onomatopoeia_threshold {
-        cmd["onomatopoeia_threshold"] = json!(t);
-    }
-    if let Some(s) = job.sfx_style {
-        cmd["sfx_style"] = json!(s);
-    }
-    if let Some(p) = &job.inject_prompt {
-        cmd["inject_prompt"] = json!(p);
-    }
-    if let Some(i) = &job.inpainter {
-        cmd["inpainter"] = json!(i);
-    }
-    if let Some(p) = &job.inpaint_prompt {
-        cmd["inpaint_prompt"] = json!(p);
-    }
-    if let Some(d) = job.decensor {
-        cmd["decensor"] = json!(d);
-    }
-    if let Some(u) = job.decensor_uncensored {
-        cmd["decensor_uncensored"] = json!(u);
-    }
-    if let Some(p) = &job.decensor_prompt {
-        cmd["decensor_prompt"] = json!(p);
-    }
+            apply_job_options(&mut cmd, &job);
             suiren.send(cmd)
         }
         _ => Err("Storage path is not mapped to the engine files root".to_string()),
@@ -1341,49 +1263,7 @@ pub async fn retry_page(
         },
         "retry_page": page,
     });
-    if let Some(f) = &job.font_family {
-        cmd["options"] = json!({ "font_family": f });
-    }
-    if let Some(c) = &job.custom_openai {
-        cmd["custom_openai"] = c.clone();
-    }
-    cmd["proofread"] = json!(job.proofread);
-    if let Some(o) = &job.ocr {
-        cmd["ocr"] = json!(o);
-    }
-    if let Some(d) = &job.detector {
-        cmd["detector"] = json!(d);
-    }
-    if let Some(rb) = job.review_below {
-        cmd["review_below"] = json!(rb);
-    }
-    if let Some(o) = job.onomatopoeia {
-        cmd["onomatopoeia"] = json!(o);
-    }
-    if let Some(t) = job.onomatopoeia_threshold {
-        cmd["onomatopoeia_threshold"] = json!(t);
-    }
-    if let Some(s) = job.sfx_style {
-        cmd["sfx_style"] = json!(s);
-    }
-    if let Some(p) = &job.inject_prompt {
-        cmd["inject_prompt"] = json!(p);
-    }
-    if let Some(i) = &job.inpainter {
-        cmd["inpainter"] = json!(i);
-    }
-    if let Some(p) = &job.inpaint_prompt {
-        cmd["inpaint_prompt"] = json!(p);
-    }
-    if let Some(d) = job.decensor {
-        cmd["decensor"] = json!(d);
-    }
-    if let Some(u) = job.decensor_uncensored {
-        cmd["decensor_uncensored"] = json!(u);
-    }
-    if let Some(p) = &job.decensor_prompt {
-        cmd["decensor_prompt"] = json!(p);
-    }
+    apply_job_options(&mut cmd, &job);
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);
         warn!("retry dispatch failed: {e}");
@@ -1481,6 +1361,9 @@ fn apply_job_options(cmd: &mut Value, job: &JobView) {
     }
     if let Some(t) = job.decensor_seg_threshold {
         cmd["decensor_seg_threshold"] = json!(t);
+    }
+    if let Some(m) = job.decensor_seg_mosaic {
+        cmd["decensor_mosaic"] = json!(m);
     }
 }
 

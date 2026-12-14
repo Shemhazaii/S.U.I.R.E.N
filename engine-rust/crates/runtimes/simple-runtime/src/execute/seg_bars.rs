@@ -52,7 +52,7 @@ const SUPPORT_FLOOR: f32 = 0.2;
 
 const DARK_LUMA: u32 = 80;
 const HALO_LUMA: u32 = 128;
-const HALO_RADIUS: usize = 2;
+const HALO_RADIUS: usize = 1;
 const MIN_CONFIDENT_PIXELS: usize = 16;
 
 const MIN_COMPONENT_AREA: u32 = 20;

@@ -31,6 +31,10 @@ pub struct DecensorSettings {
     pub seg_model: bool,
     /// Class-1 probability cutoff for the segmentor mask.
     pub seg_threshold: f64,
+    /// Also repaint mosaic/pixelation censoring (`seg_mosaic` detector).
+    /// Off by default: it fires on some uncensored screentone fields and only
+    /// catches fine mosaics reliably.
+    pub seg_mosaic: bool,
 }
 
 impl Default for DecensorSettings {
@@ -47,7 +51,10 @@ impl Default for DecensorSettings {
             // finds 0.38-0.46 of the clusters vs 0.05 for the stacked-bar
             // heuristic (still heuristic-only when the model is missing).
             seg_model: true,
-            seg_threshold: 0.5,
+            // 0.35 measured best on the 37-page set: recall 0.41 vs 0.38 at
+            // 0.5 with the same false-positive area (0.0037 vs 0.0036).
+            seg_threshold: 0.35,
+            seg_mosaic: false,
         }
     }
 }

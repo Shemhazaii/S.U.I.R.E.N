@@ -175,6 +175,7 @@ pub fn build_seg_mask(
     thr: f32,
     dilate_px: u32,
     max_regions: usize,
+    mosaic: bool,
 ) -> anyhow::Result<(Mask, usize, usize)> {
     use ndarray::Array4;
     use ort::{inputs, value::Tensor};
@@ -273,9 +274,29 @@ pub fn build_seg_mask(
     // them at all; that detector is purely geometric and runs on the page.
     let refined = seg_bars::bar_mask(&img.data, w, h, &levels, thr);
     let white = seg_white_bars::white_bar_mask(&img.data, w, h);
+    // Pixelated (mosaic) censoring is opt-in: measured on our 37-page set it
+    // reports 0.4-1.7% of some *uncensored* pages as mosaic — the mask lands on
+    // periodic textures (perspective floor planks, dithered grey tone) next to
+    // panel borders — and on synthetic controls it only catches fine mosaics
+    // (block ~8px; 12-16px blocks often missed), so it stays behind
+    // `decensor.seg_mosaic`.
+    let mosaic_mask = if mosaic {
+        crate::execute::seg_mosaic::mosaic_mask(&img.data, w, h, &crate::execute::seg_mosaic::MosaicConfig::default())
+    } else {
+        Vec::new()
+    };
     let mut sel = vec![false; w * h];
+    if mosaic {
+        log::info!(
+            "decensor: mosaic mask -> {} px of {}",
+            mosaic_mask.iter().filter(|&&v| v != 0).count(),
+            w * h
+        );
+    }
     for i in 0..(w * h) {
-        sel[i] = refined.as_ref().is_some_and(|m| m[i] != 0) || white[i] != 0;
+        sel[i] = refined.as_ref().is_some_and(|m| m[i] != 0)
+            || white[i] != 0
+            || mosaic_mask.get(i).is_some_and(|&v| v != 0);
     }
 
     // Connected components (4-neighbour BFS), keep the largest ones.
@@ -613,6 +634,7 @@ impl Models {
         let max_regions = config.max_regions;
         let seg = config.seg_model;
         let seg_thr = config.seg_threshold as f32;
+        let seg_mosaic = config.seg_mosaic;
         let seg_model_path = if seg {
             let root = std::env::var("ENGINE_ROOT")
                 .map(std::path::PathBuf::from)
@@ -640,7 +662,14 @@ impl Models {
         let (mask, bars, regions) = tokio::task::spawn_blocking(move || {
             if seg {
                 match seg_model_path {
-                    Some(path) => match build_seg_mask(&probe, &path, seg_thr, dilate, max_regions)
+                    Some(path) => match build_seg_mask(
+                        &probe,
+                        &path,
+                        seg_thr,
+                        dilate,
+                        max_regions,
+                        seg_mosaic,
+                    )
                     {
                         Ok(r) => {
                             log::info!("decensor: segmentor mask -> {} region(s)", r.2);
@@ -789,6 +818,46 @@ mod gt_quality {
         let mut found = 0usize;
         let mut fp_px = 0f64;
         let mut page_px = 0f64;
+        // Mosaic detector pass: SEG_GT_MOSAIC=1 scores the mosaic mask instead
+        // of the bar path. SEG_GT_DIR points at another folder (used for the
+        // synthetic pixelation controls in gt/mosaic/).
+        if std::env::var("SEG_GT_MOSAIC").is_ok() {
+            let dir = std::env::var("SEG_GT_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| gt_dir.join("pages"));
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                .collect();
+            files.sort();
+            let cfg = crate::execute::seg_mosaic::MosaicConfig::default();
+            for path in &files {
+                let img8 = image::open(path)
+                    .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+                    .to_rgb8();
+                let (w, h) = (img8.width() as usize, img8.height() as usize);
+                let mm = crate::execute::seg_mosaic::mosaic_mask(&img8.into_raw(), w, h, &cfg);
+                let hits = mm.iter().filter(|&&v| v != 0).count();
+                println!(
+                    "mosaic {} -> {} px ({:.5} of page)",
+                    path.file_name().unwrap().to_string_lossy(),
+                    hits,
+                    hits as f64 / (w * h) as f64
+                );
+                if std::env::var("SEG_GT_MOSAIC_DUMP").is_ok() {
+                    image::save_buffer(
+                        gt_dir.join(format!("mosaic_mask_{}.png", path.file_stem().unwrap().to_string_lossy())),
+                        &mm,
+                        w as u32,
+                        h as u32,
+                        image::ColorType::L8,
+                    )
+                    .expect("save mosaic mask");
+                }
+            }
+            return;
+        }
         for (stem, entry) in &gt {
             let png = gt_dir.join("pages").join(format!("{stem}.png"));
             let path = if png.exists() {
@@ -813,7 +882,14 @@ mod gt_quality {
             let mask = if mode == "1" {
                 super::build_bar_mask(&img, 0, 12).0
             } else {
-                let (m, _b, _r) = super::build_seg_mask(&img, &model, thr, 0, 12)
+                let (m, _b, _r) = super::build_seg_mask(
+                    &img,
+                    &model,
+                    thr,
+                    0,
+                    12,
+                    std::env::var("SEG_GT_MOSAIC_UNION").is_ok(),
+                )
                     .expect("seg mask");
                 if mode == "2" {
                     let hmask = super::build_bar_mask(&img, 0, 12).0;
