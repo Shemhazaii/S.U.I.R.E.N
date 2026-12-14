@@ -2181,8 +2181,10 @@ export default function PageEditor({
                       onClick={(e) => e.stopPropagation()}
                       placeholder="(kosong)"
                       title="edit teks langsung dari Layers"
-                      className={`w-full rounded px-0.5 bg-transparent outline-none truncate ${
-                        hidden.has(i) ? 'text-neutral-400' : ''
+                      className={`w-full rounded px-0.5 bg-transparent outline-none truncate placeholder:text-neutral-400 ${
+                        hidden.has(i)
+                          ? 'text-neutral-400 dark:text-neutral-600'
+                          : 'text-neutral-800 dark:text-neutral-100'
                       } focus:bg-white dark:focus:bg-neutral-800 focus:ring-1 focus:ring-sky-400 focus:truncate-none`}
                     />
                     {typeof b.source_text === 'string' && b.source_text.trim()
