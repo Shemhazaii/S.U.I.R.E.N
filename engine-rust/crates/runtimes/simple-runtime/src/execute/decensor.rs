@@ -12,7 +12,7 @@
 use interface_image::{Mask, RawImage};
 
 use crate::{
-    execute::ImageProcessor,
+    execute::{seg_bars, seg_white_bars, ImageProcessor},
     settings::{DecensorSettings, Inpainter},
     setup::Models,
 };
@@ -221,15 +221,15 @@ pub fn build_seg_mask(
         prob[i] = e1 / (e0 + e1);
     }
 
-    // Page-space binary mask. Sample the probability grid bilinearly at the page
-    // pixel's position INSIDE the padded square: the grid spans the whole
+    // Page-space probability map. Sample the probability grid bilinearly at the
+    // page pixel's position INSIDE the padded square: the grid spans the whole
     // SEG_SIZE canvas, so mapping page px -> canvas px -> grid cell keeps the
     // sample inside the content region (the pad never bleeds into page pixels,
     // which a nearest-cell lookup on the raw grid did).
     let (w, h) = (img.width as usize, img.height as usize);
     let gx_scale = scale * (ow as f64 / SEG_SIZE as f64);
     let gy_scale = scale * (oh as f64 / SEG_SIZE as f64);
-    let mut sel = vec![false; w * h];
+    let mut prob_page = vec![0f32; w * h];
     for y in 0..h {
         let gy = (y as f64 + 0.5) * gy_scale - 0.5;
         let y0 = gy.floor().max(0.0) as usize;
@@ -247,12 +247,35 @@ pub fn build_seg_mask(
             let p01 = prob[y0 * ow + x1];
             let p10 = prob[y1 * ow + x0];
             let p11 = prob[y1 * ow + x1];
-            let v = (p00 * (1.0 - fx) + p01 * fx) * (1.0 - fy)
+            prob_page[y * w + x] = (p00 * (1.0 - fx) + p01 * fx) * (1.0 - fy)
                 + (p10 * (1.0 - fx) + p11 * fx) * fy;
-            if v >= thr {
-                sel[y * w + x] = true;
-            }
         }
+    }
+
+    // Raw probability -> three confidence levels, then Koharu's geometry pass
+    // (`seg_bars`): morphological opening, stack grouping, completion. A blob
+    // the model is confident about still has to look like a bar (dark, of
+    // plausible thickness, stacked with neighbours) before we repaint it.
+    let support = seg_bars::support_threshold(thr);
+    let levels: Vec<u8> = prob_page
+        .iter()
+        .map(|&p| {
+            if p >= thr {
+                seg_bars::CONFIDENT
+            } else if p >= support {
+                seg_bars::SUPPORTED
+            } else {
+                0
+            }
+        })
+        .collect();
+    // Paper-white censor strokes are never dark, so the segmentor cannot see
+    // them at all; that detector is purely geometric and runs on the page.
+    let refined = seg_bars::bar_mask(&img.data, w, h, &levels, thr);
+    let white = seg_white_bars::white_bar_mask(&img.data, w, h);
+    let mut sel = vec![false; w * h];
+    for i in 0..(w * h) {
+        sel[i] = refined.as_ref().is_some_and(|m| m[i] != 0) || white[i] != 0;
     }
 
     // Connected components (4-neighbour BFS), keep the largest ones.
@@ -674,5 +697,210 @@ impl Models {
         // sd.cpp keeps residency); reloading the context costs ~2s.
         inpainter.release_weights().await;
         Ok((out, bars, regions))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline quality check of the segmentor detection path. Needs the GT asset
+// set (37 pages + page-level bar boxes) that lives outside the repo:
+//   ~/Projects/suiren/tools/er0seg/gt/{gt_pages.json,pages/}
+// Run it with (ORT_DYLIB_PATH must point at the same onnxruntime the engine
+// uses):
+//   ORT_DYLIB_PATH=engine-rust/ort-dylib/libonnxruntime.so.1.32.0 \
+//   cargo test -p simple-runtime --release gt_seg_quality -- --ignored --nocapture
+// Metric notes (see the long discussion in the manga-translation skill): the
+// GT boxes are coarse vision annotations, so a cluster counts as found when a
+// detection component has >=40% of its own area inside a box — NOT when it
+// covers the box. Absolute recall is soft; comparisons between configs are the
+// point. `fp_area_per_page` is painted pixels that fall outside every box,
+// normalised by page area (each such pixel costs a repaint and risks invented
+// anatomy).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod gt_quality {
+    use interface_image::RawImage;
+
+    /// 4-neighbour components of a 0/255 mask: (x0, y0, x1, y1, area).
+    fn components(mask: &[u8], w: usize, h: usize) -> Vec<(usize, usize, usize, usize, usize)> {
+        let mut seen = vec![false; w * h];
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        for i in 0..(w * h) {
+            if mask[i] == 0 || seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            stack.push(i);
+            let (mut x0, mut y0, mut x1, mut y1, mut area) = (usize::MAX, usize::MAX, 0, 0, 0);
+            while let Some(p) = stack.pop() {
+                let (x, y) = (p % w, p / w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                area += 1;
+                for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y)] {
+                    if nx < w && seen[nx + ny * w] == false && mask[nx + ny * w] != 0 {
+                        seen[nx + ny * w] = true;
+                        stack.push(nx + ny * w);
+                    }
+                }
+                if y > 0 && seen[p - w] == false && mask[p - w] != 0 {
+                    seen[p - w] = true;
+                    stack.push(p - w);
+                }
+                if y + 1 < h && seen[p + w] == false && mask[p + w] != 0 {
+                    seen[p + w] = true;
+                    stack.push(p + w);
+                }
+            }
+            if area >= super::SEG_MIN_AREA {
+                out.push((x0, y0, x1, y1, area));
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "needs the local GT asset set + onnxruntime dylib"]
+    fn gt_seg_quality() {
+        let home = std::env::var("HOME").expect("HOME");
+        let gt_dir = std::path::PathBuf::from(&home).join("Projects/suiren/tools/er0seg/gt");
+        let model = std::path::PathBuf::from(&home).join(
+            "Projects/translate-stack/engine-rust/files/models/er0manga/\
+             er0manga_convnext_tiny_upernet.onnx",
+        );
+        if !model.exists() || !gt_dir.exists() {
+            eprintln!("missing model or GT set; skipping");
+            return;
+        }
+        let raw = std::fs::read_to_string(gt_dir.join("gt_pages.json")).expect("gt json");
+        let gt: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<[f64; 4]>>> =
+            serde_json::from_str(&raw).expect("parse gt json");
+        let thr: f32 = std::env::var("SEG_GT_THR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5);
+
+        let mut pages = 0usize;
+        let mut cand = 0usize;
+        let mut boxes = 0usize;
+        let mut found = 0usize;
+        let mut fp_px = 0f64;
+        let mut page_px = 0f64;
+        for (stem, entry) in &gt {
+            let png = gt_dir.join("pages").join(format!("{stem}.png"));
+            let path = if png.exists() {
+                png
+            } else {
+                gt_dir.join("pages").join(format!("{stem}.webp"))
+            };
+            let img8 = image::open(&path)
+                .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+                .to_rgb8();
+            let (w, h) = (img8.width() as usize, img8.height() as usize);
+            let img = RawImage {
+                data: img8.into_raw(),
+                width: w as u16,
+                height: h as u16,
+                channels: 3,
+            };
+            // dilate 0 here: measure what the detector itself claims.
+            // SEG_GT_HEUR=1 -> heuristic only; SEG_GT_HEUR=2 -> seg OR heuristic
+            // (what "keep the heuristic as an add-on detector" would buy).
+            let mode = std::env::var("SEG_GT_HEUR").unwrap_or_default();
+            let mask = if mode == "1" {
+                super::build_bar_mask(&img, 0, 12).0
+            } else {
+                let (m, _b, _r) = super::build_seg_mask(&img, &model, thr, 0, 12)
+                    .expect("seg mask");
+                if mode == "2" {
+                    let hmask = super::build_bar_mask(&img, 0, 12).0;
+                    let mut merged = m.data;
+                    for i in 0..merged.len() {
+                        if hmask.data[i] != 0 {
+                            merged[i] = 255;
+                        }
+                    }
+                    interface_image::Mask {
+                        width: m.width,
+                        height: m.height,
+                        data: merged,
+                    }
+                } else {
+                    m
+                }
+            };
+            let boxes_pct: &[[f64; 4]] = &entry["bars"];
+            // SEG_GT_DUMP=1 writes the mask next to the pages for eyeballing.
+            if std::env::var("SEG_GT_DUMP").is_ok() {
+                image::save_buffer(
+                    &gt_dir.join(format!("mask_{stem}.png")),
+                    &mask.data,
+                    w as u32,
+                    h as u32,
+                    image::ColorType::L8,
+                )
+                .expect("dump mask");
+            }
+            let boxes_px: Vec<(f64, f64, f64, f64)> = boxes_pct
+                .iter()
+                .map(|b| {
+                    (
+                        b[0] / 100.0 * w as f64,
+                        b[1] / 100.0 * h as f64,
+                        b[2] / 100.0 * w as f64,
+                        b[3] / 100.0 * h as f64,
+                    )
+                })
+                .collect();
+            pages += 1;
+            let mut hit = vec![false; boxes_px.len()];
+            for (cx0, cy0, cx1, cy1, area) in components(&mask.data, w, h) {
+                cand += 1;
+                let mut best = 0f64;
+                let mut best_b = usize::MAX;
+                for (bi, (bx0, by0, bx1, by1)) in boxes_px.iter().enumerate() {
+                    let ox = (cx1 as f64).min(*bx1) - (cx0 as f64).max(*bx0);
+                    let oy = (cy1 as f64).min(*by1) - (cy0 as f64).max(*by0);
+                    if ox > 0.0 && oy > 0.0 && ox * oy > best {
+                        best = ox * oy;
+                        best_b = bi;
+                    }
+                }
+                if best_b != usize::MAX && best >= 0.4 * area as f64 {
+                    hit[best_b] = true;
+                }
+            }
+            for (bi, _) in boxes_px.iter().enumerate() {
+                boxes += 1;
+                if hit[bi] {
+                    found += 1;
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    if mask.data[y * w + x] == 0 {
+                        continue;
+                    }
+                    let (fx, fy) = (x as f64, y as f64);
+                    let inside = boxes_px
+                        .iter()
+                        .any(|(bx0, by0, bx1, by1)| fx >= *bx0 && fx <= *bx1 && fy >= *by0 && fy <= *by1);
+                    if !inside {
+                        fp_px += 1.0;
+                    }
+                }
+            }
+            page_px += (w * h) as f64;
+        }
+        println!(
+            "thr={thr} pages={pages} clusters={boxes} found={found} recall={:.2} \
+             cand/page={:.1} fp_area/page={:.4}",
+            found as f64 / boxes.max(1) as f64,
+            cand as f64 / pages.max(1) as f64,
+            fp_px / page_px.max(1.0),
+        );
     }
 }

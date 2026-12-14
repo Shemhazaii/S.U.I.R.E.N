@@ -4,6 +4,21 @@
   "description": "Settings for the simple runtime",
   "type": "object",
   "properties": {
+    "decensor": {
+      "description": "Pre-pipeline censor-bar removal",
+      "$ref": "#/$defs/DecensorSettings",
+      "default": {
+        "dilate_px": 6,
+        "enabled": false,
+        "max_regions": 12,
+        "negative": null,
+        "prompt": null,
+        "seg_model": true,
+        "seg_threshold": 0.5,
+        "use_uncensored": true,
+        "window_context": 288
+      }
+    },
     "detector": {
       "description": "Settings for the detector module",
       "$ref": "#/$defs/DetectorSettings",
@@ -12,6 +27,8 @@
         "options": {
           "box_threshold": 0.7,
           "detect_size": 2048,
+          "onomatopoeia": true,
+          "onomatopoeia_threshold": 0.0,
           "text_threshold": 0.5,
           "unclip_ratio": 2.3
         },
@@ -20,7 +37,10 @@
           "gamma_correct": false,
           "invert": false,
           "rotate": false
-        }
+        },
+        "review_below": 0.0,
+        "sfx_pass": false,
+        "sfx_style": false
       }
     },
     "inpainter": {
@@ -35,6 +55,7 @@
         "inpainter": "LamaAot",
         "inpainting_size": 2048,
         "mask": "RefinedMask",
+        "prompt": null,
         "tiered_cleanup": true,
         "windowed_inpaint": true
       }
@@ -73,6 +94,7 @@
       "$ref": "#/$defs/TranslatorSettings",
       "default": {
         "filter_lang": [],
+        "inject_prompt": null,
         "page_context": true,
         "post_dict": null,
         "pre_dict": null,
@@ -94,6 +116,70 @@
     }
   },
   "$defs": {
+    "DecensorSettings": {
+      "description": "Pre-pipeline censor-bar removal (decensor): heuristic detection of stacked\nsolid black bars, then a diffusion edit-model pass that redraws what they\ncover. Runs before detection so OCR/inpaint never see bar pixels.",
+      "type": "object",
+      "properties": {
+        "dilate_px": {
+          "description": "How far the repaint mask reaches past the detected bar pixels.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 6,
+          "minimum": 0
+        },
+        "enabled": {
+          "description": "Master switch; off keeps pages untouched.",
+          "type": "boolean",
+          "default": false
+        },
+        "max_regions": {
+          "description": "Cost ceiling: at most this many stacked bar regions per page are\nredrawn (largest regions win).",
+          "type": "integer",
+          "format": "uint",
+          "default": 12,
+          "minimum": 0
+        },
+        "negative": {
+          "description": "Negative instruction override; engine default when empty.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prompt": {
+          "description": "Edit instruction; the engine's decensor default is used when empty.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "seg_model": {
+          "description": "Use the Er0mangaSeg ONNX segmentor (models/er0manga/) instead of the\nstacked-bar heuristic; falls back to the heuristic when the model is\nmissing or fails.",
+          "type": "boolean",
+          "default": true
+        },
+        "seg_threshold": {
+          "description": "Class-1 probability cutoff for the segmentor mask.",
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "use_uncensored": {
+          "description": "Load the uncensored Qwen-Image fine-tune for the job's diffusion\ncontext (needed for the model to actually redraw censored anatomy).",
+          "type": "boolean",
+          "default": true
+        },
+        "window_context": {
+          "description": "Page-space context kept around each bar stack in the edit window.\nWider context lets the model continue lineart/tone instead of\nfilling white (the close-up failure mode).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 288,
+          "minimum": 0
+        }
+      }
+    },
     "DefaultOptions": {
       "type": "object",
       "properties": {
@@ -110,6 +196,17 @@
           "default": 2048,
           "minimum": 0
         },
+        "onomatopoeia": {
+          "description": "Onomatopoeia/SFX detection master switch. For class-aware detectors\n(RF-DETR: manga109 `onomatopoeia` class) this gates the class itself;\nfor pixel detectors (DBNet) it enables the lowered-threshold SFX\nretry on zero-area pages. Default on.",
+          "type": "boolean",
+          "default": true
+        },
+        "onomatopoeia_threshold": {
+          "description": "Acceptance threshold for onomatopoeia detections (0.0 = detector\nbuilt-in: RF-DETR 0.30, DBNet SFX retry box 0.40). Lower = more SFX\ncaught but more line-art false positives.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
         "text_threshold": {
           "description": "Threshold for text detection\nsmaller values = more detections + more false positives\nlarger values = fewer detections + more false negatives\nallowed range is from 0.0 to 1.0",
           "type": "number",
@@ -125,11 +222,20 @@
       }
     },
     "Detector": {
-      "type": "string",
-      "enum": [
-        "DBNet",
-        "Paddle",
-        "Ctd"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "DBNet",
+            "Paddle",
+            "Ctd"
+          ]
+        },
+        {
+          "description": "RF-DETR comic-layout model: whole-object text/onomatopoeia/bubble/\npanel detection (Apache-2.0 koharu-layout-highres ONNX).",
+          "type": "string",
+          "const": "RfDetr"
+        }
       ]
     },
     "DetectorSettings": {
@@ -146,6 +252,8 @@
           "default": {
             "box_threshold": 0.7,
             "detect_size": 2048,
+            "onomatopoeia": true,
+            "onomatopoeia_threshold": 0.0,
             "text_threshold": 0.5,
             "unclip_ratio": 2.3
           }
@@ -159,15 +267,40 @@
             "invert": false,
             "rotate": false
           }
+        },
+        "review_below": {
+          "description": "Koharu-style review gate: detected areas whose detector confidence\nsits BELOW this value are not masked/OCR'd/translated — the original\nart survives and the area is emitted as a placeholder TextBlock\n(skip_translate, empty text) so a human can handle it in the editor.\n0.0 = disabled (everything auto-lettered, legacy behavior).",
+          "type": "number",
+          "format": "float",
+          "default": 0.0
+        },
+        "sfx_pass": {
+          "description": "SFX fallback: when the primary pass finds NO text areas on a page,\nrerun the same detector at lowered thresholds to catch hand-drawn\nsound effects/onomatopoeia, keeping only dense-ink text-sized\ncandidates. Gated to zero-area pages, so normal pages pay nothing.",
+          "type": "boolean",
+          "default": true
+        },
+        "sfx_style": {
+          "description": "SFX style-match: onomatopoeia-flagged blocks get their lettering\nre-typeset in a bundled face chosen by the font-style classifier.\nfalse = they follow the global font like every other block.",
+          "type": "boolean",
+          "default": true
         }
       }
     },
     "Inpainter": {
-      "type": "string",
-      "enum": [
-        "LamaAot",
-        "LamaLarge",
-        "LamaMpe"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "LamaAot",
+            "LamaLarge",
+            "LamaMpe"
+          ]
+        },
+        {
+          "description": "Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)",
+          "type": "string",
+          "const": "QwenEdit"
+        }
       ]
     },
     "InpainterSettings": {
@@ -208,13 +341,21 @@
           "$ref": "#/$defs/Mask",
           "default": "RefinedMask"
         },
+        "prompt": {
+          "description": "Extra text instruction for prompt-capable (diffusion) inpainters;\nLaMa variants ignore it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "tiered_cleanup": {
-          "description": "Fill lettering on flat paper or smooth gradients without the inpainting\nmodel (tiered cleanup, after Koharu). Only regions whose surroundings\nare busy still go to the model; a page whose every region is easy skips\nthe model entirely.",
+          "description": "Fill lettering on flat paper or smooth gradients without the inpainting\nmodel (tiered cleanup). Only regions whose surroundings\nare busy still go to the model; a page whose every region is easy skips\nthe model entirely.",
           "type": "boolean",
           "default": true
         },
         "windowed_inpaint": {
-          "description": "Run the inpainting model in page-scale windows around the masked regions\ninstead of one whole-page resized pass (after Koharu). Windows merge when\nthey touch; if they would not be cheaper than a page pass, the page pass\nis used anyway.",
+          "description": "Run the inpainting model in page-scale windows around the masked regions\ninstead of one whole-page resized pass. Windows merge when\nthey touch; if they would not be cheaper than a page pass, the page pass\nis used anyway.",
           "type": "boolean",
           "default": true
         }
@@ -2385,10 +2526,24 @@
       }
     },
     "Method": {
-      "type": "string",
-      "enum": [
-        "FitText",
-        "FillMask"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "FitText",
+            "FillMask"
+          ]
+        },
+        {
+          "description": "No re-fit at all: the detector's mask is used as-is, grown by\n`kernel_size` pixels. For instance-segmentation detectors (RF-DETR)\nwhose mask is already glyph-shaped — `FitText`'s refit dilates by\n~30% of the text height, which makes the inpainter repaint line art\nand bubble borders around the letters. Mirrors Koharu's fixed 3px\nlettering-mask grow (koharu-pipeline detect/layers, GROW=3).",
+          "type": "string",
+          "const": "Raw"
+        },
+        {
+          "description": "Mask built ONLY from the OCR line quadrilaterals (axis-aligned fill)\ngrown by `kernel_size` px — never the detector segmentation mask and\nnever bubble-class geometry. Bubble interiors, outlines, tails and\nthe separator lines between overlapping bubbles stay untouched; the\nsingle goal is complete glyph removal inside the text boxes.",
+          "type": "string",
+          "const": "TextBox"
+        }
       ]
     },
     "OCR": {
@@ -2397,7 +2552,10 @@
         "MangaOcr",
         "Native",
         "Tesseract",
+        "Master",
         "Ctc48px",
+        "Baberu",
+        "Hayai",
         "Ocr48px"
       ]
     },
@@ -2521,26 +2679,35 @@
       ]
     },
     "Translator": {
-      "type": "string",
-      "enum": [
-        "JParaCrawlSmall",
-        "JParaCrawlBase",
-        "JParaCrawlLarge",
-        "Baidu",
-        "Caiyun",
-        "CustomOpenAi",
-        "Deepl",
-        "Google",
-        "M2M100Small",
-        "M2M100Large",
-        "MBart",
-        "MyMemory",
-        "NLLBSmallDistilled",
-        "NLLBBase",
-        "NLLBLarge",
-        "Papago",
-        "Suiren",
-        "Youdao"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "JParaCrawlSmall",
+            "JParaCrawlBase",
+            "JParaCrawlLarge",
+            "Baidu",
+            "Caiyun",
+            "CustomOpenAi",
+            "Deepl",
+            "Google",
+            "M2M100Small",
+            "M2M100Large",
+            "MBart",
+            "MyMemory",
+            "NLLBSmallDistilled",
+            "NLLBBase",
+            "NLLBLarge",
+            "Papago",
+            "Suiren",
+            "Youdao"
+          ]
+        },
+        {
+          "description": "GGUF translation model loaded in-process (llama.cpp), fitted to the\nVRAM that is free when a job's translate stage runs; see the\n`local-llama` crate and `LOCAL_LLAMA_*` env vars.",
+          "type": "string",
+          "const": "LocalLlama"
+        }
       ]
     },
     "TranslatorSettings": {
@@ -2552,6 +2719,14 @@
           "items": {
             "$ref": "#/$defs/LanguageWrapper"
           }
+        },
+        "inject_prompt": {
+          "description": "Extra user instructions injected into the translator system prompt\n(upload-form \"inject prompt\"). Only prompt-capable backends consume it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "page_context": {
           "description": "Feed the translator the source+translation pairs of the pages\nprocessed earlier in this job, so terms and names stay consistent.\nIdea borrowed from koharu-rs/koharu (Apache-2.0): each page reads\nthe ones before it. Only prompt-capable translators consume it\n(CustomOpenAi); local ONNX translators ignore it.",
@@ -2571,7 +2746,7 @@
           ]
         },
         "proofread": {
-          "description": "Optional post-translation pass: the LLM re-reads each (source,\ntranslation) pair against the page text and fixes OCR slips and\nmistranslations. Off by default — it costs one extra LLM call per\nbatch and only the prompt-capable backend (CustomOpenAi) runs it.",
+          "description": "Optional post-translation pass: the LLM re-reads each (source,\ntranslation) pair against the page text and fixes OCR slips and\nmistranslations. Off by default — it costs one extra LLM call per\nbatch. Runs on the same backend the page translated with:\nCustomOpenAi (its endpoint) or LocalLlama (the in-process model).",
           "type": "boolean",
           "default": false
         },

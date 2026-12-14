@@ -59,6 +59,7 @@ manga-ocr.workspace = true
 image.workspace = true
 textline-merge.workspace = true
 imageproc.workspace = true
+rayon.workspace = true
 ab_glyph.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time", "fs"] }
 env_logger.workspace = true

@@ -37,7 +37,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensor: false,
   decensorUncensored: true,
   decensorPrompt: '',
-  decensorSeg: false,
+  decensorSeg: true,
   decensorSegThreshold: '',
 };
 

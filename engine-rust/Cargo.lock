@@ -7196,6 +7196,7 @@ dependencies = [
  "parking_lot",
  "png 0.12.2",
  "qwen_edit",
+ "rayon",
  "regex",
  "reqwest",
  "rfd",

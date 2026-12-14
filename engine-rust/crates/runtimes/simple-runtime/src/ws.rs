@@ -1064,7 +1064,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "max_regions": cmd.get("decensor_max_regions").and_then(|v| v.as_u64()).unwrap_or(12),
             "dilate_px": cmd.get("decensor_dilate").and_then(|v| v.as_u64()).unwrap_or(6),
             "window_context": cmd.get("decensor_context").and_then(|v| v.as_u64()).unwrap_or(288),
-            "seg_model": cmd.get("decensor_seg").and_then(|v| v.as_bool()).unwrap_or(false),
+            "seg_model": cmd.get("decensor_seg").and_then(|v| v.as_bool()).unwrap_or_else(|| crate::settings::DecensorSettings::default().seg_model),
             "seg_threshold": cmd.get("decensor_seg_threshold").and_then(|v| v.as_f64()).unwrap_or(0.5)
         },
         "translator": {

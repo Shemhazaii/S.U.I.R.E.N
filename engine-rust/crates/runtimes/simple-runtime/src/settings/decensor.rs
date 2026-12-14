@@ -43,7 +43,10 @@ impl Default for DecensorSettings {
             max_regions: 12,
             dilate_px: 6,
             window_context: 288,
-            seg_model: false,
+            // Segmentor on by default: on a 37-page / 37-bar-cluster set it
+            // finds 0.38-0.46 of the clusters vs 0.05 for the stacked-bar
+            // heuristic (still heuristic-only when the model is missing).
+            seg_model: true,
             seg_threshold: 0.5,
         }
     }

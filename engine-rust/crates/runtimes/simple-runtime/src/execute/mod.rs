@@ -5,6 +5,8 @@ mod dict;
 mod inpainter;
 mod mask_refinement;
 mod ocr;
+mod seg_bars;
+mod seg_white_bars;
 mod sfx_style;
 pub(crate) mod textline_merge;
 mod tiered_fill;
