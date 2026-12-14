@@ -931,7 +931,7 @@ impl Models {
             .clone()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_DECENSOR_WHITE_PROMPT.to_owned());
-        let inpainter = self.get_inpainter(Inpainter::QwenEdit);
+        let inpainter = self.get_inpainter(config.backend);
         let out = if dark_any && light_any {
             log::info!(
                 "decensor: {dark_groups} ink + {light_groups} paper-white group(s), two edit passes"

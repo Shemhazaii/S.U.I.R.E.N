@@ -8,6 +8,7 @@
       "description": "Pre-pipeline censor-bar removal",
       "$ref": "#/$defs/DecensorSettings",
       "default": {
+        "backend": "QwenEdit",
         "bar_group_px": 32,
         "dilate_px": 6,
         "enabled": false,
@@ -123,6 +124,11 @@
       "description": "Pre-pipeline censor-bar removal (decensor): heuristic detection of stacked\nsolid black bars, then a diffusion edit-model pass that redraws what they\ncover. Runs before detection so OCR/inpaint never see bar pixels.",
       "type": "object",
       "properties": {
+        "backend": {
+          "description": "Which diffusion model redraws the bars. `QwenEdit` is the Qwen-Image\nedit pass; `Flux2Klein` runs FLUX.2-klein-9B with the bar-removal LoRA\nat 8 full-strength steps (Urakatsu's recipe), which is what actually\nclears paper-white strokes. Only one sd.cpp context can be resident at\na time, so the stage hands VRAM back when it finishes and the lettering\ninpainter loads its own model afterwards.",
+          "$ref": "#/$defs/Inpainter",
+          "default": "QwenEdit"
+        },
         "bar_group_px": {
           "description": "Gap (page px) under which separate bars are sent to the model as ONE\ncrop. 0 sends every bar as its own window (more calls, and the model\nnever sees the whole stack it has to continue).",
           "type": "integer",
@@ -323,6 +329,11 @@
           "description": "Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)",
           "type": "string",
           "const": "QwenEdit"
+        },
+        {
+          "description": "FLUX.2-klein-9B censor-bar decensor via sd.cpp (bar LoRA, 8 steps)",
+          "type": "string",
+          "const": "Flux2Klein"
         }
       ]
     },

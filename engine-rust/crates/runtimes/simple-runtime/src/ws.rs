@@ -1059,6 +1059,16 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "decensor": {
             "enabled": cmd.get("decensor").and_then(|v| v.as_bool()).unwrap_or(false),
+            "backend": match cmd.get("decensor_backend").and_then(|v| v.as_str()) {
+                // the model that redraws bars; only one sd.cpp context is
+                // resident at a time, so this one hands VRAM back when done
+                Some("flux2_klein") | Some("Flux2Klein") => "Flux2Klein",
+                Some("qwen_edit") | Some("QwenEdit") => "QwenEdit",
+                _ => match dfl.backend {
+                    crate::settings::Inpainter::Flux2Klein => "Flux2Klein",
+                    _ => "QwenEdit",
+                },
+            },
             "use_uncensored": cmd.get("decensor_uncensored").and_then(|v| v.as_bool()).unwrap_or_else(|| dfl.use_uncensored),
             "prompt": cmd.get("decensor_prompt").and_then(|v| v.as_str()),
             "white_prompt": cmd.get("decensor_white_prompt").and_then(|v| v.as_str()),

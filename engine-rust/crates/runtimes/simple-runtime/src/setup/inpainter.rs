@@ -32,6 +32,9 @@ impl Inpainters {
                 Inpainter::QwenEdit => {
                     Box::new(qwen_edit::QwenEditInpainter::new()) as InpainterType
                 }
+                Inpainter::Flux2Klein => {
+                    Box::new(flux2_klein::Flux2KleinInpainter::new()) as InpainterType
+                }
             };
             items.insert(key, inpainter);
         }

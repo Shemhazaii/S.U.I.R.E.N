@@ -5,7 +5,7 @@ use std::{ffi::CString, path::Path, ptr::NonNull};
 use image::RgbImage;
 use koharu_diffusion_sys as sys;
 
-use crate::{OptionError, SampleMethod, StatusError, VaeFormat};
+use crate::{Lora, OptionError, SampleMethod, StatusError, VaeFormat};
 
 /// An option object. sd.cpp copies what it's set to and retains the images,
 /// so nothing set has to outlive the call.
@@ -72,6 +72,31 @@ impl Options {
                 let image = Tensor::new(image).ok_or(OptionError::Image)?;
                 unsafe { sys::sd_opt_set_tensor(options, name.as_ptr(), image.0.as_ptr().cast_const()) }
             }
+            Value::Loras(loras) => {
+                // sd.cpp reads the paths during the call, so the CStrings are
+                // kept alive until it returns.
+                let paths = loras
+                    .iter()
+                    .map(|lora| {
+                        lora.path
+                            .to_str()
+                            .ok_or_else(|| OptionError::PathToStr(lora.path.clone()))
+                            .and_then(text)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let loras = loras
+                    .iter()
+                    .zip(&paths)
+                    .map(|(lora, path)| sys::sd_lora_t {
+                        is_high_noise: lora.is_high_noise,
+                        multiplier: lora.multiplier,
+                        path: path.as_ptr(),
+                    })
+                    .collect::<Vec<_>>();
+                unsafe {
+                    sys::sd_opt_set_loras(options, name.as_ptr(), loras.as_ptr(), loras.len())
+                }
+            }
         };
         match status {
             sys::SD_STATUS_OK => Ok(()),
@@ -97,6 +122,7 @@ pub(crate) enum Value<'a> {
     Path(&'a Path),
     Images(&'a [RgbImage]),
     Image(&'a RgbImage),
+    Loras(&'a [Lora]),
 }
 
 impl<'a, T: Into<Value<'a>>> From<Option<T>> for Value<'a> {
@@ -164,6 +190,16 @@ impl<'a> From<&'a [RgbImage]> for Value<'a> {
 impl<'a> From<&'a RgbImage> for Value<'a> {
     fn from(image: &'a RgbImage) -> Self {
         Self::Image(image)
+    }
+}
+
+/// No LoRAs leaves the option unset.
+impl<'a> From<&'a [Lora]> for Value<'a> {
+    fn from(loras: &'a [Lora]) -> Self {
+        match loras.is_empty() {
+            true => Self::Unset,
+            false => Self::Loras(loras),
+        }
     }
 }
 

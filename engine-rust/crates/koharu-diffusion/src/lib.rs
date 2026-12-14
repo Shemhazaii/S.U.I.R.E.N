@@ -9,7 +9,7 @@ use std::{ffi::CStr, path::PathBuf};
 use koharu_diffusion_sys as sys;
 
 pub use context::{Canceller, Context, Library, Turn};
-pub use params::{ContextParams, ImageParams, SampleMethod, VaeFormat};
+pub use params::{ContextParams, ImageParams, Lora, SampleMethod, VaeFormat};
 
 /// A status stable-diffusion.cpp failed a call with, and the reason it gave.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]

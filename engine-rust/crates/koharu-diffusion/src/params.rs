@@ -13,6 +13,19 @@ pub enum SampleMethod {
     Euler,
 }
 
+/// A LoRA to apply to the weights for one generation. sd.cpp keeps the base
+/// weights shared, so the LoRA costs a per-request patch rather than a second
+/// copy of the model.
+#[derive(Clone, Debug)]
+pub struct Lora {
+    pub path: PathBuf,
+    /// 1.0 applies it at full strength, which is how Urakatsu runs its
+    /// bar-removal LoRA.
+    pub multiplier: f32,
+    /// Only the two-stage Mochi-style models take a high-noise LoRA.
+    pub is_high_noise: bool,
+}
+
 /// A model's files and Koharu's settings for it, set one by one as
 /// `OpenOptions` is. Whatever is left unset keeps sd.cpp's own default.
 #[derive(Clone, Debug)]
@@ -111,6 +124,7 @@ pub struct ImageParams {
     pub(crate) sample_method: Option<SampleMethod>,
     pub(crate) steps: Option<u32>,
     pub(crate) sigmas: Vec<f32>,
+    pub(crate) loras: Vec<Lora>,
     pub(crate) vae_tile: Option<u32>,
     pub(crate) seed: Option<i64>,
     pub(crate) count: Option<u32>,
@@ -132,6 +146,7 @@ impl ImageParams {
             sample_method: None,
             steps: None,
             sigmas: Vec::new(),
+            loras: Vec::new(),
             vae_tile: None,
             seed: None,
             count: None,
@@ -199,6 +214,12 @@ impl ImageParams {
     /// scheduler's own.
     pub fn sigmas(mut self, sigmas: &[f32]) -> Self {
         self.sigmas = sigmas.to_vec();
+        self
+    }
+
+    /// Patch the weights with a LoRA for this generation (sd.cpp's `loras`).
+    pub fn lora(mut self, lora: Lora) -> Self {
+        self.loras.push(lora);
         self
     }
 

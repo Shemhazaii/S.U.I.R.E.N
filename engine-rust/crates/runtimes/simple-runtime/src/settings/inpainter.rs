@@ -12,6 +12,8 @@ pub enum Inpainter {
     LamaMpe,
     /// Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)
     QwenEdit,
+    /// FLUX.2-klein-9B censor-bar decensor via sd.cpp (bar LoRA, 8 steps)
+    Flux2Klein,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
