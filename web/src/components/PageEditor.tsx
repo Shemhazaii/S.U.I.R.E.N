@@ -233,10 +233,12 @@ export default function PageEditor({
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
   // canvas tools: brush re-inpaint, marquee box, original toggle, undo
-  const [mode, setMode] = useState<'edit' | 'brush' | 'marquee' | 'ocr'>('edit');
+  const [mode, setMode] = useState<'edit' | 'brush' | 'fill' | 'marquee' | 'ocr'>('edit');
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
   const [brushDirty, setBrushDirty] = useState(false);
+  // rectangle selections painted for the generative-fill tool
+  const [fillBlocks, setFillBlocks] = useState(0);
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
@@ -685,6 +687,24 @@ export default function PageEditor({
     }
     dragPt.current = null;
     setBrushDirty(false);
+    setFillBlocks(0);
+  }
+
+  // paint one rectangle on the visible layer AND the export mask (fill mode)
+  function fillMaskRect(x: number, y: number, w: number, h: number) {
+    for (const [cv, style, alpha] of [
+      [brushCanvasRef.current, '#a855f7', 0.35],
+      [maskCanvasRef.current, '#ffffff', 1],
+    ] as [HTMLCanvasElement | null, string, number][]) {
+      if (!cv) continue;
+      const ctx = cv.getContext('2d');
+      if (!ctx) continue;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = style;
+      ctx.fillRect(x, y, w, h);
+    }
+    setBrushDirty(true);
+    setFillBlocks((n) => n + 1);
   }
 
   async function applyBrush() {
@@ -699,7 +719,9 @@ export default function PageEditor({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           mask: data,
-          model: fillModel,
+          // brush strokes stay the cheap LaMa patch; rectangle selections in
+          // fill mode go to the generative model picked in the panel
+          model: mode === 'fill' ? fillModel : 'lama',
           ...(fillPrompt.trim() ? { prompt: fillPrompt.trim() } : {}),
         }),
       });
@@ -728,6 +750,10 @@ export default function PageEditor({
     if (bw < 20 || bh < 15) return;
     if (mode === 'ocr') {
       void runOcrRegion(bx, by, bw, bh);
+      return;
+    }
+    if (mode === 'fill') {
+      fillMaskRect(bx, by, bw, bh);
       return;
     }
     pushUndo();
@@ -1397,13 +1423,13 @@ export default function PageEditor({
                 dragPt.current = pt;
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
-                else if (mode === 'marquee' || mode === 'ocr') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+                else if (mode === 'marquee' || mode === 'ocr' || mode === 'fill') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
               }}
               onPointerMove={(e) => {
                 if (!dragPt.current) return;
                 const pt = overlayPos(e);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
-                else if (mode === 'marquee' || mode === 'ocr') {
+                else if (mode === 'marquee' || mode === 'ocr' || mode === 'fill') {
                   const s = dragPt.current;
                   setMarqueeRect({
                     x: Math.min(s.x, pt.x), y: Math.min(s.y, pt.y),
@@ -1416,6 +1442,7 @@ export default function PageEditor({
                 if (mode === 'brush') dragPt.current = null;
                 else if (mode === 'marquee') finishMarquee(pt.x, pt.y);
                 else if (mode === 'ocr') finishMarquee(pt.x, pt.y);
+                else if (mode === 'fill') finishMarquee(pt.x, pt.y);
               }}
             />
           )}
@@ -1427,7 +1454,7 @@ export default function PageEditor({
           />
           {marqueeRect && scale > 0 && (
             <div
-              className={`absolute border-2 border-dashed pointer-events-none ${mode === 'ocr' ? 'border-emerald-400 bg-emerald-400/20' : 'border-sky-500 bg-sky-400/20'}`}
+              className={`absolute border-2 border-dashed pointer-events-none ${mode === 'ocr' ? 'border-emerald-400 bg-emerald-400/20' : mode === 'fill' ? 'border-violet-400 bg-violet-400/20' : 'border-sky-500 bg-sky-400/20'}`}
               style={{
                 left: marqueeRect.x * scale, top: marqueeRect.y * scale,
                 width: marqueeRect.w * scale, height: marqueeRect.h * scale,
@@ -1567,9 +1594,17 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="lukis area yang mau di-repaint model inpaint (B)"
+            title="lukis coretan untuk tambal cepat (LaMa)"
           >
             <Paintbrush className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'fill' ? 'edit' : 'fill'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'fill' ? 'bg-violet-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="generative fill: tarik kotak pada area yang mau digambar ulang model"
+          >
+            <Wand2 className="size-4" />
           </button>
           <button
             type="button"
@@ -1612,7 +1647,7 @@ export default function PageEditor({
           >
             <Eye className="size-4" />
           </button>
-          {mode === 'brush' && (
+          {(mode === 'brush' || mode === 'fill') && (
             <>
               <div className="h-px bg-neutral-700 my-0.5" />
               <button
@@ -1620,7 +1655,7 @@ export default function PageEditor({
                 onClick={applyBrush}
                 disabled={!brushDirty || busy}
                 className="w-8 h-8 rounded-md flex items-center justify-center bg-emerald-600 text-white disabled:opacity-30"
-                title="terapkan inpaint pada coretan"
+                title="terapkan inpaint (LaMa untuk coretan, model generatif untuk kotak)"
               >
                 {busy ? '…' : <Check className="size-4" />}
               </button>
@@ -1629,24 +1664,30 @@ export default function PageEditor({
                 onClick={clearBrush}
                 disabled={!brushDirty}
                 className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
-                title="bersihkan coretan"
+                title="bersihkan coretan/kotak"
               >
                 <X className="size-4" />
               </button>
             </>
           )}
         </div>
-        {mode === 'brush' && (
-          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 flex flex-col gap-1.5 w-64 shadow">
+        {mode === 'fill' && (
+          <div className="absolute left-14 bottom-3 z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3">
+            <div className="flex items-baseline justify-between">
+              <span className="font-semibold text-[12px]">Generative fill</span>
+              <span className={fillBlocks ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
+                {fillBlocks} blok dipilih
+              </span>
+            </div>
             <span className="text-neutral-500">
-              lukis coreng pada area yang mau diisi ulang, lalu tombol centang hijau
+              Tarik kotak pada area yang mau digambar ulang. Boleh beberapa kotak sekaligus.
             </span>
-            <label className="flex items-center gap-2">
-              <span className="w-14 shrink-0 text-neutral-500">Model</span>
+            <label className="flex flex-col gap-1">
+              <span className="text-neutral-500">Model</span>
               <select
                 value={fillModel}
                 onChange={(e) => setFillModel(e.target.value)}
-                className="flex-1 border rounded px-1 py-0.5 bg-white text-[11px]"
+                className="border rounded px-1.5 py-1 bg-white text-[11px]"
               >
                 <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
                 <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
@@ -1654,13 +1695,39 @@ export default function PageEditor({
                 <option value="lama">LaMa (cepat)</option>
               </select>
             </label>
-            <textarea
-              value={fillPrompt}
-              onChange={(e) => setFillPrompt(e.target.value)}
-              rows={2}
-              placeholder="Prompt (kosong = default: hapus sensor)"
-              className="border rounded px-1.5 py-1 bg-white text-[11px] resize-none"
-            />
+            <label className="flex flex-col gap-1">
+              <span className="text-neutral-500">Prompt (opsional)</span>
+              <textarea
+                value={fillPrompt}
+                onChange={(e) => setFillPrompt(e.target.value)}
+                rows={2}
+                placeholder="kosong = default: hapus sensor, isi background"
+                className="border rounded px-1.5 py-1 bg-white text-[11px] resize-none"
+              />
+            </label>
+            <div className="flex gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={applyBrush}
+                disabled={!brushDirty || busy}
+                className="flex-1 rounded-md bg-emerald-600 text-white px-2 py-1.5 font-medium disabled:opacity-30"
+              >
+                {busy ? 'Memproses…' : 'Terapkan fill'}
+              </button>
+              <button
+                type="button"
+                onClick={clearBrush}
+                disabled={!brushDirty}
+                className="rounded-md border px-2 py-1.5 disabled:opacity-30"
+              >
+                Bersihkan
+              </button>
+            </div>
+          </div>
+        )}
+        {mode === 'brush' && (
+          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500">
+            Lukis coreng pada area yang mau ditambal cepat (LaMa), lalu tombol centang hijau di strip kiri.
           </div>
         )}
         </div>
