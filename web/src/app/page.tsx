@@ -227,6 +227,10 @@ export default function Dashboard() {
     if (pipe.decensorSeg && pipe.decensorSegThreshold.trim())
       form.append('decensorSegThreshold', pipe.decensorSegThreshold.trim());
     if (pipe.decensorSeg && pipe.decensorMosaic) form.append('decensorMosaic', '1');
+    if (pipe.decensorWhitePrompt.trim())
+      form.append('decensorWhitePrompt', pipe.decensorWhitePrompt.trim());
+    if (pipe.decensorBarGroup.trim())
+      form.append('decensorBarGroup', pipe.decensorBarGroup.trim());
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);

@@ -1061,10 +1061,12 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "enabled": cmd.get("decensor").and_then(|v| v.as_bool()).unwrap_or(false),
             "use_uncensored": cmd.get("decensor_uncensored").and_then(|v| v.as_bool()).unwrap_or_else(|| dfl.use_uncensored),
             "prompt": cmd.get("decensor_prompt").and_then(|v| v.as_str()),
+            "white_prompt": cmd.get("decensor_white_prompt").and_then(|v| v.as_str()),
             "negative": cmd.get("decensor_negative").and_then(|v| v.as_str()),
             "max_regions": cmd.get("decensor_max_regions").and_then(|v| v.as_u64()).unwrap_or(dfl.max_regions as u64),
             "dilate_px": cmd.get("decensor_dilate").and_then(|v| v.as_u64()).unwrap_or(dfl.dilate_px as u64),
             "window_context": cmd.get("decensor_context").and_then(|v| v.as_u64()).unwrap_or(dfl.window_context as u64),
+            "bar_group_px": cmd.get("decensor_bar_group").and_then(|v| v.as_u64()).unwrap_or(dfl.bar_group_px as u64),
             "seg_model": cmd.get("decensor_seg").and_then(|v| v.as_bool()).unwrap_or(dfl.seg_model),
             "seg_threshold": cmd.get("decensor_seg_threshold").and_then(|v| v.as_f64()).unwrap_or(dfl.seg_threshold),
             "seg_mosaic": cmd.get("decensor_mosaic").and_then(|v| v.as_bool()).unwrap_or(dfl.seg_mosaic)

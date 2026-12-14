@@ -620,6 +620,200 @@ pub fn build_bar_mask(img: &RawImage, dilate_px: u32, max_regions: usize) -> (Ma
     )
 }
 
+/// Built-in paper-white censor instruction, used when the detector finds
+/// white strokes and the request left `white_prompt` empty. Mirrors the
+/// dark-bar prompt but names the marks the dark-bar prompt cannot describe.
+pub const DEFAULT_DECENSOR_WHITE_PROMPT: &str =
+    "Remove the white censor strokes painted over the body and draw what they hide, continuing the surrounding manga lineart, screentone and shading seamlessly. Monochrome black and white manga style.";
+
+/// Luma at/above which a bar group counts as PAPER-WHITE censoring rather than
+/// ink. The white-stroke detector marks near-paper values, so the cut sits near
+/// paper (255) rather than mid-grey: a grey or dark bar keeps the dark-bar
+/// wording even when its median is above 128.
+const PAPER_LUMA: u32 = 170;
+
+/// BT.601 luma of one page pixel (same colour model the bar detectors use).
+fn page_luma(img: &RawImage, i: usize) -> u32 {
+    let r = img.data[i * 3] as u32;
+    let g = img.data[i * 3 + 1] as u32;
+    let b = img.data[i * 3 + 2] as u32;
+    (r * 299 + g * 587 + b * 114) / 1000
+}
+
+/// Split a repaint mask into INK-BLACK groups and PAPER-WHITE groups by how
+/// bright each group is, where a group is a set of mask components separated
+/// by less than `group_px` — the same gap tolerance the edit windows use, so
+/// one group is one crop. The class decision reads the mask CORE (shrunk by
+/// `erode_px`, the dilation the detector added for safety) so the page pixels
+/// ringing a thin dark bar cannot make that bar look white; a group with no
+/// core left falls back to all of its mask pixels.
+/// Urakatsu's decensor stage picks its prompt per group; running one edit pass
+/// per class keeps that behaviour on pages that have both bars and strokes.
+/// Returns (dark_mask, light_mask, dark_groups, light_groups).
+fn split_mask_by_luma(
+    img: &RawImage,
+    mask: &Mask,
+    group_px: u32,
+    erode_px: u32,
+) -> (Mask, Mask, usize, usize) {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let n = w * h;
+    let on = |i: usize| mask.data[i] > 127;
+    // Grow the mask by group_px/2 px, then label the grown set.
+    let r = (group_px / 2).min(32);
+    let mut grown = vec![false; n];
+    let mut frontier: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if on(i) {
+            grown[i] = true;
+            frontier.push(i);
+        }
+    }
+    for _ in 0..r {
+        let mut next: Vec<usize> = Vec::new();
+        for &p in &frontier {
+            let px = (p % w) as isize;
+            let py = (p / w) as isize;
+            for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let nx = px + dx;
+                let ny = py + dy;
+                if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                    continue;
+                }
+                let ni = ny as usize * w + nx as usize;
+                if !grown[ni] {
+                    grown[ni] = true;
+                    next.push(ni);
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    let mut lab = vec![-1i32; n];
+    let mut groups = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    for si in 0..n {
+        if !grown[si] || lab[si] >= 0 {
+            continue;
+        }
+        let id = groups as i32;
+        groups += 1;
+        lab[si] = id;
+        stack.push(si);
+        while let Some(p) = stack.pop() {
+            let px = (p % w) as isize;
+            let py = (p / w) as isize;
+            for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let nx = px + dx;
+                let ny = py + dy;
+                if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                    continue;
+                }
+                let ni = ny as usize * w + nx as usize;
+                if lab[ni] < 0 && grown[ni] {
+                    lab[ni] = id;
+                    stack.push(ni);
+                }
+            }
+        }
+    }
+    // Distance (4-connected) to the nearest non-mask pixel: pixels farther in
+    // than the detector's dilation are the censoring itself, not its safety
+    // ring. Computed by BFS outward from every page pixel.
+    let mut dist = vec![u32::MAX; n];
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for i in 0..n {
+        if !on(i) {
+            dist[i] = 0;
+            queue.push_back(i);
+        }
+    }
+    while let Some(p) = queue.pop_front() {
+        let px = (p % w) as isize;
+        let py = (p / w) as isize;
+        for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+            let nx = px + dx;
+            let ny = py + dy;
+            if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                continue;
+            }
+            let ni = ny as usize * w + nx as usize;
+            if dist[ni] == u32::MAX {
+                dist[ni] = dist[p] + 1;
+                queue.push_back(ni);
+            }
+        }
+    }
+    // Class each group from its CORE luma (whole mask when no core survived).
+    let mut vals: Vec<Vec<u32>> = vec![Vec::new(); groups];
+    let mut ring: Vec<Vec<u32>> = vec![Vec::new(); groups];
+    for i in 0..n {
+        if !on(i) || lab[i] < 0 {
+            continue;
+        }
+        let g = lab[i] as usize;
+        if dist[i] > erode_px {
+            vals[g].push(page_luma(img, i));
+        } else {
+            ring[g].push(page_luma(img, i));
+        }
+    }
+    let mut white_group: Vec<bool> = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let v = if vals[g].is_empty() {
+            &mut ring[g]
+        } else {
+            &mut vals[g]
+        };
+        if v.is_empty() {
+            white_group.push(false);
+            continue;
+        }
+        v.sort_unstable();
+        white_group.push(v[v.len() / 2] >= PAPER_LUMA);
+    }
+    let mut dark = vec![0u8; n];
+    let mut light = vec![0u8; n];
+    let mut dark_groups = 0usize;
+    let mut light_groups = 0usize;
+    for g in 0..groups {
+        if white_group[g] {
+            light_groups += 1;
+        } else {
+            dark_groups += 1;
+        }
+    }
+    for i in 0..n {
+        if !on(i) || lab[i] < 0 {
+            continue;
+        }
+        if white_group[lab[i] as usize] {
+            light[i] = 255;
+        } else {
+            dark[i] = 255;
+        }
+    }
+    let size = (mask.width, mask.height);
+    (
+        Mask {
+            width: size.0,
+            height: size.1,
+            data: dark,
+        },
+        Mask {
+            width: size.0,
+            height: size.1,
+            data: light,
+        },
+        dark_groups,
+        light_groups,
+    )
+}
+
 impl Models {
     /// Detect censor bars and redraw them with the diffusion edit model.
     /// Returns (page, bars, regions); regions == 0 leaves the page untouched.
@@ -696,7 +890,11 @@ impl Models {
             return Ok((img.clone(), bars, 0));
         }
         log::info!("decensor: {bars} bar(s) in {regions} stacked region(s); redrawing");
-        let opts = interface_inpainter::InpainterOptions {
+        // Bar STACKS go to the model as one crop each: a lone bar gives the
+        // editor nothing to continue the body from, and every bar costs its
+        // own generation (why decensor was slow on bar-heavy pages).
+        let group_px = config.bar_group_px.max(1);
+        let base = interface_inpainter::InpainterOptions {
             inpainting_size: 1024,
             color: [255, 255, 255],
             prompt: Some(
@@ -719,9 +917,37 @@ impl Models {
                 None
             },
             context: Some(config.window_context),
+            group_px: Some(group_px),
         };
+        // Black bars and white strokes need different instructions and the
+        // model takes one per call: classify each bar group by how
+        // paper-bright its core is, then run one pass per class on the page.
+        let (dark_mask, light_mask, dark_groups, light_groups) =
+            split_mask_by_luma(img, &mask, group_px, config.dilate_px);
+        let dark_any = dark_mask.data.iter().any(|&v| v > 127);
+        let light_any = light_mask.data.iter().any(|&v| v > 127);
+        let white_prompt = config
+            .white_prompt
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_DECENSOR_WHITE_PROMPT.to_owned());
         let inpainter = self.get_inpainter(Inpainter::QwenEdit);
-        let out = inpainter.inpaint(img, mask, opts, ip).await?;
+        let out = if dark_any && light_any {
+            log::info!(
+                "decensor: {dark_groups} ink + {light_groups} paper-white group(s), two edit passes"
+            );
+            let mid = inpainter.inpaint(img, dark_mask, base.clone(), ip).await?;
+            let mut white_opts = base.clone();
+            white_opts.prompt = Some(white_prompt);
+            inpainter.inpaint(&mid, light_mask, white_opts, ip).await?
+        } else if light_any {
+            log::info!("decensor: {light_groups} paper-white group(s)");
+            let mut opts = base.clone();
+            opts.prompt = Some(white_prompt);
+            inpainter.inpaint(img, light_mask, opts, ip).await?
+        } else {
+            inpainter.inpaint(img, dark_mask, base, ip).await?
+        };
         // The rest of the pipeline needs the VRAM (ORT CUDA EP fails when
         // sd.cpp keeps residency); reloading the context costs ~2s.
         inpainter.release_weights().await;
@@ -978,5 +1204,105 @@ mod gt_quality {
             cand as f64 / pages.max(1) as f64,
             fp_px / page_px.max(1.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn page() -> RawImage {
+        let w = 100usize;
+        let h = 100usize;
+        let mut data = vec![210u8; w * h * 3];
+        // one ink-black bar, a second ink-black bar, and one paper-white
+        // stroke on grey screentone
+        for (y0, y1, v) in [
+            (20usize, 26usize, 8u8),
+            (34usize, 40usize, 8u8),
+            (60usize, 66usize, 252u8),
+        ] {
+            for y in y0..y1 {
+                for x in 20..60usize {
+                    let i = (y * w + x) * 3;
+                    data[i] = v;
+                    data[i + 1] = v;
+                    data[i + 2] = v;
+                }
+            }
+        }
+        RawImage {
+            data,
+            width: w as u16,
+            height: h as u16,
+            channels: 3,
+        }
+    }
+
+    fn mask_with(rects: &[(usize, usize, usize, usize)]) -> Mask {
+        let w = 100usize;
+        let h = 100usize;
+        let mut data = vec![0u8; w * h];
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    data[y * w + x] = 255;
+                }
+            }
+        }
+        Mask {
+            width: w as u16,
+            height: h as u16,
+            data,
+        }
+    }
+
+    #[test]
+    fn ink_bars_and_paper_strokes_take_different_passes() {
+        let img = page();
+        let m = mask_with(&[(20, 20, 60, 26), (20, 60, 60, 66)]);
+        let (dark, light, dark_groups, light_groups) = split_mask_by_luma(&img, &m, 0, 0);
+        assert_eq!((dark_groups, light_groups), (1, 1));
+        assert!(dark.data[22 * 100 + 40] > 127, "black bar stays dark");
+        assert!(light.data[22 * 100 + 40] == 0);
+        assert!(light.data[62 * 100 + 40] > 127, "white stroke goes light");
+        assert!(dark.data[62 * 100 + 40] == 0);
+    }
+
+    #[test]
+    fn grouped_stack_gets_one_class_not_two() {
+        let img = page();
+        let m = mask_with(&[(20, 20, 60, 26), (20, 34, 60, 40)]);
+        let (dark, light, dark_groups, light_groups) = split_mask_by_luma(&img, &m, 32, 0);
+        assert_eq!(
+            (dark_groups, light_groups),
+            (1, 0),
+            "an 8px gap joins one ink group at group_px=32"
+        );
+        assert!(dark.data[36 * 100 + 40] > 127);
+        assert!(light.data.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn a_dilated_ring_around_a_thin_dark_bar_does_not_make_it_white() {
+        // thin ink bar (3px) whose mask was dilated to 16px tall: the ring is
+        // page-grey, the core is ink, so the group must keep dark wording
+        let mut img = page();
+        for y in 30..33usize {
+            for x in 20..60usize {
+                let i = (y * 100 + x) * 3;
+                img.data[i] = 10;
+                img.data[i + 1] = 10;
+                img.data[i + 2] = 10;
+            }
+        }
+        let m = mask_with(&[(14, 24, 66, 40)]);
+        let (_dark, light, dark_groups, light_groups) = split_mask_by_luma(&img, &m, 32, 6);
+        assert_eq!(
+            (dark_groups, light_groups),
+            (1, 0),
+            "core luma decides, not the safety ring"
+        );
+        assert!(light.data.iter().all(|&v| v == 0));
     }
 }

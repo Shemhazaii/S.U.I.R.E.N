@@ -195,6 +195,11 @@ pub struct BatchForm {
     pub decensorSegThreshold: Option<String>,
     /// "1"/"on" = also repaint mosaic/pixelated censoring (default off).
     pub decensorMosaic: Option<String>,
+    /// Edit instruction for paper-WHITE censor strokes; empty = engine default.
+    pub decensorWhitePrompt: Option<String>,
+    /// Gap (page px) under which separate bars are repainted as one crop;
+    /// empty = engine default.
+    pub decensorBarGroup: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -232,6 +237,11 @@ pub struct SingleForm {
     pub decensorSegThreshold: Option<String>,
     /// "1"/"on" = also repaint mosaic/pixelated censoring (default off).
     pub decensorMosaic: Option<String>,
+    /// Edit instruction for paper-WHITE censor strokes; empty = engine default.
+    pub decensorWhitePrompt: Option<String>,
+    /// Gap (page px) under which separate bars are repainted as one crop;
+    /// empty = engine default.
+    pub decensorBarGroup: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -395,6 +405,12 @@ pub async fn submit_single(
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
         decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
+        decensor_white_prompt: form.decensorWhitePrompt.filter(|s| !s.trim().is_empty()),
+        decensor_bar_group: form
+            .decensorBarGroup
+            .as_ref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| *v <= 256),
         decensor_seg_threshold: form
             .decensorSegThreshold
             .as_ref()
@@ -596,6 +612,12 @@ pub async fn submit_batch(
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
         decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
+        decensor_white_prompt: form.decensorWhitePrompt.filter(|s| !s.trim().is_empty()),
+        decensor_bar_group: form
+            .decensorBarGroup
+            .as_ref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| *v <= 256),
         decensor_seg_threshold: form
             .decensorSegThreshold
             .as_ref()
@@ -1364,6 +1386,12 @@ fn apply_job_options(cmd: &mut Value, job: &JobView) {
     }
     if let Some(m) = job.decensor_seg_mosaic {
         cmd["decensor_mosaic"] = json!(m);
+    }
+    if let Some(p) = &job.decensor_white_prompt {
+        cmd["decensor_white_prompt"] = json!(p);
+    }
+    if let Some(g) = job.decensor_bar_group {
+        cmd["decensor_bar_group"] = json!(g);
     }
 }
 

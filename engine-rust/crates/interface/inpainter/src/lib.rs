@@ -3,6 +3,7 @@ use std::sync::Arc;
 use interface_image::{ImageOp, Mask, RawImage};
 use interface_model::Model;
 
+#[derive(Clone)]
 pub struct InpainterOptions {
     pub inpainting_size: u16,
     pub color: [u8; 3],
@@ -20,6 +21,11 @@ pub struct InpainterOptions {
     /// Page-space context kept around each mask component inside the model's
     /// own window planning; diffusion models only, default is the model's.
     pub context: Option<u32>,
+    /// Gap (page px) under which neighbouring mask components are treated as
+    /// ONE region for window planning, so a stack of censor bars reaches the
+    /// model as a single crop instead of one bar per crop. Diffusion models
+    /// only; 0/None keeps per-component windows.
+    pub group_px: Option<u32>,
 }
 
 impl Default for InpainterOptions {
@@ -31,6 +37,7 @@ impl Default for InpainterOptions {
             negative: None,
             variant: None,
             context: None,
+            group_px: None,
         }
     }
 }

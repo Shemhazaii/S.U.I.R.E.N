@@ -321,6 +321,27 @@ export function SettingsDialog({
                     placeholder={t('settings.decensorPrompt.ph')}
                     className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
                   />
+                  <span className="text-xs text-muted-foreground">{t('settings.decensorWhitePrompt')}</span>
+                  <textarea
+                    value={pipe.decensorWhitePrompt}
+                    onChange={(e) => patchPipe({ decensorWhitePrompt: e.target.value })}
+                    rows={2}
+                    placeholder={t('settings.decensorWhitePrompt.ph')}
+                    className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                  />
+                  <p className="text-[11px] text-muted-foreground">{t('settings.decensorWhitePromptHint')}</p>
+                  <span className="text-xs text-muted-foreground">{t('settings.decensorBarGroup')}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={256}
+                    step={8}
+                    value={pipe.decensorBarGroup}
+                    onChange={(e) => patchPipe({ decensorBarGroup: e.target.value })}
+                    placeholder="32"
+                    className="w-24 rounded-md border border-input bg-transparent px-2 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                  />
+                  <p className="text-[11px] text-muted-foreground">{t('settings.decensorBarGroupHint')}</p>
                 </div>
               )}
               <div className="grid gap-1 pt-1 border-t border-border/40">

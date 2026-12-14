@@ -177,45 +177,147 @@ struct Crop {
     h: u32,
 }
 
-/// One generation window per mask component: inflate by CONTEXT, merge
-/// overlaps, cap component count (else one union box). Each window keeps its
-/// own scale later — a whole-page mask union must never be crushed into one
-/// 1024px latent, that turned faces into blank hallucinations at page scale.
-fn mask_windows(mask: &Mask, iw: u32, ih: u32, context: u32) -> Vec<Crop> {
+/// One generation window per bar GROUP: inflate by CONTEXT, merge overlaps, cap
+/// component count (else one union box). Each window keeps its own scale later
+/// — a whole-page mask union must never be crushed into one 1024px latent, that
+/// turned faces into blank hallucinations at page scale.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interface_image::Mask;
+
+    fn bars(w: usize, h: usize, rects: &[(usize, usize, usize, usize)]) -> Mask {
+        let mut data = vec![0u8; w * h];
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    data[y * w + x] = 255;
+                }
+            }
+        }
+        Mask {
+            width: w as u16,
+            height: h as u16,
+            data,
+        }
+    }
+
+    #[test]
+    fn a_bar_stack_is_one_window_when_grouped() {
+        // two bars 26px apart (gap) on a 300x300 page
+        let m = bars(300, 300, &[(100, 100, 140, 106), (100, 132, 140, 138)]);
+        let solo = mask_windows(&m, 300, 300, 0, 0);
+        let grouped = mask_windows(&m, 300, 300, 0, 32);
+        assert_eq!(solo.len(), 2, "ungrouped: one window per bar");
+        assert_eq!(grouped.len(), 1, "group_px=32 merges a 26px gap");
+        let c = &grouped[0];
+        assert!(
+            c.x <= 100 && c.y <= 100 && c.x + c.w >= 140 && c.y + c.h >= 138,
+            "grouped window must still cover both bars, got {:?}",
+            (c.x, c.y, c.w, c.h)
+        );
+    }
+
+    #[test]
+    fn distant_bars_stay_in_separate_windows() {
+        let m = bars(400, 400, &[(20, 20, 60, 26), (300, 300, 340, 306)]);
+        assert_eq!(mask_windows(&m, 400, 400, 0, 32).len(), 2);
+    }
+
+    #[test]
+    fn context_pads_the_group_box_and_clamps_to_the_page() {
+        let m = bars(100, 100, &[(0, 0, 20, 6)]);
+        let c = &mask_windows(&m, 100, 100, 40, 0)[0];
+        assert_eq!(c.x, 0);
+        assert_eq!(c.y, 0);
+        assert_eq!(c.w, 60);
+        assert_eq!(c.h, 46);
+    }
+}
+
+fn mask_windows(mask: &Mask, iw: u32, ih: u32, context: u32, group_px: u32) -> Vec<Crop> {
     let w = mask.width as usize;
     let h = mask.height as usize;
+    let on = |i: usize| mask.data[i] > 127;
+    // Grow the mask by group_px/2 px (multi-source BFS layers), label the grown
+    // set, then take the bbox of the ORIGINAL mask pixels inside each label:
+    // a stack of bars (or a broken ring of bars) becomes ONE region instead of
+    // one region per bar. Mirrors the GROUP_DISTANCE grouping in the Koharu
+    // fork's decensor stage; 0 keeps the old per-component windows.
+    let r = (group_px / 2).min(32);
+    let mut grown = vec![false; w * h];
+    let mut frontier: Vec<usize> = Vec::new();
+    for i in 0..(w * h) {
+        if on(i) {
+            grown[i] = true;
+            frontier.push(i);
+        }
+    }
+    if frontier.is_empty() {
+        return Vec::new();
+    }
+    for _ in 0..r {
+        let mut next: Vec<usize> = Vec::new();
+        for &p in &frontier {
+            let px = (p % w) as isize;
+            let py = (p / w) as isize;
+            for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let nx = px + dx;
+                let ny = py + dy;
+                if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                    continue;
+                }
+                let ni = ny as usize * w + nx as usize;
+                if !grown[ni] {
+                    grown[ni] = true;
+                    next.push(ni);
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
     let mut seen = vec![false; w * h];
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
     let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new(); // x0,y0,x1,y1
     for sy in 0..h {
         for sx in 0..w {
             let si = sy * w + sx;
-            if seen[si] || mask.data[si] <= 127 {
+            if seen[si] || !grown[si] {
                 continue;
             }
             seen[si] = true;
-            stack.push((sx, sy));
-            let mut min_x = sx as u32;
-            let mut min_y = sy as u32;
-            let mut max_x = sx as u32;
-            let mut max_y = sy as u32;
-            while let Some((cx, cy)) = stack.pop() {
-                min_x = min_x.min(cx as u32);
-                min_y = min_y.min(cy as u32);
-                max_x = max_x.max(cx as u32);
-                max_y = max_y.max(cy as u32);
+            stack.push(si);
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            while let Some(p) = stack.pop() {
+                let px = (p % w) as u32;
+                let py = (p / w) as u32;
+                if on(p) {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
                 for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
-                    let nx = cx as isize + dx;
-                    let ny = cy as isize + dy;
+                    let nx = px as isize + dx;
+                    let ny = py as isize + dy;
                     if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
                         continue;
                     }
                     let ni = ny as usize * w + nx as usize;
-                    if !seen[ni] && mask.data[ni] > 127 {
+                    if !seen[ni] && grown[ni] {
                         seen[ni] = true;
-                        stack.push((nx as usize, ny as usize));
+                        stack.push(ni);
                     }
                 }
+            }
+            if min_x == u32::MAX {
+                continue; // grown pixels only, no mask pixel in this group
             }
             boxes.push((
                 min_x.saturating_sub(context),
@@ -339,7 +441,13 @@ impl Inpainter for QwenEditInpainter {
     ) -> anyhow::Result<RawImage> {
         let iw = image.width as u32;
         let ih = image.height as u32;
-        let windows = mask_windows(&mask, iw, ih, options.context.unwrap_or(CONTEXT));
+        let windows = mask_windows(
+            &mask,
+            iw,
+            ih,
+            options.context.unwrap_or(CONTEXT),
+            options.group_px.unwrap_or(0),
+        );
         if windows.is_empty() {
             return Err(anyhow!("empty mask for diffusion inpaint"));
         }

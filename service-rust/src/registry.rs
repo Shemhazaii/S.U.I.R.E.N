@@ -88,6 +88,13 @@ pub struct JobView {
     /// Also repaint mosaic/pixelation censoring (None = engine default: off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_seg_mosaic: Option<bool>,
+    /// Edit instruction for paper-white censor strokes (None = engine default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_white_prompt: Option<String>,
+    /// Gap (page px) under which separate bars are repainted as one crop
+    /// (None = engine default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_bar_group: Option<u32>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

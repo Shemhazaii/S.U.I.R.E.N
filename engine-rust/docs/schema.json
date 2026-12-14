@@ -8,6 +8,7 @@
       "description": "Pre-pipeline censor-bar removal",
       "$ref": "#/$defs/DecensorSettings",
       "default": {
+        "bar_group_px": 32,
         "dilate_px": 6,
         "enabled": false,
         "max_regions": 12,
@@ -17,6 +18,7 @@
         "seg_mosaic": false,
         "seg_threshold": 0.35,
         "use_uncensored": true,
+        "white_prompt": null,
         "window_context": 288
       }
     },
@@ -121,6 +123,13 @@
       "description": "Pre-pipeline censor-bar removal (decensor): heuristic detection of stacked\nsolid black bars, then a diffusion edit-model pass that redraws what they\ncover. Runs before detection so OCR/inpaint never see bar pixels.",
       "type": "object",
       "properties": {
+        "bar_group_px": {
+          "description": "Gap (page px) under which separate bars are sent to the model as ONE\ncrop. 0 sends every bar as its own window (more calls, and the model\nnever sees the whole stack it has to continue).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 32,
+          "minimum": 0
+        },
         "dilate_px": {
           "description": "How far the repaint mask reaches past the detected bar pixels.",
           "type": "integer",
@@ -176,6 +185,14 @@
           "description": "Load the uncensored Qwen-Image fine-tune for the job's diffusion\ncontext (needed for the model to actually redraw censored anatomy).",
           "type": "boolean",
           "default": true
+        },
+        "white_prompt": {
+          "description": "Instruction for PAPER-WHITE censor strokes (the white-stroke detector\nfinds bars no dark-bar prompt describes); engine default when empty.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "window_context": {
           "description": "Page-space context kept around each bar stack in the edit window.\nWider context lets the model continue lineart/tone instead of\nfilling white (the close-up failure mode).",
