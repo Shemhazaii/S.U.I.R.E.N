@@ -23,7 +23,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { Input } from '@/components/ui/input';
@@ -301,19 +300,21 @@ export default function Dashboard() {
         </div>
       </header>
 
-      {/* two panes: task composer (left) + queue (right) */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(360px,400px)_minmax(0,1fr)]">
-        <section className="lg:border-r p-4 grid gap-4 content-start overflow-y-auto overflow-x-clip min-w-0">
+      {/* two panes: task composer (left) + queue (right); no card chrome —
+          a flat desktop-form column that fits the pane without scrolling */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(320px,380px)_minmax(0,1fr)]">
+        <section className="lg:border-r p-3 grid gap-3 content-start overflow-y-auto overflow-x-clip min-w-0">
           {setupNeeded && catalog && (
             <SetupWizard models={catalog} reload={reloadCatalog} />
           )}
 
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">{t('form.new')}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={submit} className="grid gap-3">
+          <div className="grid gap-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold flex items-center gap-1.5">
+                <FileImage className="size-4 text-primary" /> {t('form.new')}
+              </span>
+            </div>
+            <form onSubmit={submit} className="grid gap-2.5">
             {/* drop zone */}
             <div
               role="button"
@@ -333,7 +334,7 @@ export default function Dashboard() {
                 setDragOver(false);
                 pickFile(e.dataTransfer.files?.[0] || null);
               }}
-              className={`rounded-lg border-2 border-dashed p-4 text-center cursor-pointer transition-colors ${
+              className={`rounded-lg border-2 border-dashed p-3 text-center cursor-pointer transition-colors ${
                 dragOver
                   ? 'border-primary bg-primary/5'
                   : file
@@ -449,7 +450,7 @@ export default function Dashboard() {
               </div>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center justify-between gap-3">
               <Button type="submit" disabled={busy || !file}>
                 {busy ? (
                   <><Loader2 className="size-4 animate-spin" /> {t('form.sending')}</>
@@ -457,13 +458,12 @@ export default function Dashboard() {
                   <><Send className="size-4" /> {t('form.submit')}</>
                 )}
               </Button>
-              {error && <p className="text-sm text-red-500">{error}</p>}
+              {error && <p className="text-sm text-red-500 text-right">{error}</p>}
             </div>
-          </form>
+            </form>
 
-          <ModelCard show={trans !== 'byok' && !setupNeeded} models={catalog} reload={reloadCatalog} />
-        </CardContent>
-      </Card>
+            <ModelCard show={trans !== 'byok' && !setupNeeded} models={catalog} reload={reloadCatalog} />
+          </div>
         </section>
 
         <section className="p-4 min-h-0 grid grid-cols-[minmax(0,1fr)] [&>*]:min-w-0 gap-2.5 content-start overflow-y-auto overflow-x-clip min-w-0">
