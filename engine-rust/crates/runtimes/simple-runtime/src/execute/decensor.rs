@@ -221,17 +221,35 @@ pub fn build_seg_mask(
         prob[i] = e1 / (e0 + e1);
     }
 
-    // Page-space binary mask by nearest-cell lookup.
+    // Page-space binary mask. Sample the probability grid bilinearly at the page
+    // pixel's position INSIDE the padded square: the grid spans the whole
+    // SEG_SIZE canvas, so mapping page px -> canvas px -> grid cell keeps the
+    // sample inside the content region (the pad never bleeds into page pixels,
+    // which a nearest-cell lookup on the raw grid did).
     let (w, h) = (img.width as usize, img.height as usize);
+    let gx_scale = scale * (ow as f64 / SEG_SIZE as f64);
+    let gy_scale = scale * (oh as f64 / SEG_SIZE as f64);
     let mut sel = vec![false; w * h];
     for y in 0..h {
-        let iy = ((y as f64 * scale) / (SEG_SIZE as f64 / oh as f64)) as usize;
-        if iy >= oh {
+        let gy = (y as f64 + 0.5) * gy_scale - 0.5;
+        let y0 = gy.floor().max(0.0) as usize;
+        let y1 = (y0 + 1).min(oh - 1);
+        let fy = (gy - y0 as f64).clamp(0.0, 1.0) as f32;
+        if gy > (oh - 1) as f64 {
             continue;
         }
         for x in 0..w {
-            let ix = ((x as f64 * scale) / (SEG_SIZE as f64 / ow as f64)) as usize;
-            if ix < ow && prob[iy * ow + ix] >= thr {
+            let gx = (x as f64 + 0.5) * gx_scale - 0.5;
+            let x0 = gx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(ow - 1);
+            let fx = (gx - x0 as f64).clamp(0.0, 1.0) as f32;
+            let p00 = prob[y0 * ow + x0];
+            let p01 = prob[y0 * ow + x1];
+            let p10 = prob[y1 * ow + x0];
+            let p11 = prob[y1 * ow + x1];
+            let v = (p00 * (1.0 - fx) + p01 * fx) * (1.0 - fy)
+                + (p10 * (1.0 - fx) + p11 * fx) * fy;
+            if v >= thr {
                 sel[y * w + x] = true;
             }
         }
