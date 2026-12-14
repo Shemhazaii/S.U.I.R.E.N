@@ -217,7 +217,7 @@ export default function Dashboard() {
       form.append('onomatopoeiaThreshold', pipe.onomatopoeiaThreshold.trim());
     if (pipe.onomatopoeia && !pipe.onomatopoeiaStyle) form.append('sfxStyle', '0');
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
-    if (pipe.inpainter === 'diffusion') form.append('inpainter', 'diffusion');
+    if (pipe.inpainter.startsWith('diffusion')) form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
     if (pipe.decensor) form.append('decensor', '1');
     if (!pipe.decensorUncensored) form.append('decensorUncensored', '0');
@@ -444,7 +444,11 @@ export default function Dashboard() {
                 </Badge>
                 <Badge variant="secondary" className="text-[11px] font-normal">
                   <Sparkles className="size-3 mr-1" />
-                  {pipe.inpainter === 'diffusion' ? t('form.inpainter.diffusion') : t('form.inpainter.lama')}
+                  {pipe.inpainter === 'diffusion_uncensored'
+                    ? t('form.inpainter.diffusionUncensored')
+                    : pipe.inpainter === 'diffusion'
+                      ? t('form.inpainter.diffusion')
+                      : t('form.inpainter.lama')}
                 </Badge>
                 <span className="text-[11px] text-muted-foreground">{t('form.pipeline.summary')}</span>
               </div>

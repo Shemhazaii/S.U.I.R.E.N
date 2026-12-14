@@ -245,10 +245,11 @@ export function SettingsDialog({
                 options={[
                   { value: 'lama', label: t('form.inpainter.lama') },
                   { value: 'diffusion', label: t('form.inpainter.diffusion') },
+                  { value: 'diffusion_uncensored', label: t('form.inpainter.diffusionUncensored') },
                 ]}
                 onPick={(v) => patchPipe({ inpainter: v })}
               />
-              {pipe.inpainter === 'diffusion' && (
+              {pipe.inpainter.startsWith('diffusion') && (
                 <div className="grid gap-1">
                   <span className="text-xs text-muted-foreground">{t('form.inpaintPrompt')}</span>
                   <textarea
@@ -282,14 +283,6 @@ export function SettingsDialog({
                     onPick={(v) => patchPipe({ decensorBackend: v })}
                   />
                   <p className="text-[11px] text-muted-foreground">{t('settings.decensorBackendHint')}</p>
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={pipe.decensorUncensored}
-                      onChange={(e) => patchPipe({ decensorUncensored: e.target.checked })}
-                    />
-                    {t('settings.decensorUncensored')}
-                  </label>
                   <label className="flex items-center gap-2 text-xs text-muted-foreground">
                     <input
                       type="checkbox"
@@ -465,17 +458,30 @@ function MemCard({
 
   let ram = 0;
   let vram = 0;
+  let offloaded = 0;
+  const gpu = stats?.gpus?.[0];
   for (const m of engine) {
     if (engineGpu) vram += m.estVramMb ?? 0;
     else ram += (m.estRamMb ?? 0) + (m.estVramMb ?? 0);
   }
   if (llm) {
-    // the in-engine translator parks weights on the GPU during the
-    // translate stage (and frees it for the other stages)
-    vram += llm.estVramMb ?? 0;
+    // the in-engine translator parks what FITS on the GPU during the
+    // translate stage (and frees it for the other stages); llama loads the
+    // whole GGUF into system RAM and offloads layers upward until VRAM runs
+    // out (900 MB margin) — the remainder stays in RAM, so the RAM bar must
+    // count it too, not just the VRAM bar
+    const mb = llm.estVramMb ?? 0;
+    if (gpu && gpu.totalMb > 0) {
+      const fits = Math.max(0, gpu.freeMb - vram - 900);
+      const onGpu = Math.min(mb, fits);
+      vram += onGpu;
+      offloaded = mb - onGpu;
+      if (offloaded > 0) ram += offloaded;
+    } else {
+      vram += mb;
+    }
   }
 
-  const gpu = stats?.gpus?.[0];
   const fmt = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
   const Bar = ({
     label,
@@ -523,6 +529,11 @@ function MemCard({
           <Bar label={t('settings.memRam')} used={ram} total={stats.ram.totalMb} free={stats.ram.freeMb} />
           {gpu && gpu.totalMb > 0 && (
             <Bar label={`VRAM · ${gpu.name}`} used={vram} total={gpu.totalMb} free={gpu.freeMb} />
+          )}
+          {offloaded > 0 && (
+            <div className="text-[11px] text-muted-foreground">
+              {t('settings.memOffload').replace('{mb}', fmt(offloaded))}
+            </div>
           )}
           <div className={`text-xs ${ram > (stats.ram?.freeMb ?? 0) || (gpu && vram > gpu.freeMb) ? 'text-red-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
             {(ram > (stats.ram?.freeMb ?? 0) || (gpu && vram > gpu.freeMb))

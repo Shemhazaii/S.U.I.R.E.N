@@ -1037,7 +1037,12 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
     // must hug the glyphs: wide unclip + heavy dilation bit into faces and
     // made the model hallucinate blank skin there. LaMa paths keep the
     // generous mask (it only texture-fills).
-    let is_diff = cmd.get("inpainter").and_then(|v| v.as_str()) == Some("diffusion");
+    let inpainter = cmd.get("inpainter").and_then(|v| v.as_str()).unwrap_or("lama");
+    let is_diff = inpainter.starts_with("diffusion");
+    // "diffusion_uncensored" = chatrlabs Omni weights (full model, real CFG);
+    // the Settings uncensored checkbox was dropped because the model pick
+    // itself now carries the variant, like the fill panel dropdown.
+    let uncensored = inpainter == "diffusion_uncensored";
 
     let dfl = crate::settings::DecensorSettings::default();
     let settings: Settings = serde_json::from_value(json!({
@@ -1081,6 +1086,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "inpainter": {
             "inpainter": if is_diff { "QwenEdit" } else { "LamaAot" },
+            "variant": if uncensored { "uncensored" } else { serde_json::Value::Null },
             "inpainting_size": 1024,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
             // per-window passes make no sense for the diffusion sidecar
