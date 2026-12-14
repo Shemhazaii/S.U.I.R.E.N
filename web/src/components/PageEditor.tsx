@@ -237,6 +237,9 @@ export default function PageEditor({
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
   const [brushDirty, setBrushDirty] = useState(false);
+  // generative fill options for the brush (sent with /inpaint)
+  const [fillModel, setFillModel] = useState('flux2_klein');
+  const [fillPrompt, setFillPrompt] = useState('');
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   // region re-OCR tool: engine output lines + popup state
   const [ocrBusy, setOcrBusy] = useState(false);
@@ -694,7 +697,11 @@ export default function PageEditor({
       const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mask: data }),
+        body: JSON.stringify({
+          mask: data,
+          model: fillModel,
+          ...(fillPrompt.trim() ? { prompt: fillPrompt.trim() } : {}),
+        }),
       });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
@@ -1630,8 +1637,30 @@ export default function PageEditor({
           )}
         </div>
         {mode === 'brush' && (
-          <div className="absolute left-14 bottom-3 z-40 text-[11px] text-neutral-500 bg-white/80 dark:bg-neutral-900/80 rounded px-2 py-1 pointer-events-none">
-            lukis coreng yang mau dihapus, lalu klik tombol centang hijau
+          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 flex flex-col gap-1.5 w-64 shadow">
+            <span className="text-neutral-500">
+              lukis coreng pada area yang mau diisi ulang, lalu tombol centang hijau
+            </span>
+            <label className="flex items-center gap-2">
+              <span className="w-14 shrink-0 text-neutral-500">Model</span>
+              <select
+                value={fillModel}
+                onChange={(e) => setFillModel(e.target.value)}
+                className="flex-1 border rounded px-1 py-0.5 bg-white text-[11px]"
+              >
+                <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
+                <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
+                <option value="qwen_edit">Qwen Edit</option>
+                <option value="lama">LaMa (cepat)</option>
+              </select>
+            </label>
+            <textarea
+              value={fillPrompt}
+              onChange={(e) => setFillPrompt(e.target.value)}
+              rows={2}
+              placeholder="Prompt (kosong = default: hapus sensor)"
+              className="border rounded px-1.5 py-1 bg-white text-[11px] resize-none"
+            />
           </div>
         )}
         </div>

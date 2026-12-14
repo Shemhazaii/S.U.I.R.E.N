@@ -37,6 +37,11 @@ pub struct InpainterSettings {
     /// LaMa variants ignore it.
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Weight variant of the chosen model. Only QwenEdit has one today
+    /// ("uncensored" = chatrlabs Omni weights); diffusion inpainters with a
+    /// single pinned model (FLUX.2-klein) and LaMa ignore it.
+    #[serde(default)]
+    pub variant: Option<String>,
     /// Run the inpainting model in page-scale windows around the masked regions
     /// instead of one whole-page resized pass. Windows merge when
     /// they touch; if they would not be cheaper than a page pass, the page pass
@@ -71,6 +76,7 @@ impl Default for InpainterSettings {
             inpaint_color: [255; 3],
             mask: Default::default(),
             prompt: None,
+            variant: None,
             tiered_cleanup: true,
             windowed_inpaint: true,
         }

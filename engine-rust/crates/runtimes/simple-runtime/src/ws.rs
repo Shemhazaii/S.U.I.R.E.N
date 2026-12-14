@@ -737,7 +737,10 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         emit_status_idle();
         return;
     }
-    info!("inpaint_region job start: {job_id} page={page}");
+    info!(
+        "inpaint_region job start: {job_id} page={page} model={}",
+        cmd["model"].as_str().unwrap_or("lama")
+    );
     emit_status_busy(&job_id, "inpaint", &page, "inpaint");
 
     let results_root = root().join("files").join("results").join(&job_id);
@@ -776,9 +779,28 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
             height: h as u16,
             channels: 3,
         };
-        // same model & windowed pipeline as the pipeline pass, at page scale
+        // Editor generative fill: model & prompt come from the caller. The mask
+        // is exactly what the user painted, so skip the tiered auto-fill (it
+        // would quietly replace deliberate strokes with paper fills) and skip
+        // engine-side windowing (the diffusion modules window internally around
+        // the mask; LaMa takes a single page pass).
+        let model = cmd["model"].as_str().unwrap_or("lama");
         let cfg = crate::settings::InpainterSettings {
             inpainting_size: 1024,
+            inpainter: match model {
+                "lama_large" => crate::settings::Inpainter::LamaLarge,
+                "lama_mpe" => crate::settings::Inpainter::LamaMpe,
+                "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
+                "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                _ => crate::settings::Inpainter::LamaAot,
+            },
+            prompt: cmd["prompt"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty()),
+            variant: (model == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
+            windowed_inpaint: false,
+            tiered_cleanup: false,
             ..Default::default()
         };
         let ip: crate::execute::ImageProcessor =

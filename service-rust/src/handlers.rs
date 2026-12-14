@@ -1161,9 +1161,10 @@ pub async fn ocr_region(
     }
 }
 
-/// Brush re-inpaint: body {mask: "data:image/png;base64,..."} painted over the
-/// inpainted background; the engine repaints just those pixels, then the
-/// client re-renders the page.
+/// Brush re-inpaint / generative fill: body {mask: "data:image/png;base64,...",
+/// model?: "lama"|"lama_large"|"lama_mpe"|"qwen_edit"|"qwen_edit_uncensored"|
+/// "flux2_klein", prompt?: str} painted over the inpainted background; the
+/// engine repaints just those pixels, then the client re-renders the page.
 pub async fn inpaint_page(
     suiren: Inject<Suiren>,
     storage: Inject<Storage>,
@@ -1173,13 +1174,23 @@ pub async fn inpaint_page(
     if !is_safe_name(&job_id) || !is_safe_name(&page) {
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
     }
-    let mask: String = match serde_json::from_slice::<Value>(&body) {
-        Ok(v) => v
-            .get("mask")
-            .and_then(|m| m.as_str())
-            .map(str::to_string)
-            .unwrap_or_default(),
-        Err(_) => String::new(),
+    let (mask, model, prompt) = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) => (
+            v.get("mask")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .unwrap_or_default(),
+            v.get("model")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or("lama")
+                .to_string(),
+            v.get("prompt")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .filter(|p| !p.trim().is_empty()),
+        ),
+        Err(_) => (String::new(), "lama".to_string(), None),
     };
     if mask.is_empty() {
         return Ok(error(StatusCode::BAD_REQUEST, "body must be {mask: <png base64>}"));
@@ -1189,9 +1200,13 @@ pub async fn inpaint_page(
         return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
     }
     let rx = suiren.begin_render(&job_id, &page);
-    let cmd = json!({
+    let mut cmd = json!({
         "type": "inpaint_region", "job_id": job_id, "page": page, "mask": mask,
+        "model": model,
     });
+    if let Some(p) = prompt {
+        cmd["prompt"] = json!(p);
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_render(&job_id, &page);
         warn!("inpaint dispatch failed: {e}");
@@ -1200,7 +1215,14 @@ pub async fn inpaint_page(
             format!("Failed to dispatch inpaint: {e}"),
         ));
     }
-    match timeout(Duration::from_secs(300), rx).await {
+    // Diffusion fills reload a multi-GB model per call and may still be
+    // downloading it on first use; LaMa is sub-second.
+    let budget = if model == "lama" || model == "lama_large" || model == "lama_mpe" {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(1800)
+    };
+    match timeout(budget, rx).await {
         Ok(Ok(result)) => {
             if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
                 return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));

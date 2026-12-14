@@ -61,6 +61,7 @@
         "mask": "RefinedMask",
         "prompt": null,
         "tiered_cleanup": true,
+        "variant": null,
         "windowed_inpaint": true
       }
     },
@@ -387,6 +388,14 @@
           "description": "Fill lettering on flat paper or smooth gradients without the inpainting\nmodel (tiered cleanup). Only regions whose surroundings\nare busy still go to the model; a page whose every region is easy skips\nthe model entirely.",
           "type": "boolean",
           "default": true
+        },
+        "variant": {
+          "description": "Weight variant of the chosen model. Only QwenEdit has one today\n(\"uncensored\" = chatrlabs Omni weights); diffusion inpainters with a\nsingle pinned model (FLUX.2-klein) and LaMa ignore it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "windowed_inpaint": {
           "description": "Run the inpainting model in page-scale windows around the masked regions\ninstead of one whole-page resized pass. Windows merge when\nthey touch; if they would not be cheaper than a page pass, the page pass\nis used anyway.",
