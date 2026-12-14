@@ -1086,7 +1086,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "inpainter": {
             "inpainter": if is_diff { "QwenEdit" } else { "LamaAot" },
-            "variant": if uncensored { "uncensored" } else { serde_json::Value::Null },
+            "variant": if uncensored { json!("uncensored") } else { serde_json::Value::Null },
             "inpainting_size": 1024,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
             // per-window passes make no sense for the diffusion sidecar
