@@ -162,7 +162,7 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
         }
     };
     let mut cmd = std::process::Command::new(sidecar_bin("simple-runtime"));
-    cmd.args(["ws", "--port", "30790"])
+    cmd.args(["ws", "--port", "30790", "-v"])
         .current_dir(engine_root)
         .env("ENGINE_ROOT", engine_root)
         .env(
@@ -176,7 +176,14 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
         .env("ORT_DYLIB_PATH", &ort)
         .env("LD_LIBRARY_PATH", &ld_path)
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
-        .env("RUST_LOG", "info");
+        .env("RUST_LOG", "info")
+        // In-process GGUF translators must size themselves like the dev
+        // stack: without these the default n_ctx=4096 KV + model overrun an
+        // 8 GB card next to the diffusion inpainters, llama offloads 0 MiB
+        // to GPU, and the whole engine spills into host RAM (ORT arenas
+        // then fail at a few-MB allocations on memory-capped installs).
+        .env("LOCAL_LLAMA_N_CTX", "2048")
+        .env("LOCAL_LLAMA_MARGIN_MB", "900");
     // in-engine translator (translator=local_llama): point the vendored
     // llama.cpp at the same GGUF the llama-server sidecar would serve, so the
     // app can translate with no sidecar at all. Unset = the crate's default.
