@@ -219,18 +219,6 @@ export default function Dashboard() {
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter.startsWith('diffusion')) form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
-    if (pipe.decensor) form.append('decensor', '1');
-    if (!pipe.decensorUncensored) form.append('decensorUncensored', '0');
-    if (pipe.decensorPrompt.trim()) form.append('decensorPrompt', pipe.decensorPrompt.trim());
-    if (pipe.decensorSeg) form.append('decensorSeg', '1');
-    if (pipe.decensorSeg && pipe.decensorSegThreshold.trim())
-      form.append('decensorSegThreshold', pipe.decensorSegThreshold.trim());
-    if (pipe.decensorSeg && pipe.decensorMosaic) form.append('decensorMosaic', '1');
-    if (pipe.decensorWhitePrompt.trim())
-      form.append('decensorWhitePrompt', pipe.decensorWhitePrompt.trim());
-    if (pipe.decensorBarGroup.trim())
-      form.append('decensorBarGroup', pipe.decensorBarGroup.trim());
-    if (pipe.decensorBackend) form.append('decensorBackend', pipe.decensorBackend);
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
