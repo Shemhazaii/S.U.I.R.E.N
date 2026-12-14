@@ -238,8 +238,17 @@ export default function PageEditor({
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
   const [brushDirty, setBrushDirty] = useState(false);
-  // rectangle selections painted for the generative-fill tool
-  const [fillBlocks, setFillBlocks] = useState(0);
+  // rectangle selections painted for the generative-fill tool; kept as
+  // first-class objects so they can be dragged, resized via corner
+  // brackets, and deleted before being applied to the mask
+  const [fillRects, setFillRects] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
+  const rectDrag = useRef<{
+    ri: number; kind: 'move' | 'nw' | 'ne' | 'sw' | 'se';
+    sx: number; sy: number; orig: { x: number; y: number; w: number; h: number };
+  } | null>(null);
+  // floating fill panel: anchored near the newest box, draggable by header
+  const [panelPos, setPanelPos] = useState<{ x: number; y: number } | null>(null);
+  const panelDrag = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
@@ -689,24 +698,42 @@ export default function PageEditor({
     }
     dragPt.current = null;
     setBrushDirty(false);
-    setFillBlocks(0);
+    setFillRects([]);
   }
 
-  // paint one rectangle on the visible layer AND the export mask (fill mode)
-  function fillMaskRect(x: number, y: number, w: number, h: number) {
-    for (const [cv, style, alpha] of [
-      [brushCanvasRef.current, '#a855f7', 0.35],
-      [maskCanvasRef.current, '#ffffff', 1],
-    ] as [HTMLCanvasElement | null, string, number][]) {
-      if (!cv) continue;
-      const ctx = cv.getContext('2d');
-      if (!ctx) continue;
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = style;
-      ctx.fillRect(x, y, w, h);
-    }
-    setBrushDirty(true);
-    setFillBlocks((n) => n + 1);
+  // fill-box dragging: body moves, corners resize (L-bracket handles)
+  function startRectDrag(
+    e: React.PointerEvent,
+    ri: number,
+    kind: 'move' | 'nw' | 'ne' | 'sw' | 'se',
+  ) {
+    e.stopPropagation();
+    rectDrag.current = { ri, kind, sx: e.clientX, sy: e.clientY, orig: { ...fillRects[ri] } };
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function moveRectDrag(e: React.PointerEvent) {
+    const d = rectDrag.current;
+    if (!d || !scale) return;
+    const dx = (e.clientX - d.sx) / scale;
+    const dy = (e.clientY - d.sy) / scale;
+    setFillRects((rs) => rs.map((r, i) => {
+      if (i !== d.ri) return r;
+      let { x, y, w, h } = d.orig;
+      if (d.kind === 'move') {
+        x += dx; y += dy;
+      } else {
+        if (d.kind.includes('w')) { x += dx; w -= dx; }
+        if (d.kind.includes('e')) w += dx;
+        if (d.kind.includes('n')) { y += dy; h -= dy; }
+        if (d.kind.includes('s')) h += dy;
+        if (w < 12) { if (d.kind.includes('w')) x = d.orig.x + d.orig.w - 12; w = 12; }
+        if (h < 12) { if (d.kind.includes('n')) y = d.orig.y + d.orig.h - 12; h = 12; }
+      }
+      return { x, y, w, h };
+    }));
+  }
+  function endRectDrag() {
+    rectDrag.current = null;
   }
 
   async function applyBrush() {
@@ -720,6 +747,16 @@ export default function PageEditor({
       sub: mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat',
     });
     try {
+      // fill boxes join the mask only at apply time (they are live
+      // drag/resize objects until then; brush strokes stay painted live)
+      if (mode === 'fill' && fillRects.length) {
+        const mctx = mask.getContext('2d');
+        if (mctx) {
+          mctx.globalAlpha = 1;
+          mctx.fillStyle = '#ffffff';
+          for (const r of fillRects) mctx.fillRect(r.x, r.y, r.w, r.h);
+        }
+      }
       const data = mask.toDataURL('image/png');
       const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
         method: 'POST',
@@ -765,7 +802,16 @@ export default function PageEditor({
       return;
     }
     if (mode === 'fill') {
-      fillMaskRect(bx, by, bw, bh);
+      setFillRects((rs) => [...rs, { x: bx, y: by, w: bw, h: bh }]);
+      setBrushDirty(true);
+      // dock the panel next to the newest box unless the user moved it
+      if (!panelPos && scale) {
+        const pw = 300, ph = 210;
+        setPanelPos({
+          x: Math.max(4, Math.min(bx * scale, (natural?.w ?? 0) * scale - pw)),
+          y: Math.max(4, Math.min((by + bh) * scale + 8, (natural?.h ?? 0) * scale - ph)),
+        });
+      }
       return;
     }
     pushUndo();
@@ -1561,6 +1607,47 @@ export default function PageEditor({
               }}
             />
           )}
+          {/* live generative-fill boxes: drag body to move, L-brackets to
+              resize, × to drop one; they join the mask only on Apply */}
+          {mode === 'fill' && natural && fillRects.map((r, ri) => (
+            <div
+              key={ri}
+              className="absolute border border-violet-400 bg-violet-400/15"
+              style={{
+                left: r.x * scale, top: r.y * scale,
+                width: r.w * scale, height: r.h * scale,
+                zIndex: 46, cursor: 'move', touchAction: 'none',
+              }}
+              onPointerDown={(e) => startRectDrag(e, ri, 'move')}
+              onPointerMove={moveRectDrag}
+              onPointerUp={endRectDrag}
+            >
+              {(['nw', 'ne', 'sw', 'se'] as const).map((c) => (
+                <span
+                  key={c}
+                  onPointerDown={(e) => startRectDrag(e, ri, c)}
+                  onPointerMove={moveRectDrag}
+                  onPointerUp={endRectDrag}
+                  title="tarik untuk ubah ukuran kotak"
+                  className={`absolute size-3.5 border-violet-500 ${
+                    c === 'nw' ? 'top-[-3px] left-[-3px] border-t-2 border-l-2 cursor-nw-resize'
+                    : c === 'ne' ? 'top-[-3px] right-[-3px] border-t-2 border-r-2 cursor-ne-resize'
+                    : c === 'sw' ? 'bottom-[-3px] left-[-3px] border-b-2 border-l-2 cursor-sw-resize'
+                    : 'bottom-[-3px] right-[-3px] border-b-2 border-r-2 cursor-se-resize'
+                  }`}
+                />
+              ))}
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => { e.stopPropagation(); setFillRects((rs) => rs.filter((_, j) => j !== ri)); }}
+                title="hapus kotak ini"
+                className="absolute -top-6 right-0 rounded bg-violet-600 text-white p-0.5"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          ))}
           {(ocrBusy || ocrErr || ocrLines) && (
             <div
               className="absolute right-3 top-3 w-80 max-h-[70%] overflow-y-auto rounded-lg border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-xl"
@@ -1771,15 +1858,35 @@ export default function PageEditor({
           )}
         </div>
         {mode === 'fill' && (
-          <div className="absolute left-14 bottom-3 z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3">
-            <div className="flex items-baseline justify-between">
+          <div
+            className="absolute z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3"
+            style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 56, bottom: 12 }}
+          >
+            <div
+              className="flex items-baseline justify-between cursor-move select-none"
+              title="tarik untuk memindah panel"
+              onPointerDown={(e) => {
+                const ox = panelPos?.x ?? 56;
+                const oy = panelPos?.y ?? Math.max(12, (e.currentTarget.closest('div[class*="relative"]')?.clientHeight ?? 600) - 320);
+                setPanelPos({ x: ox, y: oy });
+                panelDrag.current = { sx: e.clientX, sy: e.clientY, ox, oy };
+                (e.target as HTMLElement).setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                const d = panelDrag.current;
+                if (!d) return;
+                setPanelPos({ x: Math.max(0, d.ox + (e.clientX - d.sx)), y: Math.max(0, d.oy + (e.clientY - d.sy)) });
+              }}
+              onPointerUp={() => { panelDrag.current = null; }}
+            >
               <span className="font-semibold text-[12px]">Generative fill</span>
-              <span className={fillBlocks ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
-                {fillBlocks} blok dipilih
+              <span className={fillRects.length ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
+                {fillRects.length} kotak dipilih
               </span>
             </div>
             <span className="text-neutral-500">
-              Tarik kotak pada area yang mau digambar ulang. Boleh beberapa kotak sekaligus.
+              Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser,
+              dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Boleh beberapa sekaligus.
             </span>
             <label className="flex flex-col gap-1">
               <span className="text-neutral-500">Model</span>
@@ -1832,13 +1939,16 @@ export default function PageEditor({
         </div>
         {/* right panel: render options + Layers + activity */}
         <div className="w-72 shrink-0 border-l flex flex-col bg-neutral-50/70 dark:bg-neutral-950/70">
-          <div className="p-2.5 border-b text-xs flex flex-col gap-2">
+          <div className="p-2.5 border-b text-xs flex flex-col gap-1.5">
+            <div className="flex items-center gap-1.5 font-semibold text-[11px] text-neutral-500 uppercase tracking-wide">
+              Gaya teks global
+            </div>
             <label className="flex items-center gap-2">
               <span className="w-16 shrink-0 text-neutral-500">Font</span>
               <select
                 value={opts.font}
                 onChange={(e) => updateOpts({ ...opts, font: e.target.value })}
-                className="flex-1 border rounded px-1 py-0.5 bg-white"
+                className="flex-1 min-w-0 border rounded px-1 py-0.5 bg-white"
               >
                 <option value="">Default</option>
                 <option value="Anime Ace v05">Manga (Anime Ace)</option>
@@ -1848,34 +1958,38 @@ export default function PageEditor({
                 ))}
               </select>
             </label>
-            <label className="flex items-center gap-2">
-              <span className="w-16 shrink-0 text-neutral-500">Ukuran</span>
-              <input
-                type="number" min={0} max={200} placeholder="auto"
-                value={opts.size || ''}
-                onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
-                className="w-16 border rounded px-1 py-0.5 bg-white"
-                title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
-              />
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox" checked={opts.fgOn}
-                onChange={(e) => updateOpts({ ...opts, fgOn: e.target.checked })}
-              />
-              <span className="w-16 shrink-0 text-neutral-500">Warna teks</span>
-              <input
-                type="color" value={opts.fg}
-                onChange={(e) => updateOpts({ ...opts, fg: e.target.value })}
-                className="w-7 h-6 border rounded"
-              />
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox" checked={opts.outOn}
-                onChange={(e) => updateOpts({ ...opts, outOn: e.target.checked })}
-              />
-              <span className="w-16 shrink-0 text-neutral-500">Outline</span>
+            <div className="flex items-center gap-2">
+              <label className="flex items-center gap-1 flex-1 min-w-0">
+                <span className="w-16 shrink-0 text-neutral-500">Ukuran</span>
+                <input
+                  type="number" min={0} max={200} placeholder="auto"
+                  value={opts.size || ''}
+                  onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
+                  className="w-full min-w-0 border rounded px-1 py-0.5 bg-white"
+                  title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
+                />
+              </label>
+              <label className="flex items-center gap-1 shrink-0">
+                <input
+                  type="checkbox" checked={opts.fgOn}
+                  onChange={(e) => updateOpts({ ...opts, fgOn: e.target.checked })}
+                />
+                <span className="text-neutral-500">Warna</span>
+                <input
+                  type="color" value={opts.fg}
+                  onChange={(e) => updateOpts({ ...opts, fg: e.target.value })}
+                  className="w-7 h-6 border rounded"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-1">
+              <span className="w-16 shrink-0 text-neutral-500 flex items-center gap-1">
+                <input
+                  type="checkbox" checked={opts.outOn}
+                  onChange={(e) => updateOpts({ ...opts, outOn: e.target.checked })}
+                />
+                Outline
+              </span>
               <input
                 type="color" value={opts.out}
                 onChange={(e) => updateOpts({ ...opts, out: e.target.value })}
@@ -1885,7 +1999,7 @@ export default function PageEditor({
                 type="number" min={0} max={20} placeholder="auto"
                 value={opts.outW || ''}
                 onChange={(e) => updateOpts({ ...opts, outW: Number(e.target.value) || 0 })}
-                className="w-12 border rounded px-1 py-0.5 bg-white"
+                className="w-14 border rounded px-1 py-0.5 bg-white"
                 title="lebar outline px (kosong = otomatis)"
               />
             </label>
@@ -2055,9 +2169,22 @@ export default function PageEditor({
                 >
                   <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
                   <span className="flex-1 min-w-0">
-                    <span className="block truncate">
-                      {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
-                    </span>
+                    <input
+                      value={b.text ?? ''}
+                      onFocus={() => { selectBlock(i); pushUndo(); }}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setBlocks((bs) => bs.map((x, j) => (j === i ? { ...x, text: v } : x)));
+                        setDirty(true);
+                        setRendered([]);
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      placeholder="(kosong)"
+                      title="edit teks langsung dari Layers"
+                      className={`w-full rounded px-0.5 bg-transparent outline-none truncate ${
+                        hidden.has(i) ? 'text-neutral-400' : ''
+                      } focus:bg-white dark:focus:bg-neutral-800 focus:ring-1 focus:ring-sky-400 focus:truncate-none`}
+                    />
                     {typeof b.source_text === 'string' && b.source_text.trim()
                       && b.source_text.replace(/\s+/g, ' ').trim() !== (b.text ?? '').replace(/\s+/g, ' ').trim() && (
                       <span
