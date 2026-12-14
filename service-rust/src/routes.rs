@@ -77,6 +77,12 @@ pub fn routes(route: &mut Router) {
             handlers::page_background,
         );
         route
+            .put(
+                "/v1/translations/batch/{jobId}/background/{page}",
+                handlers::put_page_background,
+            )
+            .middleware(LimitBody::megabytes(32));
+        route
             .post(
                 "/v1/translations/batch/{jobId}/render/{page}",
                 handlers::render_page,

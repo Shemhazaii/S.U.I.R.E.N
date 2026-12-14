@@ -257,10 +257,17 @@ export default function PageEditor({
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrErr, setOcrErr] = useState('');
   const [ocrLines, setOcrLines] = useState<({ x: number; y: number; w: number; h: number; src: string; trans: string }[]) | null>(null);
-  const undoStack = useRef<Block[][]>([]);
+  // History entry: blocks snapshot + (only for background-repainting ops)
+  // an object URL of the background bitmap taken BEFORE the op. Brush
+  // inpaint / generative fill / page retry capture the background so undo
+  // can push it back to the server; text edits stay blocks-only.
+  const undoStack = useRef<HistorySnap[]>([]);
   const [undoN, setUndoN] = useState(0);
-  const redoStack = useRef<Block[][]>([]);
+  const redoStack = useRef<HistorySnap[]>([]);
   const [redoN, setRedoN] = useState(0);
+  // right-click context menu (the browser/webview menu is suppressed on the
+  // canvas; inputs keep their native menu for copy/paste)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragPt = useRef<{ x: number; y: number } | null>(null);
@@ -362,12 +369,17 @@ export default function PageEditor({
 
   const apiUrl = svcUrl(`/translations/batch/${jobId}`);
 
-  const load = useCallback(async () => {
+  // keepHistory: page retry reloads the artifacts but must NOT clear the
+  // undo history — undoing a retry is exactly restoring the pre-retry
+  // background + blocks captured before it was dispatched.
+  const load = useCallback(async (keepHistory = false) => {
     setError('');
-    undoStack.current = [];
-    setUndoN(0);
-    redoStack.current = [];
-    setRedoN(0);
+    if (!keepHistory) {
+      dropSnaps(undoStack.current);
+      dropSnaps(redoStack.current);
+      setUndoN(0);
+      setRedoN(0);
+    }
     setSelected(null);
     setHidden(new Set());
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
@@ -570,6 +582,7 @@ export default function PageEditor({
 
   function addBlock() {
     const x = 60, y = 60, w = 240, h = 70;
+    pushUndo(); // a freshly added box must be undoable like every other edit
     setBlocks((bs) => [
       ...bs,
       {
@@ -583,32 +596,92 @@ export default function PageEditor({
     setDirty(true);
   }
 
-  function pushUndo() {
-    undoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
-    if (undoStack.current.length > 30) undoStack.current.shift();
+  // History entry: blocks snapshot + optional pre-op background bitmap URL
+  type HistorySnap = { blocks: Block[]; bg: string | null };
+
+  function copyBlocks(bs: Block[]) {
+    return bs.map((b) => JSON.parse(JSON.stringify(b)) as Block);
+  }
+
+  // current server background as an object URL, for history entries that
+  // capture the pre-op bitmap (null = no background / fetch failed)
+  async function snapshotBg(): Promise<string | null> {
+    try {
+      const r = await fetch(`${apiUrl}/background/${encodeURIComponent(page)}`);
+      return r.ok ? URL.createObjectURL(await r.blob()) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function dropSnaps(stack: HistorySnap[]) {
+    for (const s of stack) if (s.bg) URL.revokeObjectURL(s.bg);
+    stack.length = 0;
+  }
+
+  function pushSnap(snap: HistorySnap) {
+    undoStack.current.push(snap);
+    if (undoStack.current.length > 30) {
+      const old = undoStack.current.shift();
+      if (old?.bg) URL.revokeObjectURL(old.bg);
+    }
     setUndoN(undoStack.current.length);
-    redoStack.current = [];
+    dropSnaps(redoStack.current);
     setRedoN(0);
   }
 
-  function undo() {
+  function pushUndo() {
+    pushSnap({ blocks: copyBlocks(blocks), bg: null });
+  }
+
+  // Push a snapshot's background back to the editor-priority copy
+  // (translated/backgrounds); the GET chain serves it first, so the very
+  // next base reload shows the restored pixels.
+  async function restoreBg(url: string): Promise<boolean> {
+    try {
+      const blob = await (await fetch(url)).blob();
+      const res = await fetch(`${apiUrl}/background/${encodeURIComponent(page)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'image/png' },
+        body: blob,
+      });
+      if (!res.ok) {
+        setError('Undo background gagal: ' + res.status);
+        return false;
+      }
+      setImgV(Date.now());
+      await loadBases();
+      return true;
+    } catch (e) {
+      setError('Undo background gagal: ' + String(e));
+      return false;
+    }
+  }
+
+  async function undo() {
     const prev = undoStack.current.pop();
     setUndoN(undoStack.current.length);
     if (!prev) return;
-    redoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
+    // the redo entry must be able to repaint the background too when this
+    // undo carries one
+    const redoBg = prev.bg ? await snapshotBg() : null;
+    redoStack.current.push({ blocks: copyBlocks(blocks), bg: redoBg });
     setRedoN(redoStack.current.length);
-    setBlocks(prev);
+    if (prev.bg) await restoreBg(prev.bg);
+    setBlocks(prev.blocks);
     setDirty(true);
     setRendered([]);
   }
 
-  function redo() {
+  async function redo() {
     const next = redoStack.current.pop();
     setRedoN(redoStack.current.length);
     if (!next) return;
-    undoStack.current.push(blocks.map((b) => JSON.parse(JSON.stringify(b))));
+    const undoBg = next.bg ? await snapshotBg() : null;
+    undoStack.current.push({ blocks: copyBlocks(blocks), bg: undoBg });
     setUndoN(undoStack.current.length);
-    setBlocks(next);
+    if (next.bg) await restoreBg(next.bg);
+    setBlocks(next.blocks);
     setDirty(true);
     setRendered([]);
   }
@@ -634,8 +707,8 @@ export default function PageEditor({
       const mod = e.ctrlKey || e.metaKey;
       if (mod && !e.altKey) {
         const k = e.key.toLowerCase();
-        if (k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
-        if (k === 'y') { e.preventDefault(); redo(); return; }
+        if (k === 'z') { e.preventDefault(); if (e.shiftKey) void redo(); else void undo(); return; }
+        if (k === 'y') { e.preventDefault(); void redo(); return; }
         if (k === 's') { e.preventDefault(); if (!busy) void save(); return; }
         return; // leave the rest (Ctrl+wheel zoom etc.) alone
       }
@@ -655,7 +728,8 @@ export default function PageEditor({
           break;
         }
         case 'Escape':
-          if (ocrLines || ocrErr) { setOcrLines(null); setOcrErr(''); }
+          if (ctxMenu) { setCtxMenu(null); }
+          else if (ocrLines || ocrErr) { setOcrLines(null); setOcrErr(''); }
           else if (selected != null) setSelected(null);
           else if (mode !== 'edit') setMode('edit');
           break;
@@ -667,6 +741,19 @@ export default function PageEditor({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
+
+  // context menu closes on any click outside it (capture phase: before the
+  // canvas pointerdown handlers run) or on Escape (global keymap above)
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && el.closest('[data-ctxmenu]')) return;
+      setCtxMenu(null);
+    };
+    window.addEventListener('pointerdown', close, true);
+    return () => window.removeEventListener('pointerdown', close, true);
+  }, [ctxMenu]);
 
   // paint one stroke segment on the visible brush layer AND the export mask
   function strokeTo(x: number, y: number) {
@@ -707,6 +794,7 @@ export default function PageEditor({
     ri: number,
     kind: 'move' | 'nw' | 'ne' | 'sw' | 'se',
   ) {
+    if (e.button !== 0) return; // right button opens the context menu
     e.stopPropagation();
     rectDrag.current = { ri, kind, sx: e.clientX, sy: e.clientY, orig: { ...fillRects[ri] } };
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
@@ -747,6 +835,9 @@ export default function PageEditor({
       sub: mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat',
     });
     try {
+      // undo anchor: pre-op blocks + background (the inpaint repaints the
+      // background server-side; undo must be able to push it back)
+      const snap: HistorySnap = { blocks: copyBlocks(blocks), bg: await snapshotBg() };
       // fill boxes join the mask only at apply time (they are live
       // drag/resize objects until then; brush strokes stay painted live)
       if (mode === 'fill' && fillRects.length) {
@@ -775,6 +866,7 @@ export default function PageEditor({
         return;
       }
       clearBrush();
+      pushSnap(snap);
       setToast({
         text: mode === 'fill' ? 'Generative fill diterapkan' : 'Inpaint diterapkan',
         sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
@@ -969,6 +1061,9 @@ export default function PageEditor({
     const elapsed = () => Math.round((Date.now() - t0) / 1000);
     setToast({ text: 'Menerjemahkan ulang halaman…', sub: 'menyiapkan engine' });
     try {
+      // undo anchor BEFORE the engine re-translates the page: undo restores
+      // the pre-retry background AND blocks (history survives the reload)
+      const snap: HistorySnap = { blocks: copyBlocks(blocks), bg: await snapshotBg() };
       const before = await pageMtime();
       const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, {
         method: 'POST',
@@ -988,8 +1083,9 @@ export default function PageEditor({
         await new Promise((r) => setTimeout(r, 3000));
         const now = await pageMtime();
         if (now > before) {
+          pushSnap(snap);
           await loadBases();
-          await load();
+          await load(true);
           onSaved();
           setToast({ text: 'Halaman diterjemahkan ulang', sub: `${elapsed()} detik` });
           setTimeout(() => setToast(null), 4000);
@@ -1058,6 +1154,9 @@ export default function PageEditor({
         setError('Render gagal: ' + (data?.error || res.status));
         return;
       }
+      // the engine rewrites blocks/background artifacts on render — anchor
+      // undo before the rewrite lands so Ctrl+Z puts the editor state back
+      pushUndo();
       setRendered(Array.isArray(data?.renderedRects) ? data.renderedRects : []);
       setImgV(Date.now());
       await loadBases();
@@ -1312,7 +1411,17 @@ export default function PageEditor({
   const boxes = useMemo(() => blocks.map(bboxOf), [blocks]);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-background">
+    <div
+      className="flex-1 min-h-0 flex flex-col bg-background"
+      onContextMenu={(e) => {
+        // keep the native menu on text inputs (copy/paste); everywhere else
+        // the editor owns right-click
+        const el = e.target as HTMLElement | null;
+        if (el && el.closest('input, textarea, select, [contenteditable="true"], button')) return;
+        e.preventDefault();
+        setCtxMenu({ x: e.clientX, y: e.clientY });
+      }}
+    >
         {/* editor toolbar, same shell as the rest of the app */}
         <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
           <Button size="icon-sm" variant="ghost" aria-label="Kembali" title="kembali ke daftar job" onClick={onClose}>
@@ -1533,6 +1642,102 @@ export default function PageEditor({
         {dirty && !busy && (
           <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
         )}
+        {/* right-click menu: the browser/webview menu is suppressed on the
+            canvas, so every canvas-relevant action lives here too */}
+        {ctxMenu && (
+          <div
+            data-ctxmenu
+            className="fixed z-[95] min-w-[230px] rounded-md border bg-card shadow-2xl py-1 text-sm select-none"
+            style={{
+              left: Math.min(ctxMenu.x, window.innerWidth - 246),
+              top: Math.min(ctxMenu.y, window.innerHeight - 380),
+            }}
+          >
+            {[
+              { label: 'Urungkan', key: 'Ctrl+Z', dis: undoN === 0, fn: () => { void undo(); } },
+              { label: 'Ulangi', key: 'Ctrl+Shift+Z', dis: redoN === 0, fn: () => { void redo(); } },
+            ].map((it) => (
+              <button
+                key={it.label}
+                type="button"
+                disabled={it.dis}
+                onClick={() => { it.fn(); setCtxMenu(null); }}
+                className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40"
+              >
+                {it.label}
+                <span className="text-[10px] text-neutral-400">{it.key}</span>
+              </button>
+            ))}
+            <div className="my-1 border-t" />
+            {brushDirty && (
+              <button
+                type="button"
+                onClick={() => { setCtxMenu(null); void applyBrush(); }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <Wand2 className="size-3.5 text-violet-500" />
+                Terapkan inpaint / generative fill
+              </button>
+            )}
+            {brushDirty && (
+              <button
+                type="button"
+                onClick={() => { clearBrush(); setCtxMenu(null); }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <CircleOff className="size-3.5 text-neutral-400" />
+                Hapus coretan / kotak
+              </button>
+            )}
+            <div className="my-1 border-t" />
+            {[
+              { label: 'Mode edit teks', key: 'V', fn: () => setMode('edit') },
+              { label: 'Coretan inpaint', key: 'B', fn: () => setMode('brush') },
+              { label: 'Kotak generative fill', key: '', fn: () => setMode('fill') },
+              { label: 'Kotak teks baru', key: 'M', fn: () => setMode('marquee') },
+              { label: 'Re-OCR region', key: 'O', dis: !origName, fn: () => { if (origName) { setMode('ocr'); setShowOrig(true); } } },
+            ].map((it) => (
+              <button
+                key={it.label}
+                type="button"
+                disabled={!!it.dis}
+                onClick={() => { it.fn(); setCtxMenu(null); }}
+                className={`w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 ${mode === (it.label.startsWith('Mode edit') ? 'edit' : it.label.startsWith('Coretan') ? 'brush' : it.label.startsWith('Kotak generative') ? 'fill' : it.label.startsWith('Kotak teks') ? 'marquee' : 'ocr') ? 'text-sky-600' : ''}`}
+              >
+                {it.label}
+                {it.key && <span className="text-[10px] text-neutral-400">{it.key}</span>}
+              </button>
+            ))}
+            <div className="my-1 border-t" />
+            {origName && (
+              <button
+                type="button"
+                onClick={() => { setShowOrig((v) => !v); setCtxMenu(null); }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                {showOrig ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                {showOrig ? 'Sembunyikan scan asli' : 'Tampilkan scan asli'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => { fitWidth(); setCtxMenu(null); }}
+              className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              Pas lebar
+              <span className="text-[10px] text-neutral-400">0</span>
+            </button>
+            <div className="my-1 border-t" />
+            <button
+              type="button"
+              onClick={() => { setCtxMenu(null); void save(); }}
+              className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              Simpan
+              <span className="text-[10px] text-neutral-400">Ctrl+S</span>
+            </button>
+          </div>
+        )}
         <div
           ref={imgWrapRef}
           data-fontv={fontV}
@@ -1564,6 +1769,7 @@ export default function PageEditor({
                 touchAction: 'none',
               }}
               onPointerDown={(e) => {
+                if (e.button !== 0) return; // right button = context menu, never paint
                 const pt = overlayPos(e);
                 dragPt.current = pt;
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
@@ -1866,6 +2072,7 @@ export default function PageEditor({
               className="flex items-baseline justify-between cursor-move select-none"
               title="tarik untuk memindah panel"
               onPointerDown={(e) => {
+                if (e.button !== 0) return;
                 const ox = panelPos?.x ?? 56;
                 const oy = panelPos?.y ?? Math.max(12, (e.currentTarget.closest('div[class*="relative"]')?.clientHeight ?? 600) - 320);
                 setPanelPos({ x: ox, y: oy });
@@ -2411,6 +2618,7 @@ function BlockBox({
 
   const onPointerDown = (mode: string) => (e: React.PointerEvent) => {
     if (spaceRef.current) return; // Space = pan passthrough, never bracket drag
+    if (e.button !== 0) return; // right button = context menu
     e.preventDefault();
     e.stopPropagation();
     (e.target as Element).setPointerCapture(e.pointerId);
