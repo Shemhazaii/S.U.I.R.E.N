@@ -71,6 +71,59 @@ fn seg_slot() -> std::sync::Arc<std::sync::Mutex<Option<ort::session::Session>>>
         .clone()
 }
 
+/// Release assets for the Er0mangaSeg bar segmentor (ONNX + external data).
+/// Upstream model is Apache-2.0 (https://github.com/Er0manga/Er0mangaSeg);
+/// exported to fixed 1024x1024 opset-17 for this stage.
+const SEG_RELEASE_BASE: &str =
+    "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/er0seg-v1";
+const SEG_ASSETS: [(&str, &str); 2] = [
+    (
+        "er0manga_convnext_tiny_upernet.onnx",
+        "1b0fdbf392b506e246f63cdfeb1e099df692d037ab6e3a0e5cf27d8554e6abb7",
+    ),
+    (
+        "er0manga_convnext_tiny_upernet.onnx.data",
+        "8d32d2f72360ba594255d71eead249a2e73c7fa746c9d35e5a0d8d8c0951c115",
+    ),
+];
+
+/// Fetch the segmentor into `files/models/er0manga/` and verify sha256.
+async fn ensure_seg_model(root: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = root.join("files/models/er0manga");
+    tokio::fs::create_dir_all(&dir).await?;
+    for (name, want) in SEG_ASSETS {
+        let path = dir.join(name);
+        let url = format!("{SEG_RELEASE_BASE}/{name}");
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".part");
+        let tmp = std::path::PathBuf::from(tmp);
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let resp = reqwest::get(&url).await?.error_for_status()?;
+        let mut stream = resp;
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        while let Some(chunk) = stream
+            .chunk()
+            .await
+            .map_err(|e| anyhow::anyhow!("download {name}: {e}"))?
+        {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+            hasher.update(&chunk);
+            downloaded += chunk.len() as u64;
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut file).await?;
+        let got = format!("{:x}", hasher.finalize());
+        anyhow::ensure!(
+            got == want,
+            "downloaded {name} hash mismatch: {got} (want {want}, {downloaded} bytes)"
+        );
+        tokio::fs::rename(&tmp, &path).await?;
+        log::info!("decensor: fetched {name} ({} bytes)", downloaded);
+    }
+    Ok(dir.join(SEG_ASSETS[0].0))
+}
+
 /// Fit the page into SEG_SIZE x SEG keeping aspect, pad with raw 0s (mmseg
 /// pad_val=0 happens BEFORE normalization), convert RGB->BGR, normalize,
 /// CHW float32. Returns (tensor, scale, nw, nh).
@@ -523,13 +576,23 @@ impl Models {
             let root = std::env::var("ENGINE_ROOT")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
-            [
+            let local = [
                 "models/er0manga/er0manga_convnext_tiny_upernet.onnx",
                 "files/models/er0manga/er0manga_convnext_tiny_upernet.onnx",
             ]
             .iter()
             .map(|p| root.join(p))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file());
+            match local {
+                Some(p) => Some(p),
+                None => match ensure_seg_model(&root).await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        log::warn!("decensor: segmentor download failed ({e}), using heuristic");
+                        None
+                    }
+                },
+            }
         } else {
             None
         };
