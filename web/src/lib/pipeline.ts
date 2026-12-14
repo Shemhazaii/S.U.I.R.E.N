@@ -46,7 +46,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorMosaic: false,
   decensorWhitePrompt: '',
   decensorBarGroup: '',
-  decensorBackend: 'qwen_edit',
+  decensorBackend: 'flux2_klein',
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

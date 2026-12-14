@@ -8,7 +8,7 @@
       "description": "Pre-pipeline censor-bar removal",
       "$ref": "#/$defs/DecensorSettings",
       "default": {
-        "backend": "QwenEdit",
+        "backend": "Flux2Klein",
         "bar_group_px": 32,
         "dilate_px": 6,
         "enabled": false,
@@ -125,9 +125,9 @@
       "type": "object",
       "properties": {
         "backend": {
-          "description": "Which diffusion model redraws the bars. `QwenEdit` is the Qwen-Image\nedit pass; `Flux2Klein` runs FLUX.2-klein-9B with the bar-removal LoRA\nat 8 full-strength steps (Urakatsu's recipe), which is what actually\nclears paper-white strokes. Only one sd.cpp context can be resident at\na time, so the stage hands VRAM back when it finishes and the lettering\ninpainter loads its own model afterwards.",
+          "description": "Which diffusion model redraws the bars. `Flux2Klein` runs\nFLUX.2-klein-9B with the bar-removal LoRA at 8 full-strength steps\n(Urakatsu's recipe) and measured >= `QwenEdit` on every decensor\ncontrol (2026-12-14 A/B), so it is the default; `QwenEdit` stays\nselectable for installs that skip the ~11 GB on-demand FLUX weights.\nOnly one sd.cpp context can be resident at a time, so the stage hands\nVRAM back when it finishes and the lettering inpainter loads its own\nmodel afterwards.",
           "$ref": "#/$defs/Inpainter",
-          "default": "QwenEdit"
+          "default": "Flux2Klein"
         },
         "bar_group_px": {
           "description": "Gap (page px) under which separate bars are sent to the model as ONE\ncrop. 0 sends every bar as its own window (more calls, and the model\nnever sees the whole stack it has to continue).",

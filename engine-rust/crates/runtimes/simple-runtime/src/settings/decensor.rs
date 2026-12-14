@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 pub struct DecensorSettings {
     /// Master switch; off keeps pages untouched.
     pub enabled: bool,
-    /// Which diffusion model redraws the bars. `QwenEdit` is the Qwen-Image
-    /// edit pass; `Flux2Klein` runs FLUX.2-klein-9B with the bar-removal LoRA
-    /// at 8 full-strength steps (Urakatsu's recipe), which is what actually
-    /// clears paper-white strokes. Only one sd.cpp context can be resident at
-    /// a time, so the stage hands VRAM back when it finishes and the lettering
-    /// inpainter loads its own model afterwards.
+    /// Which diffusion model redraws the bars. `Flux2Klein` runs
+    /// FLUX.2-klein-9B with the bar-removal LoRA at 8 full-strength steps
+    /// (Urakatsu's recipe) and measured >= `QwenEdit` on every decensor
+    /// control (2026-12-14 A/B), so it is the default; `QwenEdit` stays
+    /// selectable for installs that skip the ~11 GB on-demand FLUX weights.
+    /// Only one sd.cpp context can be resident at a time, so the stage hands
+    /// VRAM back when it finishes and the lettering inpainter loads its own
+    /// model afterwards.
     pub backend: crate::settings::Inpainter,
     /// Load the uncensored Qwen-Image fine-tune for the job's diffusion
     /// context (needed for the model to actually redraw censored anatomy).
@@ -55,9 +57,10 @@ impl Default for DecensorSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            // Qwen-Image edit pass stays the default; FLUX.2-klein is opt-in
-            // because its weights are a ~10 GB on-demand download.
-            backend: crate::settings::Inpainter::QwenEdit,
+            // FLUX.2-klein is the default (measured >= QwenEdit on all
+            // controls, 2026-12-14); its weights stay a ~11 GB on-demand
+            // download, QwenEdit is the no-download fallback.
+            backend: crate::settings::Inpainter::Flux2Klein,
             use_uncensored: true,
             prompt: None,
             white_prompt: None,

@@ -274,6 +274,11 @@ pub fn build_seg_mask(
     // them at all; that detector is purely geometric and runs on the page.
     let refined = seg_bars::bar_mask(&img.data, w, h, &levels, thr);
     let white = seg_white_bars::white_bar_mask(&img.data, w, h);
+    log::info!(
+        "decensor: white-stroke mask -> {} px of {}",
+        white.iter().filter(|&&v| v != 0).count(),
+        w * h
+    );
     // Pixelated (mosaic) censoring is opt-in: measured on our 37-page set it
     // reports 0.4-1.7% of some *uncensored* pages as mosaic — the mask lands on
     // periodic textures (perspective floor planks, dithered grey tone) next to
