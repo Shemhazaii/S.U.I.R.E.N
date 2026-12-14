@@ -148,6 +148,30 @@ impl Models {
                 Err(e) => warn!("proofread pass failed, keeping originals: {e}"),
             }
         }
+
+        // Mirror guard: an inject prompt written for an IMAGE model ("remove
+        // all text...", inpaint prompts) makes instruction-following MT models
+        // echo the source instead of translating. Translation identical to
+        // source on every line is almost never legitimate — say so loudly,
+        // with the usual cause named, instead of silently rendering source
+        // text into the target bubbles.
+        if textblocks_use.len() >= 2 {
+            let identical = textblocks_use
+                .iter()
+                .zip(texts.text.iter())
+                .filter(|(tb, t)| {
+                    // very short lines (SFX, names) legitimately survive as-is
+                    tb.text.trim().chars().count() > 6 && t.trim() == tb.text.trim()
+                })
+                .count();
+            if identical == textblocks_use.len() {
+                warn!(
+                    "translator output mirrors the source on ALL {identical} line(s) — \
+                     the page will stay in the source language. Usual cause: inject prompt \
+                     is an image/inpaint instruction rather than a translation instruction."
+                );
+            }
+        }
         let lang_str = texts
             .lang
             .map(|v| v.to_name().unwrap())

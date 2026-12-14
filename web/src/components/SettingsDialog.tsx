@@ -361,8 +361,13 @@ export function SettingsDialog({
                   onChange={(e) => patchPipe({ injectPrompt: e.target.value })}
                   rows={2}
                   placeholder={t('form.injectPrompt.ph')}
-                  className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+                  className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px]"
                 />
+                {/(remove|hapus)[\s\S]{0,40}(text|teks)|speech bubble|balon (omong|bicara)/i.test(
+                  pipe.injectPrompt
+                ) && (
+                  <p className="text-[11px] text-amber-600">{t('settings.injectPromptWarn')}</p>
+                )}
               </div>
               <label className="flex items-center gap-2 text-xs text-muted-foreground pt-1 border-t border-border/40">
                 <input
