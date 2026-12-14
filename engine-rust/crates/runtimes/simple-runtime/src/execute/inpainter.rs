@@ -158,6 +158,14 @@ impl Models {
             }
         }
 
+        // Hand VRAM back the moment inpaint is done. A resident sd.cpp
+        // context (Qwen-Image ~6.5 GB / FLUX ~5 GB) starves every later
+        // TRT/ORT session on an 8 GB card — observed as bfc_arena 276 MB
+        // allocation failure in the NEXT job after an editor fill. This
+        // function serves both the pipeline stage and inpaint_region, so
+        // releasing here covers both. Reload costs seconds.
+        self.get_inpainter(config.inpainter).release_weights().await;
+
         Ok((base, mask_))
     }
 }
