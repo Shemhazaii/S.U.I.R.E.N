@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
+import { retryOverrideBody } from '@/lib/pipeline';
 
 // extra lettering fonts beyond the two classic choices; codes are the exact
 // engine-registered families ('Comic Shanns Regular' aliases to 'Comic Shanns'
@@ -923,7 +924,11 @@ export default function PageEditor({
     setToast({ text: 'Menerjemahkan ulang halaman…', sub: 'menyiapkan engine' });
     try {
       const before = await pageMtime();
-      const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, { method: 'POST' });
+      const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: retryOverrideBody(),
+      });
       // The framework's 30s HTTP timeout can return 503 while the engine retry
       // keeps running server-side, so non-2xx is NOT proof of failure. Only 4xx
       // (bad job/page, job still running) is a real rejection; anything else is

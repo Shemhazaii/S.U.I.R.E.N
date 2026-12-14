@@ -1284,11 +1284,75 @@ pub async fn inpaint_page(
     }
 }
 
+/// Re-apply live Settings onto a retry: options are snapshotted at submit
+/// time, but fixes made in Settings afterwards (removing a bad inject
+/// prompt, switching inpainter/decensor) should take effect on retry —
+/// otherwise the stale snapshot keeps failing the same way and the user
+/// cannot see why. Empty strings CLEAR the corresponding command field.
+fn apply_retry_overrides(cmd: &mut Value, form: &Value) {
+    for (fk, ck, blank_clears) in [
+        ("injectPrompt", "inject_prompt", true),
+        ("inpaintPrompt", "inpaint_prompt", true),
+        ("decensorPrompt", "decensor_prompt", true),
+        ("decensorWhitePrompt", "decensor_white_prompt", true),
+        ("inpainter", "inpainter", false),
+        ("decensorBackend", "decensor_backend", false),
+        ("translator", "translator", false),
+    ] {
+        if let Some(v) = form.get(fk).and_then(Value::as_str) {
+            if v.is_empty() {
+                if blank_clears {
+                    if let Some(obj) = cmd.as_object_mut() {
+                        obj.remove(ck);
+                    }
+                }
+            } else {
+                cmd[ck] = json!(v);
+            }
+        }
+    }
+    for (fk, ck) in [
+        ("proofread", "proofread"),
+        ("decensor", "decensor"),
+        ("decensorUncensored", "decensor_uncensored"),
+        ("decensorSeg", "decensor_seg"),
+        ("decensorMosaic", "decensor_mosaic"),
+        ("onomatopoeia", "onomatopoeia"),
+        ("onomatopoeiaStyle", "sfx_style"),
+    ] {
+        if let Some(v) = form.get(fk).and_then(Value::as_bool) {
+            cmd[ck] = json!(v);
+        }
+    }
+    for (fk, ck) in [
+        ("decensorSegThreshold", "decensor_seg_threshold"),
+        ("decensorBarGroup", "decensor_bar_group"),
+        ("onomatopoeiaThreshold", "onomatopoeia_threshold"),
+    ] {
+        if let Some(v) = form
+            .get(fk)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            cmd[ck] = json!(v);
+        }
+    }
+    // 'auto' is a web-side concept: keep the concrete snapshot value.
+    for (fk, ck) in [("ocr", "ocr"), ("detector", "detector")] {
+        if let Some(v) = form.get(fk).and_then(Value::as_str) {
+            if !v.is_empty() && v != "auto" {
+                cmd[ck] = json!(v);
+            }
+        }
+    }
+}
+
 pub async fn retry_page(
     suiren: Inject<Suiren>,
     storage: Inject<Storage>,
     registry: Inject<Registry>,
     Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
 ) -> laravel::Result<Response> {
     if !is_safe_name(&job_id) || !is_safe_name(&page) {
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
@@ -1374,6 +1438,9 @@ pub async fn retry_page(
         "retry_page": page,
     });
     apply_job_options(&mut cmd, &job);
+    if let Ok(form) = serde_json::from_slice::<Value>(&body) {
+        apply_retry_overrides(&mut cmd, &form);
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_retry(&job_id);
         warn!("retry dispatch failed: {e}");
@@ -1564,6 +1631,7 @@ pub async fn retry_batch(
     storage: Inject<Storage>,
     registry: Inject<Registry>,
     Params(job_id): Params<String>,
+    body: Bytes,
 ) -> laravel::Result<Response> {
     if !is_safe_name(&job_id) {
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
@@ -1619,6 +1687,9 @@ pub async fn retry_batch(
         "output_folder": output_folder,
     });
     apply_job_options(&mut cmd, &job);
+    if let Ok(form) = serde_json::from_slice::<Value>(&body) {
+        apply_retry_overrides(&mut cmd, &form);
+    }
     match suiren.send(cmd) {
         Ok(()) => {
             registry.update(&job_id, |j| j.status = "SUBMITTED".into());
@@ -1640,6 +1711,7 @@ pub async fn retry_single(
     storage: Inject<Storage>,
     registry: Inject<Registry>,
     Params(job_id): Params<String>,
+    body: Bytes,
 ) -> laravel::Result<Response> {
     if !is_safe_name(&job_id) {
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
@@ -1705,6 +1777,9 @@ pub async fn retry_single(
         "persist_result": false,
     });
     apply_job_options(&mut cmd, &job);
+    if let Ok(form) = serde_json::from_slice::<Value>(&body) {
+        apply_retry_overrides(&mut cmd, &form);
+    }
     match suiren.send(cmd) {
         Ok(()) => {
             registry.update(&job_id, |j| j.status = "SUBMITTED".into());

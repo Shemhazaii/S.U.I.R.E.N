@@ -69,3 +69,11 @@ export function savePipeline(p: Pipeline) {
     /* storage unavailable */
   }
 }
+
+// JSON body for retry requests: the server snapshots options at submit
+// time, so retries re-apply the current Settings on top — fixes made
+// after the job ran (cleared prompts, inpainter switches) take effect.
+// Field names match the service's apply_retry_overrides map.
+export function retryOverrideBody(): string {
+  return JSON.stringify(loadPipeline());
+}

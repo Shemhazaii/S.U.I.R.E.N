@@ -1,3 +1,5 @@
+import { retryOverrideBody } from './pipeline';
+
 export type BatchStatus = {
   jobId: string;
   originalFilename?: string;
@@ -74,7 +76,12 @@ export async function jobAction(
     : apiUrl(`/translations/${job.jobId}`);
   const url = action === 'delete' ? base : `${base}/${action}`;
   try {
-    const res = await fetch(url, { method: action === 'delete' ? 'DELETE' : 'POST' });
+    const res = await fetch(url, {
+      method: action === 'delete' ? 'DELETE' : 'POST',
+      ...(action === 'retry'
+        ? { headers: { 'content-type': 'application/json' }, body: retryOverrideBody() }
+        : {}),
+    });
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
     if (!isDesktop) {
