@@ -327,7 +327,11 @@ async fn run_render_page(cmd: &Value) {
     // batch jobs render into results/<jobId>/translated, single jobs directly
     // under results/<jobId> — probe which layout this job used
     let mut out_dir = results_root.join("translated");
-    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+    // probe the background FILE, not the directories: the editor's composite
+    // upload creates translated/blocks/ without ever writing
+    // translated/backgrounds/, and a directory probe then strands follow-up
+    // inpaint/export requests on a background path that never exists
+    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
         out_dir = results_root.clone();
     }
     let dest = out_dir.join(format!("{page}.png"));
@@ -445,7 +449,11 @@ async fn run_extract_bubbles(cmd: &Value) {
     }
     let results_root = root().join("files").join("results").join(&job_id);
     let mut out_dir = results_root.join("translated");
-    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+    // probe the background FILE, not the directories: the editor's composite
+    // upload creates translated/blocks/ without ever writing
+    // translated/backgrounds/, and a directory probe then strands follow-up
+    // inpaint/export requests on a background path that never exists
+    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
         out_dir = results_root.clone();
     }
     let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
@@ -745,7 +753,11 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
 
     let results_root = root().join("files").join("results").join(&job_id);
     let mut out_dir = results_root.join("translated");
-    if !out_dir.join("backgrounds").is_dir() && !out_dir.join("blocks").is_dir() {
+    // probe the background FILE, not the directories: the editor's composite
+    // upload creates translated/blocks/ without ever writing
+    // translated/backgrounds/, and a directory probe then strands follow-up
+    // inpaint/export requests on a background path that never exists
+    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
         out_dir = results_root.clone();
     }
     let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));

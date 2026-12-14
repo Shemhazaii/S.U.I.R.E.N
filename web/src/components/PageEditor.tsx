@@ -1687,7 +1687,7 @@ export default function PageEditor({
               <select
                 value={fillModel}
                 onChange={(e) => setFillModel(e.target.value)}
-                className="border rounded px-1.5 py-1 bg-white text-[11px]"
+                className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
               >
                 <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
                 <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
@@ -1702,7 +1702,7 @@ export default function PageEditor({
                 onChange={(e) => setFillPrompt(e.target.value)}
                 rows={2}
                 placeholder="kosong = default: hapus sensor, isi background"
-                className="border rounded px-1.5 py-1 bg-white text-[11px] resize-none"
+                className="border rounded px-1.5 py-1 bg-white text-neutral-900 placeholder:text-neutral-500 text-[11px] resize-none"
               />
             </label>
             <div className="flex gap-1.5 pt-0.5">
