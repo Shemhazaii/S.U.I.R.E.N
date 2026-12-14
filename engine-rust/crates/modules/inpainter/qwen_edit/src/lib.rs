@@ -39,6 +39,12 @@ const SIGMAS: [f32; STEPS as usize] = [
     1.0, 0.84623112, 0.75270081, 0.67449503, 0.58189548, 0.44359053, 0.24747601, 0.0,
 ];
 const VAE_TILE: u32 = 512;
+// The uncensored Omni fine-tune is a full (non-distilled) Qwen-Image-2.1.
+// The 8-step turbo schedule under-guides it so badly that added content is
+// ignored outright (empirically: fails even at "red apple"); it needs the
+// classifier-free path on the default flow schedule.
+const FULL_STEPS: u32 = 28;
+const FULL_CFG: f32 = 3.5;
 
 /// Prebuilt library asset URL, pinned to the release above. Built from
 /// literals per target so it stays a `&'static str` for ModelSource.
@@ -592,7 +598,7 @@ impl Inpainter for QwenEditInpainter {
 
             // sd.cpp generation, serialized process-wide
             let seed = seed_base.wrapping_add(n as u32);
-            let params = ImageParams::new(prompt.clone())
+            let base = ImageParams::new(prompt.clone())
                 .negative_prompt(
                     options
                         .negative
@@ -601,14 +607,23 @@ impl Inpainter for QwenEditInpainter {
                         .unwrap_or_else(|| DEFAULT_NEGATIVE.to_owned()),
                 )
                 .size(gw, gh)
-                .references(vec![reference])
-                .cfg(1.0)
-                .sample_method(SampleMethod::Euler)
-                .steps(STEPS)
-                .sigmas(&SIGMAS)
-                .vae_tile(VAE_TILE)
-                .seed(seed as i64)
-                .count(1);
+                .references(vec![reference]);
+            let params = if self.uncensored.load(std::sync::atomic::Ordering::Relaxed) {
+                base.cfg(FULL_CFG)
+                    .sample_method(SampleMethod::Euler)
+                    .steps(FULL_STEPS)
+                    .vae_tile(VAE_TILE)
+                    .seed(seed as i64)
+                    .count(1)
+            } else {
+                base.cfg(1.0)
+                    .sample_method(SampleMethod::Euler)
+                    .steps(STEPS)
+                    .sigmas(&SIGMAS)
+                    .vae_tile(VAE_TILE)
+                    .seed(seed as i64)
+                    .count(1)
+            };
             let started = std::time::Instant::now();
             log::info!(
                 "diffusion generate {}/{}: {}x{} (crop {}x{} @ {},{}) seed={}",
