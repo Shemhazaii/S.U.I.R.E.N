@@ -203,6 +203,10 @@ pub struct BatchForm {
     /// Decensor edit model: "flux2_klein" or "qwen_edit"; empty/unknown =
     /// engine default backend.
     pub decensorBackend: Option<String>,
+    /// Pipeline subset for "edit only" runs: comma list of "translate" and
+    /// "finish" (finish = inpaint + render). Detection/OCR always run.
+    /// Empty or both = full pipeline.
+    pub stages: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -399,6 +403,7 @@ pub async fn submit_single(
         job_id: job_id.clone(),
         kind: "single".into(),
         original_filename: Some(client_name),
+        stages: None,
         source_lang: lang(form.sourceLang, "ja"),
         target_lang: lang(form.targetLang, "en"),
         translator: lang(form.translator, "offline"),
@@ -607,6 +612,7 @@ pub async fn submit_batch(
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or(client_name),
         ),
+        stages: stages_choice(form.stages),
         source_lang: lang(form.sourceLang, "ja"),
         target_lang: lang(form.targetLang, "en"),
         translator: lang(form.translator, "offline"),
@@ -1284,6 +1290,115 @@ pub async fn inpaint_page(
     }
 }
 
+/// Run a subset of pipeline stages on an already-processed page, in place:
+/// detect / ocr / translate / inpaint (editor stage panel). The engine
+/// reads the page's own artifacts (blocks JSON, background PNG) so this
+/// handler only validates, attaches the job's stored options, and waits.
+pub async fn stage_page(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let job = match registry.get(&job_id) {
+        Some(job) if job.kind == "batch" || job.kind == "single" => job,
+        _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
+    };
+    if job.status != "COMPLETED" && job.status != "FAILED" {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "Cannot run stages while the job is running",
+        ));
+    }
+    let form: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let mut stages: Vec<String> = form
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(|x| x.trim().to_lowercase()))
+                .filter(|s| matches!(s.as_str(), "detect" | "ocr" | "translate" | "inpaint"))
+                .collect()
+        })
+        .unwrap_or_default();
+    stages.sort();
+    stages.dedup();
+    if stages.is_empty() {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "body must be {stages: [detect|ocr|translate|inpaint, ...]}",
+        ));
+    }
+    if !storage.results(&job_id).is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let rx = suiren.begin_render(&job_id, &page);
+    let mut cmd = json!({
+        "type": "stage_page",
+        "job_id": job_id,
+        "page": page,
+        "source_lang": job.source_lang,
+        "target_lang": job.target_lang,
+        "translator": job.translator,
+    });
+    if let Some(m) = form.get("inpaintModel").and_then(Value::as_str) {
+        if !m.is_empty() {
+            cmd["inpaint_model"] = json!(m);
+        }
+    }
+    if let Some(p) = form.get("prompt").and_then(Value::as_str) {
+        if !p.trim().is_empty() {
+            cmd["prompt"] = json!(p);
+        }
+    }
+    apply_job_options(&mut cmd, &job);
+    // After apply_job_options: that helper carries the JOB's folder-stage
+    // subset ("stages" = translate/finish opt-outs); the per-page stage
+    // command reuses the field name with its own [detect|ocr|...] list.
+    cmd["stages"] = json!(stages);
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        warn!("stage dispatch failed: {e}");
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch stage run: {e}"),
+        ));
+    }
+    // A diffusion inpaint stage reloads a multi-GB model on first use;
+    // cheap stages share the same generous budget (the engine reports back).
+    let budget = if stages.iter().any(|s| s == "inpaint") {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(900)
+    };
+    match timeout(budget, rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                warn!("stage run failed: {job_id} {page}: {err}");
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "stages": stages,
+                "ok": true,
+            })))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Engine stage run timed out",
+            ))
+        }
+    }
+}
+
 /// Re-apply live Settings onto a retry: options are snapshotted at submit
 /// time, but fixes made in Settings afterwards (removing a bad inject
 /// prompt, switching inpainter/decensor) should take effect on retry —
@@ -1487,9 +1602,35 @@ pub async fn retry_page(
 // delete / retry / continue for whole jobs (the per-page retry endpoint
 // above stays the editor's tool; these operate on the job as a unit).
 
+/// Sanitize the form's "stages" field. ABSENT = full pipeline (None). A
+/// present list — including the literal "none" (empty multipart values are
+/// dropped by actix) — means the user opted OUT of stages ("edit only"
+/// prep jobs); the full set normalizes back to None.
+fn stages_choice(v: Option<String>) -> Option<Vec<String>> {
+    let raw = v?;
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s == "translate" || s == "finish")
+        .collect();
+    list.sort();
+    list.dedup();
+    if list == vec!["finish".to_string(), "translate".to_string()] {
+        None
+    } else {
+        Some(list)
+    }
+}
+
 /// Mirrors the option fields the submit handlers put on engine commands so
 /// retry/continue reuse exactly the persisted pipeline config.
 fn apply_job_options(cmd: &mut Value, job: &JobView) {
+    if let Some(s) = &job.stages {
+        cmd["stages"] = json!(s);
+    }
     if let Some(f) = &job.font_family {
         cmd["options"] = json!({ "font_family": f });
     }

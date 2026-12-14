@@ -886,6 +886,375 @@ fn root() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// --- editor stage runner (stage_page) -------------------------------------
+/// Re-runs a SUBSET of the pipeline on an already-processed page, in place:
+/// artifacts (blocks JSON / backgrounds PNG / originals) are read from the
+/// job's results dir, the selected stages run in pipeline order, and the
+/// artifacts are written back. Lets the editor redo detection without a
+/// full retry, re-OCR after box edits, translate edited source text, or
+/// re-inpaint after boxes moved — per page or per selected stage only.
+fn quad_pts_f(quad: &[interface_detector::textlines::MyPoint; 4]) -> [(f64, f64); 4] {
+    [
+        (quad[0].x as f64, quad[0].y as f64),
+        (quad[1].x as f64, quad[1].y as f64),
+        (quad[2].x as f64, quad[2].y as f64),
+        (quad[3].x as f64, quad[3].y as f64),
+    ]
+}
+
+fn block_quads_f(b: &textline_merge::TextBlock) -> Vec<[(f64, f64); 4]> {
+    b.lines.iter().map(quad_pts_f).collect()
+}
+
+fn in_quad(q: &[(f64, f64); 4], x: f64, y: f64) -> bool {
+    // convex quad containment: consistent cross-product signs on every edge
+    let mut pos = false;
+    let mut neg = false;
+    for i in 0..4 {
+        let (ax, ay) = q[i];
+        let (bx, by) = q[(i + 1) % 4];
+        let c = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if c > 0.0 {
+            pos = true;
+        } else if c < 0.0 {
+            neg = true;
+        }
+        if pos && neg {
+            return false;
+        }
+    }
+    true
+}
+
+fn block_center(b: &textline_merge::TextBlock) -> (f64, f64) {
+    let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0.0f64);
+    for q in &b.lines {
+        for p in q {
+            sx += p.x as f64;
+            sy += p.y as f64;
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        (0.0, 0.0)
+    } else {
+        (sx / n, sy / n)
+    }
+}
+
+fn block_contains(b: &textline_merge::TextBlock, x: f64, y: f64) -> bool {
+    block_quads_f(b).iter().any(|q| in_quad(q, x, y))
+}
+
+fn block_bbox_i(b: &textline_merge::TextBlock) -> (i64, i64, i64, i64) {
+    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for q in &b.lines {
+        for p in q {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Rasterize every block line quad (slightly inflated) into a page mask.
+fn fill_block_mask(mdata: &mut [u8], w: u32, h: u32, blocks: &[textline_merge::TextBlock]) -> usize {
+    let mut painted = 0usize;
+    for b in blocks {
+        for quad in &b.lines {
+            let q = quad_pts_f(quad);
+            // inflate ~10% around the quad center so glyph edges/descenders
+            // are inside the mask (the pipeline mask was dilated the same way)
+            let cx = (q[0].0 + q[1].0 + q[2].0 + q[3].0) / 4.0;
+            let cy = (q[0].1 + q[1].1 + q[2].1 + q[3].1) / 4.0;
+            let q: [(f64, f64); 4] = [
+                (cx + (q[0].0 - cx) * 1.1, cy + (q[0].1 - cy) * 1.1),
+                (cx + (q[1].0 - cx) * 1.1, cy + (q[1].1 - cy) * 1.1),
+                (cx + (q[2].0 - cx) * 1.1, cy + (q[2].1 - cy) * 1.1),
+                (cx + (q[3].0 - cx) * 1.1, cy + (q[3].1 - cy) * 1.1),
+            ];
+            let x0 = q.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+            let y0 = q.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+            let x1 = q.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).min(w as f64 - 1.0) as u32;
+            let y1 = q.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(h as f64 - 1.0) as u32;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if in_quad(&q, x as f64 + 0.5, y as f64 + 0.5) {
+                        mdata[(y * w + x) as usize] = 255;
+                    }
+                }
+            }
+            painted += 1;
+        }
+    }
+    painted
+}
+
+async fn run_stage_page(models: &mut Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let bad = |e: String| {
+        emit(&json!({
+            "type": "manga_stage_error", "job_id": job_id, "page": page, "error": e,
+        }));
+        emit_status_idle();
+    };
+    if job_id.is_empty() || !page_ok {
+        bad("bad job_id or page name".into());
+        return;
+    }
+    let wanted: Vec<String> = cmd
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect())
+        .unwrap_or_default();
+    const VALID: [&str; 4] = ["detect", "ocr", "translate", "inpaint"];
+    if wanted.is_empty() || wanted.iter().any(|s| !VALID.contains(&s.as_str())) {
+        bad("stages must be a subset of [detect, ocr, translate, inpaint]".into());
+        return;
+    }
+    let has = |s: &str| wanted.iter().any(|v| v == s);
+    info!("stage_page job start: {job_id} page={page} stages={wanted:?}");
+    emit_status_busy(&job_id, "stage", &page, "stage");
+
+    let result: Result<(), String> = async {
+        let settings = build_settings(cmd)?;
+        let results_root = root().join("files").join("results").join(&job_id);
+        let mut out_dir = results_root.join("translated");
+        if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
+            out_dir = results_root.clone();
+        }
+        let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
+        let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+        let orig_path = [
+            results_root.join("translated").join("originals").join(format!("{page}.png")),
+            results_root.join("originals").join(format!("{page}.png")),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if !blocks_path.is_file() && !bg_path.is_file() && orig_path.is_none() {
+            return Err(format!("no page artifacts found for page {page} (job {job_id})"));
+        }
+        let mut blocks: Vec<textline_merge::TextBlock> = match tokio::fs::read(&blocks_path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("blocks json: {e}"))?,
+            Err(_) => Vec::new(),
+        };
+        let save_blocks = |blocks: &[textline_merge::TextBlock]| -> Result<(), String> {
+            if let Some(dir) = blocks_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::write(&blocks_path, serde_json::to_vec(blocks).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("save blocks: {e}"))
+        };
+
+        // Base image for detect/ocr: the current (inpaint-clean) background
+        // so re-runs never fight bar pixels or already-painted holes; the
+        // original scan is the fallback for pages with no background yet.
+        let base_src = if bg_path.is_file() {
+            bg_path.clone()
+        } else {
+            orig_path.clone().ok_or("no base image for page")?
+        };
+        let ip: crate::execute::ImageProcessor =
+            std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+
+        if has("detect") {
+            let full = image::load_from_memory(
+                &tokio::fs::read(&base_src).await.map_err(|e| format!("read base: {e}"))?,
+            )
+            .map_err(|e| format!("open base: {e}"))?;
+            let (img, alpha) = interface_image::RawImage::rgba(full);
+            let _ = alpha;
+            let det = models
+                .run_detector(&img, &settings.detector, &ip)
+                .await
+                .map_err(|e| format!("detect: {e}"))?;
+            let old = std::mem::take(&mut blocks);
+            let mut fresh: Vec<textline_merge::TextBlock> = Vec::new();
+            for q in det.textlines {
+                let pts = q.pts();
+                if pts.len() != 4 {
+                    continue;
+                }
+                let quad = [pts[0], pts[1], pts[2], pts[3]];
+                let mut b = textline_merge::TextBlock::review_stub(quad, q.score());
+                let (cx, cy) = block_center(&b);
+                // carry human text/translations/styles into the new box
+                if let Some(o) = old.iter().find(|o| block_contains(o, cx, cy)) {
+                    b.text = o.text.clone();
+                    b.source_text = o.source_text.clone();
+                    b.translations = o.translations.clone();
+                    b.font_size = o.font_size;
+                    b.fixed_size = o.fixed_size;
+                    b.angle = o.angle;
+                    b.skew_x = o.skew_x;
+                    b.onomatopoeia = o.onomatopoeia;
+                    b.fg_color = o.fg_color.clone();
+                    b.bg_color = o.bg_color.clone();
+                    b.bubble_polygon = o.bubble_polygon.clone();
+                }
+                fresh.push(b);
+            }
+            // keep manually added boxes that no new detection covers
+            for o in old {
+                let (cx, cy) = block_center(&o);
+                if !fresh.iter().any(|n| block_contains(n, cx, cy)) {
+                    fresh.push(o);
+                }
+            }
+            blocks = fresh;
+            save_blocks(&blocks)?;
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "detect", "blocks": blocks.len()}));
+        }
+
+        if has("ocr") {
+            let full = image::load_from_memory(
+                &tokio::fs::read(&base_src).await.map_err(|e| format!("read base: {e}"))?,
+            )
+            .map_err(|e| format!("open base: {e}"))?;
+            let (img, alpha) = interface_image::RawImage::rgba(full);
+            let _ = alpha;
+            let mut done = 0usize;
+            for b in blocks.iter_mut() {
+                let (x0, y0, x1, y1) = block_bbox_i(b);
+                let (w, h) = (x1 - x0, y1 - y0);
+                if w < 8 || h < 8 {
+                    continue;
+                }
+                let quad = interface_detector::textlines::Quadrilateral::from_rect(x0, y0, w, h, 1.0, h > w);
+                let areas = vec![std::sync::Arc::new(parking_lot::Mutex::new(quad))];
+                let lines = models
+                    .run_ocr(&img, &areas, &settings.ocr, &None, &ip)
+                    .await
+                    .map_err(|e| format!("ocr: {e}"))?;
+                let joined: Vec<String> =
+                    lines.iter().map(|l| l.text.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                if joined.is_empty() {
+                    continue;
+                }
+                let src = joined.join(if h > w { "\n" } else { " " });
+                if b.source_text.is_none() {
+                    b.source_text = Some(b.text.clone());
+                }
+                // the scan's new text replaces the source; the drawn text is
+                // only reset when there is no translation to keep
+                if b.translations.is_empty() {
+                    b.text = src.clone();
+                }
+                b.source_text = Some(src);
+                done += 1;
+            }
+            save_blocks(&blocks)?;
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "ocr", "blocks": done}));
+        }
+
+        if has("translate") {
+            if blocks.is_empty() {
+                return Err("translate: no blocks on this page".into());
+            }
+            apply_custom_openai(models, cmd).await?;
+            for b in blocks.iter_mut() {
+                if b.source_text.is_none() {
+                    b.source_text = Some(b.text.clone());
+                }
+            }
+            blocks = models
+                .run_translators(blocks, &settings.translator)
+                .await
+                .map_err(|e| format!("translate: {e}"))?;
+            // surface the newest translation as the drawn text (same rule as
+            // save_page_artifacts)
+            for b in blocks.iter_mut() {
+                if let Some(k) = b.translations.get("last_trans").cloned() {
+                    if let Some(v) = b.translations.get(&k).cloned() {
+                        if !v.trim().is_empty() {
+                            b.text = v;
+                        }
+                    }
+                }
+            }
+            save_blocks(&blocks)?;
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
+        }
+
+        if has("inpaint") {
+            let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
+            let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
+            let (w, h) = (bg_img.width(), bg_img.height());
+            let mut mdata = vec![0u8; (w as usize) * (h as usize)];
+            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
+                return Err("inpaint: no text boxes on this page".into());
+            }
+            let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
+            let rgb = bg_img.to_rgb8();
+            let raw = interface_image::RawImage {
+                data: rgb.into_raw(),
+                width: w as u16,
+                height: h as u16,
+                channels: 3,
+            };
+            // explicit editor model wins (fillModel + prompt from the panel);
+            // otherwise the job's stored inpainter config is used
+            let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
+                Some(m) => crate::settings::InpainterSettings {
+                    inpainting_size: 1024,
+                    inpainter: match m {
+                        "lama_large" => crate::settings::Inpainter::LamaLarge,
+                        "lama_mpe" => crate::settings::Inpainter::LamaMpe,
+                        "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
+                        "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                        _ => crate::settings::Inpainter::LamaAot,
+                    },
+                    prompt: cmd["prompt"]
+                        .as_str()
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty()),
+                    variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
+                    windowed_inpaint: false,
+                    tiered_cleanup: false,
+                    ..Default::default()
+                },
+                None => settings.inpainter,
+            };
+            let (out, _) = models
+                .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+                .await
+                .map_err(|e| format!("inpaint: {e}"))?;
+            let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+                .ok_or("output buffer")?;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .map_err(|e| format!("encode: {e}"))?;
+            if let Some(dir) = bg_path.parent() {
+                let _ = tokio::fs::create_dir_all(dir).await;
+            }
+            tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
+        }
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            info!("stage_page done: {job_id} page={page} stages={wanted:?}");
+            emit(&json!({"type": "manga_stage_result", "job_id": job_id, "page": page, "stages": wanted}));
+        }
+        Err(e) => {
+            warn!("stage_page failed: {job_id} page={page}: {e}");
+            emit(&json!({"type": "manga_stage_error", "job_id": job_id, "page": page, "error": e}));
+        }
+    }
+    emit_status_idle();
+}
+
 const SUPPORTED_BACKENDS: [&str; 4] = ["offline", "google", "custom_openai", "local_llama"];
 
 /// BYOK + self-heal: if the submit carries `custom_openai` overrides, rebuild
@@ -1459,6 +1828,20 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
     info!(
         "batch stage chunk: {stage_chunk}/{total} page(s) resident (budgeted RAM between passes)"
     );
+    // Optional stage subset for "prep-only" jobs: the submit form can drop
+    // translate and/or the inpaint+render pass so the user gets editable
+    // blocks (detect + OCR always run) without paying for the heavy tail.
+    // Absent stages == full pipeline (default).
+    let stage_sel: Vec<String> = cmd
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect())
+        .unwrap_or_else(|| vec!["translate".into(), "finish".into()]);
+    let run_translate = stage_sel.iter().any(|s| s == "translate");
+    let run_finish = stage_sel.iter().any(|s| s == "finish");
+    if !run_translate || !run_finish {
+        info!("folder stages subset active: translate={run_translate} finish={run_finish}");
+    }
     for chunk_start in (0..total).step_by(stage_chunk) {
         let end = (chunk_start + stage_chunk).min(total);
 
@@ -1539,6 +1922,9 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
         // and stays loaded for all pages of the chunk (fit-to-free against
         // VRAM that no inpaint stage is currently holding).
         for (i, slot) in states.iter_mut().enumerate() {
+            if !run_translate {
+                break;
+            }
             let Some(page) = slot else { continue };
             let idx = chunk_start + i;
             state_mut(|st| {
@@ -1565,6 +1951,64 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
         local_llama::release();
 
         // ---- pass C: inpaint + render ----
+        if !run_finish {
+            // prep-only job: persist editable artifacts without touching the
+            // background or rendering text — the original scan is the page
+            // and the (translated or source) blocks drive the editor.
+            for (i, slot) in states.into_iter().enumerate() {
+                let Some(page) = slot else { continue };
+                let idx = chunk_start + i;
+                let img_path = &entries[idx];
+                let rel = img_path.strip_prefix(root()).unwrap_or(img_path).to_string_lossy().to_string();
+                let stem = &stems[idx];
+                let dest = out_dir.join(format!("{stem}.png"));
+                let outcome: Result<(), String> = async {
+                    let blocks_dir = out_dir.join("blocks");
+                    let bg_dir = out_dir.join("backgrounds");
+                    let orig_dir = out_dir.join("originals");
+                    tokio::fs::create_dir_all(&blocks_dir).await.map_err(|e| e.to_string())?;
+                    tokio::fs::create_dir_all(&bg_dir).await.map_err(|e| e.to_string())?;
+                    tokio::fs::create_dir_all(&orig_dir).await.map_err(|e| e.to_string())?;
+                    let bytes = tokio::fs::read(img_path).await.map_err(|e| e.to_string())?;
+                    tokio::fs::write(orig_dir.join(format!("{stem}.png")), bytes.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tokio::fs::write(
+                        blocks_dir.join(format!("{stem}.json")),
+                        serde_json::to_vec(&page.textblocks).map_err(|e| e.to_string())?,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let full = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                    full.save(&bg_dir.join(format!("{stem}.png")).as_path()).map_err(|e| e.to_string())?;
+                    full.save(&dest).map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+                .await;
+                match outcome {
+                    Ok(()) => {
+                        succeeded += 1;
+                        let rel_out = dest.strip_prefix(root()).unwrap_or(&dest).to_string_lossy().to_string();
+                        emit(&json!({
+                            "type": "manga_folder_image_complete",
+                            "job_id": job_id, "image_path": rel,
+                            "image_index": idx, "total_images": total,
+                            "output_path": rel_out,
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        error!("folder image prep-only failed: {img_path:?}: {e}");
+                        emit(&json!({
+                            "type": "manga_folder_image_failed",
+                            "job_id": job_id, "image_path": rel,
+                            "image_index": idx, "total_images": total,
+                        }));
+                    }
+                }
+            }
+            continue;
+        }
         for (i, slot) in states.into_iter().enumerate() {
             let Some(page) = slot else { continue };
             let idx = chunk_start + i;
@@ -1639,6 +2083,7 @@ enum Job {
     InpaintRegion(Value),
     Bubbles(Value),
     OcrRegion(Value),
+    Stage(Value),
 }
 
 async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
@@ -1745,6 +2190,9 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         "ocr_region" => {
             let _ = job_tx.send(Job::OcrRegion(msg.clone()));
         }
+        "stage_page" => {
+            let _ = job_tx.send(Job::Stage(msg.clone()));
+        }
         other => {
             info!("ignoring command: {other}");
         }
@@ -1818,6 +2266,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::InpaintRegion(cmd) => run_inpaint_region(&models, &cmd).await,
                 Job::Bubbles(cmd) => run_extract_bubbles(&cmd).await,
                 Job::OcrRegion(cmd) => run_ocr_region(&mut models, &cmd).await,
+                Job::Stage(cmd) => run_stage_page(&mut models, &cmd).await,
             }
         }
     });

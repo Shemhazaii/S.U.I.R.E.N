@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Cpu, Languages, Palette, ScanText, Settings, Sparkles, Type } from 'lucide-react';
+import { Cpu, Languages, ListChecks, Palette, ScanText, Settings, Sparkles, Type } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -284,6 +284,31 @@ export function SettingsDialog({
                   onChange={(e) => patchPipe({ proofread: e.target.checked })}
                 />
                 {t('form.proofread')}
+              </label>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
+            <div className="text-sm mb-0.5 flex items-center gap-1.5">
+              <ListChecks className="size-4 text-muted-foreground" /> {t('settings.stageCard')}
+            </div>
+            <p className="text-xs text-muted-foreground mb-2">{t('settings.stageCardHint')}</p>
+            <div className="grid gap-2">
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={pipe.stageTranslate}
+                  onChange={(e) => patchPipe({ stageTranslate: e.target.checked })}
+                />
+                {t('settings.stageTranslate')}
+              </label>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={pipe.stageFinish}
+                  onChange={(e) => patchPipe({ stageFinish: e.target.checked })}
+                />
+                {t('settings.stageFinish')}
               </label>
             </div>
           </div>

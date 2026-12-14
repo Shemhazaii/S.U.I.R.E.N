@@ -14,7 +14,7 @@ const EXTRA_FONTS = FONTS.filter(
 );
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, SquareDashed,
+  ListChecks, MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -252,6 +252,13 @@ export default function PageEditor({
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
+  // stage-subset runner: re-run only the checked pipeline stages in place
+  // (engine edits its own blocks/background artifacts), per page or all pages
+  const [stagePanel, setStagePanel] = useState(false);
+  const [stageSel, setStageSel] = useState({ detect: false, ocr: false, translate: false, inpaint: false });
+  const [stageScope, setStageScope] = useState<'page' | 'all'>('page');
+  const [stageBusy, setStageBusy] = useState(false);
+  const [stageProg, setStageProg] = useState('');
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   // region re-OCR tool: engine output lines + popup state
   const [ocrBusy, setOcrBusy] = useState(false);
@@ -1110,6 +1117,76 @@ export default function PageEditor({
     }
   }
 
+  // run ONLY the checked pipeline stages, in place: the engine edits its
+  // own artifacts (blocks JSON / background PNG) and nothing else is
+  // redone — detection redo without a full retry, re-OCR after box edits,
+  // re-translate edited source text, re-inpaint every text box. Scope can
+  // be this page or every page (sequenced one page at a time).
+  async function runStages() {
+    const stages = (['detect', 'ocr', 'translate', 'inpaint'] as const).filter((s) => stageSel[s]);
+    if (!stages.length || stageBusy || busy || retrying) return;
+    const targets =
+      stageScope === 'all' && pageList && pageList.length > 1
+        ? pageList.map((p) => p.key)
+        : [page];
+    setStageBusy(true);
+    setError('');
+    let failed = '';
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        setStageProg(`${stages.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`);
+        const isCurrent = targets[i] === page;
+        // undo anchor for the CURRENT page only (a snapshot of another
+        // page's state would not restore correctly from this canvas)
+        const snap: HistorySnap | null = isCurrent
+          ? { blocks: copyBlocks(blocks), bg: await snapshotBg() }
+          : null;
+        const body: Record<string, unknown> = { stages };
+        if (stages.includes('inpaint')) {
+          // the fill panel's model/prompt carry over to the batch inpaint
+          body.inpaintModel = fillModel;
+          if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
+        }
+        try {
+          const res = await fetch(`${apiUrl}/stage/${encodeURIComponent(targets[i])}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            failed = `${targets[i]}: ${data?.error || res.status}`;
+            if (snap?.bg) URL.revokeObjectURL(snap.bg);
+            break;
+          }
+        } catch {
+          failed = `${targets[i]}: jaringan terputus`;
+          if (snap?.bg) URL.revokeObjectURL(snap.bg);
+          break;
+        }
+        if (snap) pushSnap(snap);
+        if (isCurrent) {
+          await loadBases();
+          setImgV(Date.now());
+        }
+      }
+    } finally {
+      setStageBusy(false);
+      setStageProg('');
+      await load(true);
+      onSaved();
+    }
+    if (failed) {
+      setError('Tahap gagal di halaman ' + failed);
+    } else {
+      setToast({
+        text: 'Tahap selesai',
+        sub: `${stages.map(stageLabel).join(' → ')} · ${targets.length} halaman`,
+      });
+      setTimeout(() => setToast(null), 6000);
+    }
+  }
+
   // engine-quality render (cosmic-text shaping, balanced wrap): secondary path
   async function saveEngine() {
     setBusy(true);
@@ -1507,6 +1584,15 @@ export default function PageEditor({
             >
               <Wand2 className="size-3.5 mr-1.5" /> Render
             </Button>
+            <Button
+              size="sm"
+              variant={stagePanel ? 'default' : 'outline'}
+              onClick={() => setStagePanel((v) => !v)}
+              disabled={busy || retrying || stageBusy}
+              title="jalankan sebagian tahap pipeline saja (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
+            >
+              <ListChecks className="size-3.5 mr-1.5" /> Tahap
+            </Button>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
             <Button
               size="icon-sm"
@@ -1561,6 +1647,61 @@ export default function PageEditor({
             </Button>
           </div>
         </div>
+
+        {stagePanel && (
+          <div className="border-b border-border/60 bg-muted/20 px-3 py-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+            <span className="text-muted-foreground">Jalankan tahap saja:</span>
+            {(
+              [
+                ['detect', 'Deteksi ulang teks'],
+                ['ocr', 'OCR ulang'],
+                ['translate', 'Terjemahkan ulang'],
+                ['inpaint', 'Inpaint kotak teks'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <label key={k} className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stageSel[k]}
+                  disabled={stageBusy}
+                  onChange={(e) => setStageSel((s) => ({ ...s, [k]: e.target.checked }))}
+                />
+                {lbl}
+              </label>
+            ))}
+            <span className="flex items-center gap-3 ml-auto">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="stage-scope"
+                  checked={stageScope === 'page'}
+                  disabled={stageBusy}
+                  onChange={() => setStageScope('page')}
+                />
+                halaman ini
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="stage-scope"
+                  checked={stageScope === 'all'}
+                  disabled={stageBusy || !pageList || pageList.length < 2}
+                  onChange={() => setStageScope('all')}
+                />
+                semua halaman ({pageList?.length || 1})
+              </label>
+            </span>
+            {stageSel.inpaint && (
+              <span className="text-muted-foreground">
+                fill: {fillModel}
+                {fillPrompt.trim() ? ` · "${fillPrompt.trim().slice(0, 40)}"` : ' · prompt default'}
+              </span>
+            )}
+            <Button size="sm" onClick={runStages} disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}>
+              {stageBusy ? stageProg || 'Memproses…' : 'Jalankan'}
+            </Button>
+          </div>
+        )}
 
         <div className="flex-1 min-h-0 flex">
         {/* page rail (thumbnails + active accent) */}
@@ -1656,6 +1797,7 @@ export default function PageEditor({
             {[
               { label: 'Urungkan', key: 'Ctrl+Z', dis: undoN === 0, fn: () => { void undo(); } },
               { label: 'Ulangi', key: 'Ctrl+Shift+Z', dis: redoN === 0, fn: () => { void redo(); } },
+              { label: 'Jalankan sebagian tahap…', key: '', fn: () => setStagePanel(true) },
             ].map((it) => (
               <button
                 key={it.label}

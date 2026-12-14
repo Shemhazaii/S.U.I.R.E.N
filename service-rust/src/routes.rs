@@ -123,6 +123,13 @@ pub fn routes(route: &mut Router) {
             .middleware(Timeout::after(route_secs(1_900)));
         route
             .post(
+                "/v1/translations/batch/{jobId}/stage/{page}",
+                handlers::stage_page,
+            )
+            .middleware(LimitBody::megabytes(4))
+            .middleware(Timeout::after(route_secs(1_900)));
+        route
+            .post(
                 "/v1/translations/batch/{jobId}/retry/{page}",
                 handlers::retry_page,
             )

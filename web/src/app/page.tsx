@@ -219,6 +219,17 @@ export default function Dashboard() {
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter.startsWith('diffusion')) form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
+    // "edit only" jobs: omit translate and/or the inpaint+render tail —
+    // detection + OCR always run, everything else is opt-out (see Settings).
+    // Batch only: single-image jobs stay full-pipeline.
+    if (isZip && (!pipe.stageTranslate || !pipe.stageFinish)) {
+      const st: string[] = [];
+      if (pipe.stageTranslate) st.push('translate');
+      if (pipe.stageFinish) st.push('finish');
+      // Empty multipart values get dropped server-side; "none" is the
+      // explicit prep-only sentinel.
+      form.append('stages', st.length ? st.join(',') : 'none');
+    }
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);

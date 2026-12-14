@@ -95,6 +95,11 @@ pub struct JobView {
     /// (None = engine default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_bar_group: Option<u32>,
+    /// Selected pipeline stages for "edit only" jobs: subset of
+    /// ["translate", "finish"] ("finish" = inpaint + render pass).
+    /// None = full pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Vec<String>>,
     /// Decensor edit model: "flux2_klein" or "qwen_edit"
     /// (None = engine default backend). Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]

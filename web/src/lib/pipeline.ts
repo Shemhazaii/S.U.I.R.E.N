@@ -24,6 +24,8 @@ export type Pipeline = {
   decensorWhitePrompt: string; // '' = engine default white-stroke wording
   decensorBarGroup: string; // '' = engine default bar-stack grouping gap (px)
   decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein
+  stageTranslate: boolean; // false = skip the translate stage (edit-only prep)
+  stageFinish: boolean; // false = skip the inpaint + render pass
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -47,6 +49,8 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorWhitePrompt: '',
   decensorBarGroup: '',
   decensorBackend: 'flux2_klein',
+  stageTranslate: true,
+  stageFinish: true,
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals
