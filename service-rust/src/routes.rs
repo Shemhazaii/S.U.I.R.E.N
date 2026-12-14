@@ -1,5 +1,16 @@
-use laravel::http::middleware::{HandleCors, LimitBody, LimitUploads};
+use laravel::http::middleware::{HandleCors, LimitBody, LimitUploads, Timeout};
 use laravel::prelude::*;
+use laravel::time::ExactDuration;
+use std::time::Duration;
+
+/// Per-route request timeouts for the editor/engine round-trips. The
+/// framework default (30s) aborts the request with 503 while the engine is
+/// still working — and the engine happily finishes afterwards, so the UI
+/// reports a failure that never happened. These budgets mirror the handler
+/// `timeout(...)` waits (plus slack for WS dispatch).
+fn route_secs(n: u64) -> ExactDuration {
+    ExactDuration::from(Duration::from_secs(n))
+}
 
 use crate::handlers;
 use crate::models;
@@ -43,10 +54,12 @@ pub fn routes(route: &mut Router) {
             "/v1/translations/batch/{jobId}/retry",
             handlers::retry_batch,
         );
-        route.post(
-            "/v1/translations/batch/{jobId}/continue",
-            handlers::continue_batch,
-        );
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/continue",
+                handlers::continue_batch,
+            )
+            .middleware(Timeout::after(route_secs(950)));
         route.get(
             "/v1/translations/batch/{jobId}/result",
             handlers::get_batch_result,
@@ -87,25 +100,33 @@ pub fn routes(route: &mut Router) {
                 "/v1/translations/batch/{jobId}/render/{page}",
                 handlers::render_page,
             )
-            .middleware(LimitBody::megabytes(8));
-        route.post(
-            "/v1/translations/batch/{jobId}/bubbles/{page}",
-            handlers::extract_bubbles,
-        );
-        route.post(
-            "/v1/translations/batch/{jobId}/ocr/{page}",
-            handlers::ocr_region,
-        );
+            .middleware(LimitBody::megabytes(8))
+            .middleware(Timeout::after(route_secs(200)));
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/bubbles/{page}",
+                handlers::extract_bubbles,
+            )
+            .middleware(Timeout::after(route_secs(90)));
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/ocr/{page}",
+                handlers::ocr_region,
+            )
+            .middleware(Timeout::after(route_secs(140)));
         route
             .post(
                 "/v1/translations/batch/{jobId}/inpaint/{page}",
                 handlers::inpaint_page,
             )
-            .middleware(LimitBody::megabytes(16));
-        route.post(
-            "/v1/translations/batch/{jobId}/retry/{page}",
-            handlers::retry_page,
-        );
+            .middleware(LimitBody::megabytes(16))
+            .middleware(Timeout::after(route_secs(1_900)));
+        route
+            .post(
+                "/v1/translations/batch/{jobId}/retry/{page}",
+                handlers::retry_page,
+            )
+            .middleware(Timeout::after(route_secs(650)));
         route
             .put(
                 "/v1/translations/batch/{jobId}/translated/{page}",
