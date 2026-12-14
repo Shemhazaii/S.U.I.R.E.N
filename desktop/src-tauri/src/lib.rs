@@ -101,8 +101,38 @@ fn engine_models_ready(engine_root: &Path) -> bool {
     ENGINE_MODEL_FILES.iter().all(|f| engine_root.join(f).is_file())
 }
 
+/// Linux: have the kernel SIGKILL a sidecar the moment this shell process
+/// exits (window closed, shell crash). Without it, orphaned engine/service
+/// processes outlive the window and keep holding GGUF mmaps plus multi-GB
+/// CUDA shared memory — users see "RAM/VRAM full" with no Suiren visible.
+#[cfg(target_os = "linux")]
+fn pdeathsig(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn prctl(option: i32, arg2: i32, arg3: i32, arg4: i32, arg5: i32) -> i32;
+    }
+    // PR_SET_PDEATHSIG = 1, SIGKILL = 9
+    unsafe {
+        cmd.pre_exec(|| {
+            prctl(1, 9, 0, 0, 0);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pdeathsig(_cmd: &mut std::process::Command) {}
+
 /// Spawn the engine sidecar. Caller must have checked the model gate.
 fn start_engine(app: &AppHandle, engine_root: &Path) {
+    // Replace any previous engine (EP/model toggle restart): kill the old
+    // child and reap it BEFORE spawning the replacement, otherwise the new
+    // engine races the dying one for port 30790 and dies on EADDRINUSE.
+    if let Some(mut old) = app.state::<Engine>().0.lock().unwrap().take() {
+        let _ = old.kill();
+        let _ = old.wait();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     // ONNX runtime dylib shipped as a bundled resource
     #[cfg(windows)]
     let ort_resource = "ort/onnxruntime.dll";
@@ -214,6 +244,7 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
             cmd.env("PATH", format!("{};{}", bin_dir.display(), path));
         }
     }
+    pdeathsig(&mut cmd);
     let spawned = cmd.spawn();
     match spawned {
         Ok(child) => {
@@ -387,8 +418,8 @@ pub fn run() {
                 // service-rust/.env, so pin every framework config key the
                 // service needs (missing config ⇒ framework 400 on all
                 // app routes).
-                let spawned = std::process::Command::new(sidecar_bin("translation-service-rs"))
-                    .current_dir(&storage)
+                let mut svc = std::process::Command::new(sidecar_bin("translation-service-rs"));
+                svc.current_dir(&storage)
                     .env("TRANSLATION_STORAGE_ROOT", &storage)
                     .env("SUIREN_MODELS_DIR", &models_dir)
                     .env("SERVER_HOST", "127.0.0.1")
@@ -397,8 +428,9 @@ pub fn run() {
                     .env("APP_ENV", "production")
                     .env("APP_DEBUG", "false")
                     .env("APP_URL", "http://127.0.0.1:8083")
-                    .env("APP_KEY", key)
-                    .spawn();
+                    .env("APP_KEY", key);
+                pdeathsig(&mut svc);
+                let spawned = svc.spawn();
                 match spawned {
                     Ok(child) => {
                         *app.state::<Service>().0.lock().unwrap() = Some(child);

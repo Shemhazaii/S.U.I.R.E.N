@@ -361,6 +361,7 @@ export default function PageEditor({
     setSelected(null);
     setHidden(new Set());
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
+    blocksVersion.current = res.headers.get('x-blocks-version') || '';
     if (!res.ok) {
       setError('Gagal memuat blocks: ' + res.status);
       setBlocks([]);
@@ -712,6 +713,11 @@ export default function PageEditor({
     if (!mask || !brushDirty) return;
     setBusy(true);
     setError('');
+    const t0 = Date.now();
+    setToast({
+      text: mode === 'fill' ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…',
+      sub: mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat',
+    });
     try {
       const data = mask.toDataURL('image/png');
       const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
@@ -731,6 +737,11 @@ export default function PageEditor({
         return;
       }
       clearBrush();
+      setToast({
+        text: mode === 'fill' ? 'Generative fill diterapkan' : 'Inpaint diterapkan',
+        sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
+      });
+      setTimeout(() => setToast(null), 3000);
       setImgV(Date.now()); // refetch background bitmap (engine repainted it)
       await loadBases();
       // upload the composite over the freshly inpainted background
@@ -831,6 +842,26 @@ export default function PageEditor({
   // + render). Dispatch is queued; we poll the page file's mtime until the
   // engine rewrites it, then refresh base images + blocks.
   const [retrying, setRetrying] = useState(false);
+  // Corner toast with live stage feedback for long editor actions (page
+  // retranslate, generative fill, engine render) — a silent busy spinner
+  // used to be the only signal during multi-minute GPU runs.
+  const [toast, setToast] = useState<null | { text: string; sub?: string }>(null);
+  // x-blocks-version of the last blocks load; echoed on every write so the
+  // service can reject (409) a save that would clobber newer engine blocks.
+  const blocksVersion = useRef('');
+  function stageLabel(s?: string): string {
+    switch (s) {
+      case 'preprocess': return 'persiapan';
+      case 'detect': return 'deteksi teks';
+      case 'ocr': return 'OCR';
+      case 'upscale': return 'upscale';
+      case 'translate': return 'terjemahan';
+      case 'decensor': return 'decensor';
+      case 'inpaint': return 'inpaint';
+      case 'render': return 'render';
+      default: return s || 'berjalan';
+    }
+  }
   // Resolve the CURRENT result image name for this page instead of trusting
   // the static prop. Single jobs rewrite the flat root <stem>.png on retry and
   // create translated/<page>.png on WYSIWYG save, all while the original
@@ -887,6 +918,9 @@ export default function PageEditor({
   async function retryPage() {
     setRetrying(true);
     setError('');
+    const t0 = Date.now();
+    const elapsed = () => Math.round((Date.now() - t0) / 1000);
+    setToast({ text: 'Menerjemahkan ulang halaman…', sub: 'menyiapkan engine' });
     try {
       const before = await pageMtime();
       const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, { method: 'POST' });
@@ -906,8 +940,22 @@ export default function PageEditor({
           await loadBases();
           await load();
           onSaved();
+          setToast({ text: 'Halaman diterjemahkan ulang', sub: `${elapsed()} detik` });
+          setTimeout(() => setToast(null), 4000);
           return;
         }
+        // Live stage from the engine status events mirrored in the job view;
+        // if the job record is gone (registry eviction), fall back to elapsed.
+        let sub = `berjalan ${elapsed()}s`;
+        try {
+          const st = await fetch(svcUrl(`/translations/${jobId}`));
+          const d = await st.json().catch(() => null);
+          const stage = d?.currentStage ?? d?.job?.currentStage;
+          if (stage) sub = `${stageLabel(stage)} · ${elapsed()}s`;
+        } catch {
+          /* elapsed-only is fine */
+        }
+        setToast({ text: 'Menerjemahkan ulang halaman…', sub });
       }
       setError('Retry tidak selesai — pastikan engine & translator hidup.');
     } finally {
@@ -932,8 +980,9 @@ export default function PageEditor({
       if (opts.outW > 0) options.outline_width = opts.outW;
     }
     const visibleBlocks = blocks.filter((_, i) => !hidden.has(i));
-    const payload =
-      Object.keys(options).length > 0 ? { blocks: visibleBlocks, options } : visibleBlocks;
+    const payload: Record<string, unknown> =
+      Object.keys(options).length > 0 ? { blocks: visibleBlocks, options } : { blocks: visibleBlocks };
+    if (blocksVersion.current) payload.base_version = Number(blocksVersion.current);
     try {
       const res = await fetch(
         `${apiUrl}/render/${encodeURIComponent(page)}`,
@@ -944,6 +993,16 @@ export default function PageEditor({
         }
       );
       const data = await res.json().catch(() => null);
+      if (res.status === 409) {
+        await loadBases();
+        await load();
+        setToast({
+          text: 'Blocks di server sudah baru',
+          sub: 'render dibatalkan — muat ulang halaman, lalu render lagi',
+        });
+        setTimeout(() => setToast(null), 6000);
+        return;
+      }
       if (!res.ok) {
         setError('Render gagal: ' + (data?.error || res.status));
         return;
@@ -953,6 +1012,10 @@ export default function PageEditor({
       await loadBases();
       setDirty(false);
       onSaved();
+      // the engine may have rewritten the blocks file during render — re-arm
+      // the version token so the next save isn't falsely rejected
+      const vres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
+      blocksVersion.current = vres.headers.get('x-blocks-version') || '';
     } finally {
       setBusy(false);
     }
@@ -1144,6 +1207,36 @@ export default function PageEditor({
         setError('Gagal membuat PNG dari kanvas');
         return;
       }
+      // Write blocks FIRST with the version token we loaded. If the engine
+      // replaced this page's blocks while the editor was open (translate /
+      // retranslate finished server-side), the service answers 409 and we
+      // reload instead of resurrecting the stale text over the fresh page.
+      const bres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(
+          blocksVersion.current
+            ? { blocks, base_version: Number(blocksVersion.current) }
+            : blocks,
+        ),
+      });
+      if (bres.status === 409) {
+        await loadBases();
+        await load();
+        setToast({
+          text: 'Blocks di server sudah baru',
+          sub: 'hasil translate/retry terbaru dimuat ulang — ulangi editan bila perlu',
+        });
+        setTimeout(() => setToast(null), 6000);
+        return;
+      }
+      if (!bres.ok) {
+        const data = await bres.json().catch(() => null);
+        setError('Blocks gagal: ' + (data?.error || bres.status));
+        return;
+      }
+      const bdata = await bres.json().catch(() => null);
+      if (bdata?.version) blocksVersion.current = String(bdata.version);
       const res = await fetch(`${apiUrl}/translated/${encodeURIComponent(page)}`, {
         method: 'PUT',
         headers: { 'content-type': 'image/png' },
@@ -1153,17 +1246,6 @@ export default function PageEditor({
         const data = await res.json().catch(() => null);
         setError('Simpan gagal: ' + (data?.error || res.status));
         return;
-      }
-      // persist the block JSON too — otherwise reopening the editor would
-      // show pre-edit text (bitmap upload alone is not enough)
-      const bres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(blocks),
-      });
-      if (!bres.ok) {
-        const data = await bres.json().catch(() => null);
-        setError('Teks tersimpan, tapi blocks gagal: ' + (data?.error || bres.status));
       }
       transBmp.current = await createImageBitmap(out);
       setRendered([]);
@@ -1385,6 +1467,18 @@ export default function PageEditor({
           paddingTop: padY, paddingBottom: padY,
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-[70] max-w-[340px] rounded-lg border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-2xl px-4 py-3 text-sm pointer-events-none">
+            <div className="flex items-center gap-2">
+              <span className="inline-block size-2.5 shrink-0 rounded-full bg-violet-400 animate-pulse" />
+              <span className="font-medium">{toast.text}</span>
+            </div>
+            {toast.sub && <div className="mt-1 text-xs text-neutral-400">{toast.sub}</div>}
+            <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-800">
+              <div className="h-full w-full rounded bg-violet-500/70 animate-pulse" />
+            </div>
+          </div>
+        )}
         {dirty && !busy && (
           <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
         )}

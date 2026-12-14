@@ -35,6 +35,7 @@ pub fn configure() -> ApplicationBuilder {
                 http::HeaderName::from_static("x-translation-job-id"),
                 http::HeaderName::from_static("x-translation-image-width"),
                 http::HeaderName::from_static("x-translation-image-height"),
+                http::HeaderName::from_static("x-blocks-version"),
             ];
             config.cors.max_age =
                 Some(laravel::time::ExactDuration::from(std::time::Duration::from_secs(600)));

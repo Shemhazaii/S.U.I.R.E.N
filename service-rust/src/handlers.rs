@@ -930,7 +930,17 @@ pub async fn page_blocks(
     if !file.is_file() {
         return Ok(ok_json(json!([])));
     }
-    Ok(File::new(&file).into_response())
+    let mut resp = File::new(&file).into_response();
+    // Version token for the editor's stale-write guard (see blocks_version).
+    if let Ok(md) = std::fs::metadata(&file) {
+        if let Ok(ms) = md.modified()?.duration_since(std::time::UNIX_EPOCH) {
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-blocks-version"),
+                axum::http::HeaderValue::from(ms.as_millis() as u64),
+            );
+        }
+    }
+    Ok(resp)
 }
 
 pub async fn page_background(
@@ -958,9 +968,9 @@ pub async fn page_background(
 
 fn parse_render_body(
     bytes: &Bytes,
-) -> Result<(Option<Value>, Option<Value>), (StatusCode, String)> {
+) -> Result<(Option<Value>, Option<Value>, Option<u64>), (StatusCode, String)> {
     if bytes.is_empty() {
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
     let body: Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
@@ -972,17 +982,49 @@ fn parse_render_body(
         }
     };
     if body.is_array() {
-        Ok((Some(body), None))
+        Ok((Some(body), None, None))
     } else if body.is_object() {
         let blocks = body.get("blocks").filter(|v| !v.is_null()).cloned();
         let options = body.get("options").filter(|v| !v.is_null()).cloned();
-        Ok((blocks, options))
+        let base_version = body.get("base_version").and_then(Value::as_u64);
+        Ok((blocks, options, base_version))
     } else {
         Err((
             StatusCode::BAD_REQUEST,
             "body must be a blocks array or a {blocks, options} object".to_string(),
         ))
     }
+}
+
+/// The blocks file for a page — editor writes land under translated/blocks,
+/// engine pipelines write under blocks/; GET prefers the editor copy.
+fn blocks_file(out_root: &Path, page: &str) -> PathBuf {
+    let f = out_root
+        .join("translated")
+        .join("blocks")
+        .join(format!("{page}.json"));
+    if f.is_file() {
+        f
+    } else {
+        out_root.join("blocks").join(format!("{page}.json"))
+    }
+}
+
+/// Stale-write guard token: blocks-file mtime in ms since epoch (0 = absent).
+/// The editor echoes it back on every write; if the engine rewrote the blocks
+/// in the meantime (a translate/retry completing while the editor sat open),
+/// the editor's save would silently resurrect pre-translation text — so the
+/// write is rejected with 409 and the editor reloads instead.
+fn blocks_version(out_root: &Path, page: &str) -> u64 {
+    blocks_file(out_root, page)
+        .metadata()
+        .and_then(|m| m.modified())
+        .map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        })
+        .unwrap_or(0)
 }
 
 pub async fn render_page(
@@ -995,13 +1037,18 @@ pub async fn render_page(
     if !is_safe_name(&job_id) || !is_safe_name(&page) {
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
     }
-    let (blocks, options) = match parse_render_body(&body) {
+    let (blocks, options, base_version) = match parse_render_body(&body) {
         Ok(v) => v,
         Err((status, msg)) => return Ok(error(status, msg)),
     };
     let out_root = storage.results(&job_id);
     if !out_root.is_dir() {
         return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    if let Some(v) = base_version {
+        if blocks_version(&out_root, &page) != v {
+            return Ok(error(StatusCode::CONFLICT, "blocks_changed"));
+        }
     }
 
     let rx = suiren.begin_render(&job_id, &page);
@@ -1888,7 +1935,9 @@ pub async fn save_translated(
 }
 
 /// Persist editor blocks for a page (WYSIWYG save path: bitmap upload alone
-/// would lose text edits when the editor reopens). Body = blocks JSON array.
+/// would lose text edits when the editor reopens). Body = blocks JSON array,
+/// or {blocks, base_version} where base_version is the x-blocks-version the
+/// editor last loaded (409 blocks_changed on a stale write).
 pub async fn put_page_blocks(
     storage: Inject<Storage>,
     Params((job_id, page)): Params<(String, String)>,
@@ -1898,30 +1947,50 @@ pub async fn put_page_blocks(
         return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
     }
     let value: Value = match serde_json::from_slice::<Value>(&body) {
-        Ok(v) if v.is_array() => v,
+        Ok(v) if v.is_array() || v.is_object() => v,
         Ok(_) => {
             return Ok(error(
                 StatusCode::BAD_REQUEST,
-                "body must be a blocks array",
+                "body must be a blocks array or a {blocks, base_version} object",
             ))
         }
         Err(_) => {
             return Ok(error(StatusCode::BAD_REQUEST, "body must be valid JSON"))
         }
     };
+    let base_version = value.get("base_version").and_then(Value::as_u64);
+    let blocks = if value.is_array() {
+        value.clone()
+    } else {
+        match value.get("blocks") {
+            Some(b) if b.is_array() => b.clone(),
+            _ => {
+                return Ok(error(
+                    StatusCode::BAD_REQUEST,
+                    "object body must carry a blocks array",
+                ))
+            }
+        }
+    };
     let out_root = storage.results(&job_id);
     if !out_root.is_dir() {
         return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    if let Some(v) = base_version {
+        if blocks_version(&out_root, &page) != v {
+            return Ok(error(StatusCode::CONFLICT, "blocks_changed"));
+        }
     }
     let file = out_root.join("translated").join("blocks").join(format!("{page}.json"));
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&file, serde_json::to_vec(&value)?)?;
+    std::fs::write(&file, serde_json::to_vec(&blocks)?)?;
     Ok(ok_json(json!({
         "jobId": job_id,
         "page": page,
-        "blocks": value.as_array().map_or(0, |a| a.len()),
+        "blocks": blocks.as_array().map_or(0, |a| a.len()),
+        "version": blocks_version(&out_root, &page),
     })))
 }
 
