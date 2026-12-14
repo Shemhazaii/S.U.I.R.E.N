@@ -231,6 +231,7 @@ export default function Dashboard() {
       form.append('decensorWhitePrompt', pipe.decensorWhitePrompt.trim());
     if (pipe.decensorBarGroup.trim())
       form.append('decensorBarGroup', pipe.decensorBarGroup.trim());
+    if (pipe.decensorBackend) form.append('decensorBackend', pipe.decensorBackend);
     const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);

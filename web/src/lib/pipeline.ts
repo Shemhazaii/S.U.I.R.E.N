@@ -23,6 +23,7 @@ export type Pipeline = {
   decensorMosaic: boolean; // also repaint mosaic/pixelated censoring
   decensorWhitePrompt: string; // '' = engine default white-stroke wording
   decensorBarGroup: string; // '' = engine default bar-stack grouping gap (px)
+  decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -45,6 +46,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorMosaic: false,
   decensorWhitePrompt: '',
   decensorBarGroup: '',
+  decensorBackend: 'qwen_edit',
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals

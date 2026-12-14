@@ -95,6 +95,10 @@ pub struct JobView {
     /// (None = engine default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_bar_group: Option<u32>,
+    /// Decensor edit model: "flux2_klein" or "qwen_edit"
+    /// (None = engine default backend). Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decensor_backend: Option<String>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

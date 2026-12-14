@@ -272,6 +272,16 @@ export function SettingsDialog({
               {pipe.decensor && (
                 <div className="grid gap-1 pl-6 pt-1">
                   <p className="text-[11px] text-muted-foreground">{t('settings.decensorHint')}</p>
+                  <StepRow
+                    label={t('settings.decensorBackend')}
+                    value={pipe.decensorBackend}
+                    options={[
+                      { value: 'qwen_edit', label: t('settings.decensorBackend.qwen') },
+                      { value: 'flux2_klein', label: t('settings.decensorBackend.flux') },
+                    ]}
+                    onPick={(v) => patchPipe({ decensorBackend: v })}
+                  />
+                  <p className="text-[11px] text-muted-foreground">{t('settings.decensorBackendHint')}</p>
                   <label className="flex items-center gap-2 text-xs text-muted-foreground">
                     <input
                       type="checkbox"

@@ -200,6 +200,9 @@ pub struct BatchForm {
     /// Gap (page px) under which separate bars are repainted as one crop;
     /// empty = engine default.
     pub decensorBarGroup: Option<String>,
+    /// Decensor edit model: "flux2_klein" or "qwen_edit"; empty/unknown =
+    /// engine default backend.
+    pub decensorBackend: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -242,6 +245,9 @@ pub struct SingleForm {
     /// Gap (page px) under which separate bars are repainted as one crop;
     /// empty = engine default.
     pub decensorBarGroup: Option<String>,
+    /// Decensor edit model: "flux2_klein" or "qwen_edit"; empty/unknown =
+    /// engine default backend.
+    pub decensorBackend: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -277,6 +283,17 @@ fn onomatopoeia_threshold_choice(form_value: Option<String>) -> Option<f64> {
     }
     let v: f64 = raw.parse().ok()?;
     (v > 0.0 && v < 1.0).then_some(v)
+}
+
+/// Parse the decensor backend form field into the engine cmd value; empty or
+/// unrecognised = None = engine default backend.
+fn decensor_backend_choice(form_value: Option<String>) -> Option<String> {
+    let raw = form_value?.trim().to_lowercase();
+    match raw.as_str() {
+        "flux2_klein" | "flux2-klein" | "flux" => Some("flux2_klein".to_string()),
+        "qwen_edit" | "qwen-edit" | "qwen" => Some("qwen_edit".to_string()),
+        _ => None,
+    }
 }
 
 /// Parse the BYOK form field (JSON string) into the engine cmd shape
@@ -401,6 +418,7 @@ pub async fn submit_single(
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
         decensor: onomatopoeia_choice(form.decensor),
+        decensor_backend: decensor_backend_choice(form.decensorBackend),
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
@@ -608,6 +626,7 @@ pub async fn submit_batch(
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
         decensor: onomatopoeia_choice(form.decensor),
+        decensor_backend: decensor_backend_choice(form.decensorBackend),
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
         decensor_seg: onomatopoeia_choice(form.decensorSeg),
@@ -1371,6 +1390,9 @@ fn apply_job_options(cmd: &mut Value, job: &JobView) {
     }
     if let Some(d) = job.decensor {
         cmd["decensor"] = json!(d);
+    }
+    if let Some(b) = &job.decensor_backend {
+        cmd["decensor_backend"] = json!(b);
     }
     if let Some(u) = job.decensor_uncensored {
         cmd["decensor_uncensored"] = json!(u);
