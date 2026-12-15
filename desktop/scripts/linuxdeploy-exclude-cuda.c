@@ -122,6 +122,7 @@ int main(int argc, char **argv) {
     // pack in <app_data>/runtime-libs), but belt-and-braces the bare-name
     // pattern in case any staged ELF still NEEDs them — path-style
     // patterns alone miss ldd's bare-name reporting.
+    sq_append(cmd, sizeof(cmd), "--exclude-library=*/libcurand*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcublas*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcurand*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcudart*");
