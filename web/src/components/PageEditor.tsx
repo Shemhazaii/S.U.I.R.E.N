@@ -200,6 +200,18 @@ function engineFsForBlock(block: Block, opts: Opts, box: Box): number {
   return fsOf(fs);
 }
 
+// jobId -> (page key -> last blocks whose save failed). Module-level so it
+// survives the PageEditor remount that happens on every page switch.
+const failedSaves = new Map<string, Map<string, Block[]>>();
+function failedFor(job: string): Map<string, Block[]> {
+  let m = failedSaves.get(job);
+  if (!m) {
+    m = new Map();
+    failedSaves.set(job, m);
+  }
+  return m;
+}
+
 export default function PageEditor({
   jobId,
   page,
@@ -283,6 +295,13 @@ export default function PageEditor({
   // zoom is an ABSOLUTE px scale (1 = 100%); 0 = not measured yet (fit-width)
   const [zoom, setZoom] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // canvas-area wrapper = the offset parent of the fill panel / tool strip;
+  // panel anchoring must be measured against THIS box, not the image
+  const canvasAreaRef = useRef<HTMLDivElement>(null);
+  // latest page prop — shared instance across page switches, so async work
+  // must check whether it still belongs to the visible page
+  const livePageRef = useRef(String(page));
+  livePageRef.current = String(page);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   // Space held = temporary pan, also left-drag on empty canvas
   const spaceRef = useRef(false);
@@ -916,13 +935,29 @@ export default function PageEditor({
     if (mode === 'fill') {
       setFillRects((rs) => [...rs, { x: bx, y: by, w: bw, h: bh }]);
       setBrushDirty(true);
-      // dock the panel next to the newest box unless the user moved it
+      // Dock the panel next to the newest box unless the user moved it.
+      // Must be anchored in CANVAS-AREA coords (the panel's offset parent),
+      // derived from the box's on-screen rect — image coords pushed the
+      // panel outside the container near page edges, so it read as "menu
+      // disappears" after drawing the box first.
       if (!panelPos && scale) {
-        const pw = 300, ph = 210;
-        setPanelPos({
-          x: Math.max(4, Math.min(bx * scale, (natural?.w ?? 0) * scale - pw)),
-          y: Math.max(4, Math.min((by + bh) * scale + 8, (natural?.h ?? 0) * scale - ph)),
-        });
+        const scr = scrollRef.current;
+        const host = canvasAreaRef.current;
+        const pw = 296, ph = 330;
+        if (scr && host) {
+          const sr = scr.getBoundingClientRect();
+          const hr = host.getBoundingClientRect();
+          const bxS = sr.left - hr.left + bx * scale - scr.scrollLeft;
+          const byS = sr.top - hr.top + by * scale - scr.scrollTop;
+          let px = bxS;
+          let py = byS + bh * scale + 8; // below the box
+          if (py + ph > hr.height - 4) py = Math.max(4, byS - ph - 8); // no room below -> above
+          px = Math.max(4, Math.min(px, hr.width - pw - 4));
+          py = Math.max(4, Math.min(py, hr.height - ph - 4));
+          setPanelPos({ x: px, y: py });
+        } else {
+          setPanelPos({ x: 56, y: 24 });
+        }
       }
       return;
     }
@@ -1468,52 +1503,62 @@ export default function PageEditor({
   }, [natural, zoom]);
 
   // Save = upload the live composite (WYSIWYG by construction)
-  async function save() {
+  async function save(): Promise<boolean> {
     setBusy(true);
     setError('');
+    // Snapshot page/blocks/version-token NOW: a page switch kicks this off and
+    // then swaps the editor view, and the incoming page's load() overwrites
+    // blocksVersion.current before our fetches go out — without this the
+    // leaving page's PUT carries the NEW page's token and is guaranteed 409.
+    const pageSnap = String(page);
+    const blocksSnap = blocks;
+    const tokSnap = blocksVersion.current;
     try {
       paintComposite();
       const cv = compositeRef.current;
       if (!cv || !cv.width) {
         setError('Kanvas belum siap — muat ulang halaman');
-        return;
+        return false;
       }
       const out = await new Promise<Blob | null>((res) => cv.toBlob(res, 'image/png'));
       if (!out) {
         setError('Gagal membuat PNG dari kanvas');
-        return;
+        return false;
       }
       // Write blocks FIRST with the version token we loaded. If the engine
       // replaced this page's blocks while the editor was open (translate /
       // retranslate finished server-side), the service answers 409 and we
       // reload instead of resurrecting the stale text over the fresh page.
-      const bres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`, {
+      const bres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(pageSnap)}`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(
-          blocksVersion.current
-            ? { blocks, base_version: Number(blocksVersion.current) }
-            : blocks,
+          tokSnap ? { blocks: blocksSnap, base_version: Number(tokSnap) } : blocksSnap,
         ),
       });
       if (bres.status === 409) {
-        await loadBases();
-        await load();
-        setToast({
-          text: 'Blocks di server sudah baru',
-          sub: 'hasil translate/retry terbaru dimuat ulang — ulangi editan bila perlu',
-        });
-        setTimeout(() => setToast(null), 6000);
-        return;
+        // server holds newer blocks for that page; only reload when the user
+        // is STILL on it — after a switch the view already shows another page
+        if (livePageRef.current === pageSnap) {
+          await loadBases();
+          await load();
+          setToast({
+            text: 'Blocks di server sudah baru',
+            sub: 'hasil translate/retry terbaru dimuat ulang — ulangi editan bila perlu',
+          });
+          setTimeout(() => setToast(null), 6000);
+        }
+        return false;
       }
       if (!bres.ok) {
         const data = await bres.json().catch(() => null);
         setError('Blocks gagal: ' + (data?.error || bres.status));
-        return;
+        failedFor(jobId).set(pageSnap, blocksSnap);
+        return false;
       }
       const bdata = await bres.json().catch(() => null);
-      if (bdata?.version) blocksVersion.current = String(bdata.version);
-      const res = await fetch(`${apiUrl}/translated/${encodeURIComponent(page)}`, {
+      if (bdata?.version && livePageRef.current === pageSnap) blocksVersion.current = String(bdata.version);
+      const res = await fetch(`${apiUrl}/translated/${encodeURIComponent(pageSnap)}`, {
         method: 'PUT',
         headers: { 'content-type': 'image/png' },
         body: out,
@@ -1521,17 +1566,70 @@ export default function PageEditor({
       if (!res.ok) {
         const data = await res.json().catch(() => null);
         setError('Simpan gagal: ' + (data?.error || res.status));
-        return;
+        return false;
       }
-      transBmp.current = await createImageBitmap(out);
-      setRendered([]);
-      setDirty(false);
+      if (livePageRef.current === pageSnap) {
+        transBmp.current = await createImageBitmap(out);
+        setRendered([]);
+        setDirty(false);
+      }
+      failedFor(jobId).delete(pageSnap);
       onSaved();
+      return true;
     } catch (e) {
       setError('Simpan gagal: ' + String(e));
+      failedFor(jobId).set(pageSnap, blocksSnap);
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  // Simpan = save ALL edited pages: the active one now, plus pages whose
+  // auto-save on page-switch failed (successful switches already cleared
+  // themselves from the registry).
+  async function saveAll() {
+    if (busy) return;
+    const failed = failedFor(jobId);
+    if (!dirty && failed.size === 0) {
+      setToast({ text: 'Tidak ada perubahan', sub: 'semua halaman sudah tersimpan' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
+    let ok = 0;
+    const savedNow = dirty ? await save() : false;
+    if (savedNow) ok++;
+    for (const [pg, bs] of [...failed]) {
+      if (pg === String(page)) continue; // just attempted above (skip stale current-page dup)
+      try {
+        const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(pg)}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ blocks: bs }),
+        });
+        if (res.ok) {
+          failed.delete(pg);
+          ok++;
+        }
+      } catch {
+        /* stays in the registry; Simpan again retries */
+      }
+    }
+    const left = failed.size + (dirty && !savedNow ? 1 : 0);
+    if (left > 0) {
+      setToast({ text: `${left} halaman gagal tersimpan`, sub: 'coba Simpan lagi' });
+    } else {
+      setToast({ text: `Selesai — ${Math.max(ok, 1)} halaman tersimpan` });
+    }
+    setTimeout(() => setToast(null), 5000);
+  }
+
+  // Switching pages remounts the editor — flush unsaved layer edits (blocks
+  // + composite) to the page being left, otherwise coming back shows the
+  // pre-edit state and the work is silently lost.
+  function switchPage(item: { key: string; name: string }) {
+    if (dirty && !busy && blocks.length) void save().catch(() => undefined);
+    onSwitch?.(item);
   }
 
   const boxes = useMemo(() => blocks.map(bboxOf), [blocks]);
@@ -1691,7 +1789,7 @@ export default function PageEditor({
                 PNG
               </Button>
             )}
-            <Button size="sm" onClick={save} disabled={busy} title="unggah tampilan kanvas apa adanya (WYSIWYG) — tanpa render ulang">
+            <Button size="sm" onClick={saveAll} disabled={busy} title="simpan SEMUA halaman yang diedit — halaman yang ditinggalkan juga tersimpan otomatis saat pindah">
               <Save className="size-3.5 mr-1.5" /> {busy ? 'menyimpan…' : 'Simpan'}
             </Button>
           </div>
@@ -1760,7 +1858,7 @@ export default function PageEditor({
               <button
                 key={p.key}
                 type="button"
-                onClick={() => onSwitch(p)}
+                onClick={() => switchPage(p)}
                 title={p.name}
                 className={`text-left rounded border p-1 ${
                   p.key === page
@@ -1782,7 +1880,7 @@ export default function PageEditor({
           </div>
         )}
         {/* canvas area: scrollbars/middle-drag pan, Ctrl+wheel zoom */}
-        <div className="flex-1 min-h-0 relative">
+        <div className="flex-1 min-h-0 relative" ref={canvasAreaRef}>
         <div
           ref={scrollRef}
           className="absolute inset-0 overflow-auto"
@@ -1921,7 +2019,7 @@ export default function PageEditor({
             <div className="my-1 border-t" />
             <button
               type="button"
-              onClick={() => { setCtxMenu(null); void save(); }}
+              onClick={() => { setCtxMenu(null); void saveAll(); }}
               className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
               Simpan
@@ -2274,7 +2372,12 @@ export default function PageEditor({
               onPointerMove={(e) => {
                 const d = panelDrag.current;
                 if (!d) return;
-                setPanelPos({ x: Math.max(0, d.ox + (e.clientX - d.sx)), y: Math.max(0, d.oy + (e.clientY - d.sy)) });
+                const host = canvasAreaRef.current;
+                const mw = (host?.clientWidth ?? 800) - 80, mh = (host?.clientHeight ?? 600) - 48;
+                setPanelPos({
+                  x: Math.max(0, Math.min(d.ox + (e.clientX - d.sx), mw)),
+                  y: Math.max(0, Math.min(d.oy + (e.clientY - d.sy), mh)),
+                });
               }}
               onPointerUp={() => { panelDrag.current = null; }}
             >
