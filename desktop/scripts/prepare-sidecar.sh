@@ -24,6 +24,8 @@ for lib in libonnxruntime_providers_shared.so \
            libonnxruntime_providers_tensorrt.so; do
   cp ../engine-rust/ort-dylib/$lib src-tauri/ort/
 done
+# stale CUDA provider from older staging runs must never leak into the bundle
+rm -f src-tauri/ort/libonnxruntime_providers_cuda.so
 
 # translator runtime: the engine loads the GGUF in-process (local-llama
 # crate) via the VENDORED llama.cpp shared build below — no llama-server
