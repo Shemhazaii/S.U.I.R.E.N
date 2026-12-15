@@ -11,6 +11,24 @@ use log::{debug, info};
 use sha2::{Digest, Sha256};
 use tar::Archive;
 
+/// Global progress hook for lazy weight downloads. The WS engine installs
+/// one at boot so a multi-GB first-use ModelDb download (e.g. FLUX.3 klein
+/// ~7.3 GB) is visible to the UI instead of the caller just hanging.
+/// Callback args: (file label, bytes done, bytes total — 0 if unknown).
+pub type DownloadProgressHook =
+    std::sync::Arc<dyn Fn(&str, u64, u64) + Send + Sync + 'static>;
+
+static DOWNLOAD_HOOK: std::sync::Mutex<Option<DownloadProgressHook>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_download_progress_hook(hook: DownloadProgressHook) {
+    *DOWNLOAD_HOOK.lock().expect("download hook lock") = Some(hook);
+}
+
+fn download_hook_snapshot() -> Option<DownloadProgressHook> {
+    DOWNLOAD_HOOK.lock().expect("download hook lock").clone()
+}
+
 pub struct ModelDb {}
 
 impl ModelDb {
@@ -229,6 +247,17 @@ fn failure<P: AsRef<Path>>(base_path: Option<P>, file_path: P, expected_hash: &s
 fn download_and_extract(url: &str, file_path: &Path, folder: bool) -> anyhow::Result<()> {
     info!("Downloading from: {}", url);
 
+    // hook label: the resolve URL's file leaf (query stripped) — e.g.
+    // "FLUX-3-Image-Klein-AD-Q4_K.gguf"
+    let label = url
+        .split_once('?')
+        .map_or(url, |v| v.0)
+        .rsplit('/')
+        .next()
+        .unwrap_or("model")
+        .to_string();
+    let hook = download_hook_snapshot();
+
     let mut response = ureq::get(url).call()?;
     let total_size = response
         .headers()
@@ -236,6 +265,10 @@ fn download_and_extract(url: &str, file_path: &Path, folder: bool) -> anyhow::Re
         .and_then(|val| val.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+
+    if let Some(h) = &hook {
+        h(&label, 0, total_size);
+    }
 
     let pb = if total_size > 0 {
         let pb = ProgressBar::new(total_size);
@@ -254,6 +287,14 @@ fn download_and_extract(url: &str, file_path: &Path, folder: bool) -> anyhow::Re
         inner: R,
         progress_bar: Option<ProgressBar>,
         bytes_read: u64,
+        // UI hook: throttled so a 30s download emits ~dozens of events, not
+        // one per read chunk (50 steps per file, minimum every 5 s)
+        hook: Option<DownloadProgressHook>,
+        label: String,
+        total: u64,
+        step: u64,
+        last_emit: std::time::Instant,
+        next_at: u64,
     }
 
     impl<R: Read> Read for ProgressReader<R> {
@@ -263,6 +304,16 @@ fn download_and_extract(url: &str, file_path: &Path, folder: bool) -> anyhow::Re
             if let Some(pb) = &self.progress_bar {
                 pb.set_position(self.bytes_read);
             }
+            if let Some(h) = &self.hook {
+                if self.bytes_read > 0
+                    && (self.bytes_read >= self.next_at
+                        || self.last_emit.elapsed() >= std::time::Duration::from_secs(5))
+                {
+                    h(&self.label, self.bytes_read, self.total);
+                    self.last_emit = std::time::Instant::now();
+                    self.next_at += self.step;
+                }
+            }
             Ok(n)
         }
     }
@@ -271,17 +322,32 @@ fn download_and_extract(url: &str, file_path: &Path, folder: bool) -> anyhow::Re
 
     let b = response.body_mut();
     let b = b.as_reader();
+    let step = if total_size > 0 {
+        (total_size / 50).max(1 << 18)
+    } else {
+        1 << 20
+    };
     let mut progress_reader = ProgressReader {
         inner: b,
         // allow:clone[arc]
         progress_bar: pb.clone(),
         bytes_read: 0,
+        hook: hook.clone(),
+        label: label.clone(),
+        total: total_size,
+        step,
+        last_emit: std::time::Instant::now(),
+        next_at: step,
     };
 
     std::io::copy(&mut progress_reader, &mut temp_file)?;
+    let downloaded = progress_reader.bytes_read;
 
     if let Some(pb) = pb {
         pb.finish_with_message("Download complete");
+    }
+    if let Some(h) = &hook {
+        h(&label, downloaded, total_size.max(downloaded));
     }
     let url = url.split_once("?").map(|v| v.0).unwrap_or(url);
     if url.ends_with(".tar.gz") {

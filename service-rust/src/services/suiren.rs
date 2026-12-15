@@ -314,9 +314,33 @@ impl Suiren {
                 let failed = self.registry.fail(job_id, &format!("Suiren translation error: {detail}"));
                 warn!("engine reported error: job={job_id} failed={failed} {detail}");
             }
+            "model_download_progress" => {
+                // engine is lazily fetching weights (first use of a diffusion
+                // model = several GB). Mirror onto the job view so the editor
+                // fill toast and jobs page can show real progress instead of
+                // a frozen spinner. current_step/total carry BYTES for this
+                // stage only; cleared when the op finishes.
+                if job_id.is_empty() {
+                    return;
+                }
+                let file = msg
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("model weights")
+                    .to_string();
+                let current = msg.get("current").and_then(Value::as_u64).unwrap_or(0) as i64;
+                let total = msg.get("total").and_then(Value::as_u64).unwrap_or(0) as i64;
+                self.registry.update(job_id, |job| {
+                    job.current_stage = Some("model_download".into());
+                    job.current_step = current;
+                    job.current_total_steps = total;
+                    job.progress_detail = Some(file);
+                });
+            }
             "manga_render_result" | "inpaint_region_done" | "bubbles_done" | "ocr_region_done"
             | "manga_stage_result" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
+                self.clear_model_download_stage(job_id);
                 if let Some(tx) = self
                     .render_waiters
                     .lock()
@@ -330,6 +354,7 @@ impl Suiren {
             | "manga_stage_error" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 let err = msg.get("error").and_then(|v| v.as_str()).unwrap_or("engine render failed");
+                self.clear_model_download_stage(job_id);
                 if let Some(tx) = self
                     .render_waiters
                     .lock()
@@ -340,6 +365,7 @@ impl Suiren {
                 }
             }
             "manga_page_retry_result" => {
+                self.clear_model_download_stage(job_id);
                 if let Some(tx) = self.retry_waiters.lock().unwrap().remove(job_id) {
                     let _ = tx.send(msg.clone());
                 }
@@ -347,8 +373,9 @@ impl Suiren {
             "manga_page_retry_error" => {
                 let err = msg
                     .get("error")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("engine page retry failed");
+                self.clear_model_download_stage(job_id);
                 if let Some(tx) = self.retry_waiters.lock().unwrap().remove(job_id) {
                     let _ = tx.send(json!({ "error": err }));
                 }
@@ -362,6 +389,23 @@ impl Suiren {
                 info!("unhandled engine event: {other}");
             }
         }
+    }
+
+    /// Drop a "model_download" stage that the editor ops left behind once the
+    /// op finished (a COMPLETED job must not keep advertising a download that
+    /// already ended).
+    fn clear_model_download_stage(&self, job_id: &str) {
+        if job_id.is_empty() {
+            return;
+        }
+        self.registry.update(job_id, |j| {
+            if j.current_stage.as_deref() == Some("model_download") {
+                j.current_stage = None;
+                j.progress_detail = None;
+                j.current_step = 0;
+                j.current_total_steps = 0;
+            }
+        });
     }
 
     /// Re-sync every non-terminal job against the engine's live

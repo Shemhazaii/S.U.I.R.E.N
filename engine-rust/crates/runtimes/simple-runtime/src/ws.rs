@@ -107,6 +107,10 @@ static STATE: Mutex<Option<EngineState>> = Mutex::new(None);
 /// (was single-slot: a second WS connection stole the stream and its
 /// disconnect silently cleared the live service's sink, freezing progress).
 static EVENTS: Mutex<Vec<UnboundedSender<String>>> = Mutex::new(Vec::new());
+/// The job currently being executed by the single job worker. ModelDb
+/// downloads happen deep inside stage code with no job context of their
+/// own; the download hook reads this to tag its progress events.
+static CURRENT_JOB: Mutex<Option<String>> = Mutex::new(None);
 
 fn state<R>(f: impl FnOnce(&EngineState) -> R) -> R {
     let mut guard = STATE.lock();
@@ -804,6 +808,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
                 "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                 "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
                 "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
                 _ => crate::settings::Inpainter::LamaAot,
             },
             prompt: cmd["prompt"]
@@ -1209,6 +1214,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                         "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                         "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
                         "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                        "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
                         _ => crate::settings::Inpainter::LamaAot,
                     },
                     prompt: cmd["prompt"]
@@ -1472,9 +1478,11 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
                 // the model that redraws bars; only one sd.cpp context is
                 // resident at a time, so this one hands VRAM back when done
                 Some("flux2_klein") | Some("Flux2Klein") => "Flux2Klein",
+                Some("flux3_klein") | Some("Flux3Klein") => "Flux3Klein",
                 Some("qwen_edit") | Some("QwenEdit") => "QwenEdit",
                 _ => match dfl.backend {
                     crate::settings::Inpainter::Flux2Klein => "Flux2Klein",
+                    crate::settings::Inpainter::Flux3Klein => "Flux3Klein",
                     _ => "QwenEdit",
                 },
             },
@@ -2256,9 +2264,36 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
         });
     }
 
+    // Make lazy ModelDb weight downloads visible to the UI: forward the
+    // downloader's progress as a WS event tagged with the running job
+    // (the editor fill toast + jobs page mirror it through the service).
+    interface_model::db::set_download_progress_hook(std::sync::Arc::new(
+        |file, current, total| {
+            let job_id = CURRENT_JOB.lock().clone().unwrap_or_default();
+            emit(&json!({
+                "type": "model_download_progress",
+                "job_id": job_id,
+                "file": file,
+                "current": current,
+                "total": total,
+            }));
+        },
+    ));
+
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<Job>();
     tokio::spawn(async move {
         while let Some(job) = job_rx.recv().await {
+            let cmd = match &job {
+                Job::Single(c)
+                | Job::Folder(c)
+                | Job::Render(c)
+                | Job::InpaintRegion(c)
+                | Job::Bubbles(c)
+                | Job::OcrRegion(c)
+                | Job::Stage(c) => c,
+            };
+            *CURRENT_JOB.lock() =
+                cmd.get("job_id").and_then(Value::as_str).map(str::to_string);
             match job {
                 Job::Single(cmd) => run_single(&mut models, &cmd).await,
                 Job::Folder(cmd) => run_folder(&mut models, &cmd).await,
@@ -2268,6 +2303,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::OcrRegion(cmd) => run_ocr_region(&mut models, &cmd).await,
                 Job::Stage(cmd) => run_stage_page(&mut models, &cmd).await,
             }
+            *CURRENT_JOB.lock() = None;
         }
     });
 

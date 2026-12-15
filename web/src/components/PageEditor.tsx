@@ -837,10 +837,21 @@ export default function PageEditor({
     setBusy(true);
     setError('');
     const t0 = Date.now();
-    setToast({
-      text: mode === 'fill' ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…',
-      sub: mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat',
-    });
+    const toastText = mode === 'fill' ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…';
+    const toastFallback = mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat';
+    setToast({ text: toastText, sub: toastFallback });
+    // First use of a generative model lazy-downloads several GB of weights;
+    // the engine mirrors that progress onto the job view, so poll it here —
+    // otherwise the user watches a frozen spinner through a ~20 min fetch.
+    const stageIv = setInterval(() => {
+      void liveStage().then((s) => {
+        const dl = s?.stage === 'model_download';
+        setToast({
+          text: dl ? 'Menyiapkan model…' : toastText,
+          sub: stageSub(s, Math.round((Date.now() - t0) / 1000), toastFallback),
+        });
+      });
+    }, 2500);
     try {
       // undo anchor: pre-op blocks + background (the inpaint repaints the
       // background server-side; undo must be able to push it back)
@@ -884,6 +895,7 @@ export default function PageEditor({
       // upload the composite over the freshly inpainted background
       await save();
     } finally {
+      clearInterval(stageIv);
       setBusy(false);
     }
   }
@@ -1005,8 +1017,53 @@ export default function PageEditor({
       case 'decensor': return 'decensor';
       case 'inpaint': return 'inpaint';
       case 'render': return 'render';
+      case 'model_download': return 'unduh bobot model';
       default: return s || 'berjalan';
     }
+  }
+  function fmtBytes(n?: number): string {
+    if (!n || n <= 0) return '0 MB';
+    const gb = n / 1e9;
+    if (gb >= 0.1) return gb.toFixed(1).replace(/\.0$/, '') + ' GB';
+    return Math.max(1, Math.round(n / 1e6)) + ' MB';
+  }
+  // Poll the mirrored job view while a long editor op runs: engine stages
+  // (and first-use weight downloads with byte progress) land there via the
+  // service. Returns null when the record is gone → caller falls back to
+  // elapsed seconds. Batch routes 404 on the bare path (kind=="single"
+  // gate), so probe batch first and fall through to single.
+  async function liveStage(): Promise<{ stage?: string; detail?: string; cur?: number; tot?: number } | null> {
+    for (const p of [`/translations/batch/${jobId}`, `/translations/${jobId}`]) {
+      try {
+        const res = await fetch(svcUrl(p));
+        if (!res.ok) continue;
+        const d = await res.json().catch(() => null);
+        if (!d) continue;
+        const j = d.job ?? d;
+        if (j.currentStage === undefined && j.currentStep === undefined) continue;
+        return {
+          stage: j.currentStage ?? undefined,
+          detail: j.progressDetail ?? undefined,
+          cur: j.currentStep,
+          tot: j.currentTotalSteps,
+        };
+      } catch {
+        /* try next shape */
+      }
+    }
+    return null;
+  }
+  function stageSub(s: Awaited<ReturnType<typeof liveStage>>, elapsed: number, fallback?: string): string {
+    const el = `berjalan ${elapsed}s`;
+    if (!s?.stage) return fallback ? `${fallback} · ${el}` : el;
+    if (s.stage === 'model_download') {
+      const pct = s.tot && s.cur !== undefined
+        ? ` ${fmtBytes(s.cur)}/${fmtBytes(s.tot)} (${Math.min(99, Math.max(1, Math.round((s.cur / s.tot) * 100)))}%)`
+        : '';
+      const file = s.detail ? ` ${s.detail}` : '';
+      return `unduh bobot model${file}${pct} · ${el}`;
+    }
+    return `${stageLabel(s.stage)} · ${el}`;
   }
   // Resolve the CURRENT result image name for this page instead of trusting
   // the static prop. Single jobs rewrite the flat root <stem>.png on retry and
@@ -1100,16 +1157,7 @@ export default function PageEditor({
         }
         // Live stage from the engine status events mirrored in the job view;
         // if the job record is gone (registry eviction), fall back to elapsed.
-        let sub = `berjalan ${elapsed()}s`;
-        try {
-          const st = await fetch(svcUrl(`/translations/${jobId}`));
-          const d = await st.json().catch(() => null);
-          const stage = d?.currentStage ?? d?.job?.currentStage;
-          if (stage) sub = `${stageLabel(stage)} · ${elapsed()}s`;
-        } catch {
-          /* elapsed-only is fine */
-        }
-        setToast({ text: 'Menerjemahkan ulang halaman…', sub });
+        setToast({ text: 'Menerjemahkan ulang halaman…', sub: stageSub(await liveStage(), elapsed()) });
       }
       setError('Retry tidak selesai — pastikan engine & translator hidup.');
     } finally {
@@ -2245,6 +2293,7 @@ export default function PageEditor({
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
               >
                 <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
+                <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
                 <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
                 <option value="qwen_edit">Qwen Edit</option>
                 <option value="lama">LaMa (cepat)</option>
