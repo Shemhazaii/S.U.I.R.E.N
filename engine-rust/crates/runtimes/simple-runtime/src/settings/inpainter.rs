@@ -14,6 +14,10 @@ pub enum Inpainter {
     QwenEdit,
     /// FLUX.2-klein-9B censor-bar decensor via sd.cpp (bar LoRA, 8 steps)
     Flux2Klein,
+    /// FLUX.3 Image Klein (5.6B distilled editor) via sd.cpp: same masked-
+    /// crop reference recipe, 16 steps CFG 1, NO LoRA (none exists for this
+    /// architecture yet) and ~7 GB of weights vs ~11 GB for the 9B.
+    Flux3Klein,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

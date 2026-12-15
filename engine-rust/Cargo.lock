@@ -2882,6 +2882,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux3_klein"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "image",
+ "interface-image",
+ "interface-inpainter",
+ "interface-model 0.12.2",
+ "koharu-diffusion",
+ "koharu-diffusion-sys",
+ "libloading 0.9.1",
+ "log",
+ "tokio",
+ "util",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7186,6 +7204,7 @@ dependencies = [
  "esrgan",
  "export",
  "flux2_klein",
+ "flux3_klein",
  "font-style",
  "futures-util",
  "hayai-ocr",
@@ -7195,6 +7214,7 @@ dependencies = [
  "interface-detector",
  "interface-image",
  "interface-inpainter",
+ "interface-model 0.12.2",
  "interface-ocr",
  "interface-translator",
  "interface-upscaler",

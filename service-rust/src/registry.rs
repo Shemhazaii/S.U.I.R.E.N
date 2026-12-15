@@ -100,7 +100,7 @@ pub struct JobView {
     /// None = full pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stages: Option<Vec<String>>,
-    /// Decensor edit model: "flux2_klein" or "qwen_edit"
+    /// Decensor edit model: "flux2_klein", "flux3_klein" or "qwen_edit"
     /// (None = engine default backend). Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_backend: Option<String>,

@@ -200,8 +200,8 @@ pub struct BatchForm {
     /// Gap (page px) under which separate bars are repainted as one crop;
     /// empty = engine default.
     pub decensorBarGroup: Option<String>,
-    /// Decensor edit model: "flux2_klein" or "qwen_edit"; empty/unknown =
-    /// engine default backend.
+    /// Decensor edit model: "flux2_klein", "flux3_klein" or "qwen_edit";
+    /// empty/unknown = engine default backend.
     pub decensorBackend: Option<String>,
     /// Pipeline subset for "edit only" runs: comma list of "translate" and
     /// "finish" (finish = inpaint + render). Detection/OCR always run.
@@ -249,8 +249,8 @@ pub struct SingleForm {
     /// Gap (page px) under which separate bars are repainted as one crop;
     /// empty = engine default.
     pub decensorBarGroup: Option<String>,
-    /// Decensor edit model: "flux2_klein" or "qwen_edit"; empty/unknown =
-    /// engine default backend.
+    /// Decensor edit model: "flux2_klein", "flux3_klein" or "qwen_edit";
+    /// empty/unknown = engine default backend.
     pub decensorBackend: Option<String>,
 }
 

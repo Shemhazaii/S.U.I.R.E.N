@@ -23,7 +23,7 @@ export type Pipeline = {
   decensorMosaic: boolean; // also repaint mosaic/pixelated censoring
   decensorWhitePrompt: string; // '' = engine default white-stroke wording
   decensorBarGroup: string; // '' = engine default bar-stack grouping gap (px)
-  decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein
+  decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein | flux3_klein
   stageTranslate: boolean; // false = skip the translate stage (edit-only prep)
   stageFinish: boolean; // false = skip the inpaint + render pass
 };

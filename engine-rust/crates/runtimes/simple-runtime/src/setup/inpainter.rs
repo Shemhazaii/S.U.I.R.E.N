@@ -35,6 +35,9 @@ impl Inpainters {
                 Inpainter::Flux2Klein => {
                     Box::new(flux2_klein::Flux2KleinInpainter::new()) as InpainterType
                 }
+                Inpainter::Flux3Klein => {
+                    Box::new(flux3_klein::Flux3KleinInpainter::new()) as InpainterType
+                }
             };
             items.insert(key, inpainter);
         }

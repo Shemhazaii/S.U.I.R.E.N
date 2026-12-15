@@ -72,6 +72,7 @@ lama_large = { path = "crates/modules/inpainter/lama_large" }
 lama_mpe = { path = "crates/modules/inpainter/lama_mpe" }
 qwen_edit = { path = "crates/modules/inpainter/qwen_edit" }
 flux2_klein = { path = "crates/modules/inpainter/flux2_klein" }
+flux3_klein = { path = "crates/modules/inpainter/flux3_klein" }
 koharu-diffusion = { path = "crates/koharu-diffusion" }
 koharu-diffusion-sys = { path = "crates/koharu-diffusion-sys" }
 libloading = "0.9.0"
