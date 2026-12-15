@@ -126,8 +126,11 @@ int main(int argc, char **argv) {
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcurand*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcudart*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libcuda.so.*");
-    sq_append(cmd, sizeof(cmd), "--exclude-library=libcudnn.so.*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libnvidia*");
+    // NB: do NOT exclude libcudnn.so.9 — the sidecar has a load-time NEEDED
+    // link to the thin cudnn frontend (the cudnn9 dispatcher, ~100 KB);
+    // removing it from the bundle kills the engine at spawn. The heavyweight
+    // cudnn module libs are never scanned (nothing links them).
     // The ORT TensorRT provider is shipped inert: its nvinfer deps resolve
     // at RUNTIME from <app_data>/trt-libs, not inside the AppImage.
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libnvinfer*");
