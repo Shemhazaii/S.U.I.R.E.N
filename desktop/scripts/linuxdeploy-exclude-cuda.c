@@ -79,8 +79,8 @@ int main(int argc, char **argv) {
     // visible to linuxdeploy + the gtk plugin's dependency scan, else the
     // scan aborts on the sidecars' llama links ("Could not find dependency").
     {
-        const char *pats[] = { "/usr/lib/*/llama", "/usr/lib/*/ort" };
-        for (int k = 0; k < 2; k++) {
+        const char *pats[] = { "/usr/lib/*/llama", "/usr/lib/*/llama/backends", "/usr/lib/*/ort" };
+        for (int k = 0; k < 3; k++) {
             char pat[4300];
             snprintf(pat, sizeof(pat), "%s%s", appdir, pats[k]);
             glob_t g;
@@ -118,6 +118,16 @@ int main(int argc, char **argv) {
     sq_append(cmd, sizeof(cmd), "--exclude-library=libggml*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libllama*");
     sq_append(cmd, sizeof(cmd), "--exclude-library=libmtmd*");
+    // CUDA math libs: the GPU runtime is no longer bundled at all (lazy
+    // pack in <app_data>/runtime-libs), but belt-and-braces the bare-name
+    // pattern in case any staged ELF still NEEDs them — path-style
+    // patterns alone miss ldd's bare-name reporting.
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libcublas*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libcurand*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libcudart*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libcuda.so.*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libcudnn.so.*");
+    sq_append(cmd, sizeof(cmd), "--exclude-library=libnvidia*");
     // The ORT TensorRT provider is shipped inert: its nvinfer deps resolve
     // at RUNTIME from <app_data>/trt-libs, not inside the AppImage.
     sq_append(cmd, sizeof(cmd), "--exclude-library=*/libnvinfer*");

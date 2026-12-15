@@ -279,6 +279,46 @@ export default function Dashboard() {
       (catalog.some((m) => !m.id.startsWith('engine-')) &&
         !catalog.some((m) => !m.id.startsWith('engine-') && m.present)));
 
+  // First-run gate: while the required files are missing the setup wizard IS
+  // the app (full screen, before the main menu). "Skip" reveals the dashboard
+  // anyway (BYOK route); the wizard then keeps showing as an inline card.
+  const [setupSkipped, setSetupSkipped] = useState(() => {
+    try {
+      return localStorage.getItem('suiren.' + 'setupSkipped') === '1';
+    } catch {
+      return false;
+    }
+  });
+  if (setupNeeded && catalog && !setupSkipped) {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col">
+        <header className="h-12 shrink-0 border-b bg-card/50 px-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <BookOpenText className="size-4 text-primary" />
+            <span className="text-sm font-semibold">{t('app.title')}</span>
+          </div>
+          <LangToggle />
+        </header>
+        <div className="flex-1 min-h-0 overflow-y-auto grid place-items-center p-4">
+          <div className="w-full max-w-md">
+            <SetupWizard
+              models={catalog}
+              reload={reloadCatalog}
+              onSkip={() => {
+                try {
+                  localStorage.setItem('suiren.' + 'setupSkipped', '1');
+                } catch {
+                  /* private mode */
+                }
+                setSetupSkipped(true);
+              }}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* app toolbar (replaces the web hero header) */}

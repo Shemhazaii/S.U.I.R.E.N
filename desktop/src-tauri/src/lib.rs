@@ -97,6 +97,85 @@ const ENGINE_MODEL_FILES: [&str; 5] = [
     "models/inpainter/lama_aot/model.onnx",
 ];
 
+/// GPU runtime pack: CUDA/TensorRT-adjacent libraries the AppImage does NOT
+/// ship (~1.2 GB: cublas/cublasLt/curand/cudart, the ggml CUDA backend
+/// module, the ORT CUDA provider). The setup wizard installs it into
+/// <app_data>/runtime-libs; the engine then opts into CUDA EP + GPU llama.
+/// Users who prefer TensorRT seed <app_data>/trt-libs by hand (unchanged).
+const GPU_RUNTIME_URL: &str =
+    "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/gpu-runtime-v1/suiren-gpu-runtime-linux-x86_64.tar.gz";
+
+fn runtime_libs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("runtime-libs")
+}
+
+/// True once the GPU runtime pack sits in <app_data>/runtime-libs.
+fn gpu_runtime_installed(data_dir: &Path) -> bool {
+    runtime_libs_dir(data_dir)
+        .join("libonnxruntime_providers_cuda.so")
+        .is_file()
+}
+
+/// ORT dlopens its execution-provider plugins from the directory holding the
+/// main dylib. The bundle's ort resource dir lives on the (read-only)
+/// AppImage mount, so when the pack is installed the shell assembles a
+/// WRITABLE ort dir at <app_data>/runtime-libs: the pack already holds the
+/// CUDA provider, and we copy the bundled core + shared + (inert) TRT
+/// provider next to it. Returns the dylib path the engine should use.
+fn assemble_ort_runtime(data_dir: &Path, ort_res: &Path) -> PathBuf {
+    let rt = runtime_libs_dir(data_dir);
+    if !rt.join("libonnxruntime_providers_cuda.so").is_file() {
+        return ort_res.join("libonnxruntime.so.1.32.0");
+    }
+    let _ = std::fs::create_dir_all(&rt);
+    for f in [
+        "libonnxruntime.so.1.32.0",
+        "libonnxruntime_providers_shared.so",
+        "libonnxruntime_providers_tensorrt.so",
+    ] {
+        let to = rt.join(f);
+        if !to.is_file() {
+            let _ = std::fs::copy(ort_res.join(f), &to);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    rt.join("libonnxruntime.so.1.32.0")
+}
+
+/// ggml (dynamic-backends build) dlopen's backend MODULE libs named
+/// libggml-<name>-*.so from the engine's CWD (= ENGINE_ROOT, writable).
+/// Mirror the bundled CPU backends there — same pattern as the fonts copy.
+fn mirror_llama_backends(backend_res: &Path, engine_root: &Path) {
+    if !backend_res.is_dir() {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(backend_res) {
+        for e in rd.flatten() {
+            let from = e.path();
+            if from.extension().map(|x| x == "so").unwrap_or(false) {
+                let to = engine_root.join(e.file_name());
+                // refresh when the bundled copy changed (app update)
+                let stale = std::fs::metadata(&to)
+                    .map(|m| m.len() != from.metadata().map(|m| m.len()).unwrap_or(0))
+                    .unwrap_or(true);
+                if stale {
+                    if std::fs::copy(&from, &to).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn engine_models_ready(engine_root: &Path) -> bool {
     ENGINE_MODEL_FILES.iter().all(|f| engine_root.join(f).is_file())
 }
@@ -176,15 +255,27 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     } else {
         ort_dir.display().to_string()
     };
+    let data_dir = app.path().app_data_dir().unwrap_or_default();
+    // ggml dynamic backends (dynamic-backends build): mirror the bundled CPU
+    // backend MODULEs into ENGINE_ROOT — ggml enumerates libggml-*-*.so from
+    // the engine's CWD at model load.
+    mirror_llama_backends(&llama_res_dir.join("backends"), engine_root);
+    // Lazy GPU runtime pack (installed by the setup wizard): CUDA math libs,
+    // the ggml CUDA backend MODULE and the ORT CUDA provider live in
+    // <app_data>/runtime-libs. Put it on the child's ld path and repoint
+    // ORT_DYLIB_PATH at the assembled (writable) ort dir when present.
+    let rt = runtime_libs_dir(&data_dir);
+    let ld_path = if rt.is_dir() {
+        format!("{}:{}", ld_path, rt.display())
+    } else {
+        ld_path
+    };
+    let ort_dylib = assemble_ort_runtime(&data_dir, &ort_dir);
     // Optional TensorRT provider libs (RF-DETR @1920 fp16 detector path).
     // Not bundled — ~3 GB; drop the extracted tensorrt_libs/ dir into
     // <app_data>/trt-libs to enable, anything less falls back to CPU @1152.
     let ld_path = {
-        let trt = app
-            .path()
-            .app_data_dir()
-            .unwrap_or_default()
-            .join("trt-libs");
+        let trt = data_dir.join("trt-libs");
         if trt.is_dir() {
             format!("{}:{}", ld_path, trt.display())
         } else {
@@ -203,8 +294,16 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
                 "cpu"
             },
         )
-        .env("ORT_DYLIB_PATH", &ort)
-        .env("LD_LIBRARY_PATH", &ld_path)
+        .env("ORT_DYLIB_PATH", &ort_dylib)
+        .env("LD_LIBRARY_PATH", &ld_path);
+    // CUDA ggml backend module from the GPU-runtime pack (llama.cpp's
+    // ggml_backend_load_all picks it up via this exact-file env var; CPU
+    // variants live in ENGINE_ROOT from the mirror above).
+    let cuda_backend = rt.join("libggml-cuda.so");
+    if cuda_backend.is_file() {
+        cmd.env("GGML_BACKEND_PATH", &cuda_backend);
+    }
+    cmd
         .env("CUSTOM_OPENAI_API_BASE", "http://127.0.0.1:8180/v1")
         .env("RUST_LOG", "info")
         // In-process GGUF translators must size themselves like the dev
@@ -322,15 +421,160 @@ fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::write(data_dir.join("engine-gpu"), if gpu { "1" } else { "0" })
         .map_err(|e| e.to_string())?;
+    restart_engine(&app);
+    Ok(gpu)
+}
+
+/// Kill + respawn the engine sidecar (EP/model toggles, pack installs).
+fn restart_engine(app: &AppHandle) {
     if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     if let Some(root) = app.state::<EngineCtx>().0.get() {
-        start_engine(&app, root);
+        start_engine(app, root);
     }
-    Ok(gpu)
+}
+
+/// Shared live state for the GPU-runtime pack download (polled by the UI).
+struct GpuCtx(Mutex<serde_json::Value>);
+
+fn gpu_status_json(app: &AppHandle) -> serde_json::Value {
+    let data_dir = app.path().app_data_dir().unwrap_or_default();
+    let ctx = app.state::<GpuCtx>();
+    let live = ctx.0.lock().unwrap().clone();
+    serde_json::json!({
+        "installed": gpu_runtime_installed(&data_dir),
+        "engineGpu": engine_gpu_flag(&data_dir),
+        "url": GPU_RUNTIME_URL,
+        "live": live,
+    })
+}
+
+/// Snapshot of the GPU runtime pack state (installed? download progress?).
+#[tauri::command]
+fn get_gpu_runtime(app: tauri::AppHandle) -> serde_json::Value {
+    gpu_status_json(&app)
+}
+
+/// Download + extract the GPU runtime pack into <app_data>/runtime-libs,
+/// then opt the engine into CUDA EP and restart it. Linux-only: the pack is
+/// the CUDA stack the CPU-only AppImage deliberately does not ship.
+#[tauri::command]
+fn install_gpu_runtime(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        {
+            let ctx = app.state::<GpuCtx>();
+            let mut st = ctx.0.lock().unwrap();
+            if st.get("status").and_then(|s| s.as_str()) == Some("downloading") {
+                return Err("download already running".into());
+            }
+            *st = serde_json::json!({"status": "downloading", "downloaded": 0, "total": 0});
+        }
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = gpu_runtime_worker(&handle) {
+                eprintln!("suiren: gpu runtime install failed: {e}");
+                let ctx = handle.state::<GpuCtx>();
+                *ctx.0.lock().unwrap() = serde_json::json!({"status": "error", "error": e});
+                return;
+            }
+            {
+                let ctx = handle.state::<GpuCtx>();
+                *ctx.0.lock().unwrap() = serde_json::json!({"status": "done"});
+            }
+            // Opt in + respawn so CUDA EP / GPU llama engage without a relaunch.
+            if let Ok(dir) = handle.path().app_data_dir() {
+                let _ = std::fs::write(dir.join("engine-gpu"), "1");
+            }
+            restart_engine(&handle);
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("GPU runtime pack is Linux-only".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gpu_runtime_worker(app: &AppHandle) -> Result<(), String> {
+    use std::io::{Read, Seek, Write};
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let rt = runtime_libs_dir(&data_dir);
+    std::fs::create_dir_all(&rt).map_err(|e| e.to_string())?;
+    let part = data_dir.join("gpu-runtime.tar.gz.part");
+    // Resumable fetch: keep the .part tail and ask for the remainder.
+    let offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut req = ureq::get(GPU_RUNTIME_URL);
+    if offset > 0 {
+        req = req.set("Range", &format!("bytes={offset}-"));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("fetch: {e}"))?;
+    let restart = offset > 0 && resp.status() != 206;
+    let body_len: u64 = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let total = if restart { body_len } else { offset + body_len };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(restart)
+        .open(&part)
+        .map_err(|e| e.to_string())?;
+    file.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut downloaded = if restart { 0 } else { offset };
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
+        downloaded += n as u64;
+        if downloaded % (1024 * 1024) < n as u64 {
+            let ctx = app.state::<GpuCtx>();
+            *ctx.0.lock().unwrap() =
+                serde_json::json!({"status": "downloading", "downloaded": downloaded, "total": total});
+        }
+    }
+    drop(file);
+    {
+        let ctx = app.state::<GpuCtx>();
+        *ctx.0.lock().unwrap() =
+            serde_json::json!({"status": "extracting", "downloaded": downloaded, "total": downloaded});
+    }
+    // Extract flat into runtime-libs (only regular files; no path traversal).
+    let gz = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz));
+    for ent in ar.entries().map_err(|e| e.to_string())? {
+        let mut ent = ent.map_err(|e| e.to_string())?;
+        let ent_path = ent.path().map_err(|e| e.to_string())?;
+        let name = match ent_path.file_name() {
+            Some(n) => std::path::PathBuf::from(n.to_os_string()),
+            None => continue,
+        };
+        if name.as_os_str().is_empty() {
+            continue;
+        }
+        ent.unpack(&rt.join(&name)).map_err(|e| format!("unpack {name:?}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(rt.join(&name), std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _ = std::fs::remove_file(&part);
+    if !rt.join("libonnxruntime_providers_cuda.so").is_file() {
+        return Err("pack extracted but CUDA provider is missing".into());
+    }
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -347,11 +591,14 @@ pub fn run() {
         .manage(Service(Mutex::new(None)))
         .manage(Engine(Mutex::new(None)))
         .manage(EngineCtx(std::sync::OnceLock::new()))
+        .manage(GpuCtx(Mutex::new(serde_json::json!({"status": "idle"}))))
         .invoke_handler(tauri::generate_handler![
             get_llama_model,
             set_llama_model,
             get_engine_mode,
-            set_engine_mode
+            set_engine_mode,
+            get_gpu_runtime,
+            install_gpu_runtime
         ])
         .setup(|app| {
             // On Linux: no native menu bar. tauri.linux.conf.json runs the

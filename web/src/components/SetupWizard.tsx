@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Download, Loader2, Play, Sparkles, Wrench, XCircle } from 'lucide-react';
+import { CheckCircle2, Cpu, Download, Loader2, Play, Sparkles, Wrench, XCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import {
@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/select';
 import { healthUrl, isDesktop } from '@/lib/api';
 import { ModelInfo, startModelDownload } from '@/lib/models';
+import { GpuRuntimeStatus, getGpuRuntime, installGpuRuntime } from '@/lib/gpu';
 import { useI18n } from '@/lib/i18n';
 
 function fmtGB(bytes: number) {
@@ -25,7 +26,16 @@ function fmtGB(bytes: number) {
  * starts the engine / llama-server automatically (watcher thread), so the
  * health chips below turn green without a relaunch.
  */
-export function SetupWizard({ models, reload }: { models: ModelInfo[]; reload: () => void }) {
+export function SetupWizard({
+  models,
+  reload,
+  onSkip,
+}: {
+  models: ModelInfo[];
+  reload: () => void;
+  /** shown as a "later" escape hatch when the wizard gates the dashboard */
+  onSkip?: () => void;
+}) {
   const { t } = useI18n();
   const engineModels = useMemo(() => models.filter((m) => m.id.startsWith('engine-')), [models]);
   const ggufModels = useMemo(() => models.filter((m) => !m.id.startsWith('engine-')), [models]);
@@ -99,6 +109,23 @@ export function SetupWizard({ models, reload }: { models: ModelInfo[]; reload: (
     if (ids.length) setFailed((f) => [...new Set([...f, ...ids, ...f])]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [errored.map((m) => m.id + m.download?.error).join()]);
+
+  // GPU runtime pack (desktop only): lazy-installed CUDA stack, optional.
+  const [gpu, setGpu] = useState<GpuRuntimeStatus | null>(null);
+  const [gpuBusy, setGpuBusy] = useState(false);
+  useEffect(() => {
+    if (!isDesktop) return;
+    let alive = true;
+    const tick = () => getGpuRuntime().then((s) => alive && setGpu(s)).catch(() => null);
+    tick();
+    const iv = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(iv);
+    };
+  }, []);
+  const gpuLive = gpu?.live;
+  const gpuInstalling = gpuLive?.status === 'downloading' || gpuLive?.status === 'extracting';
 
   const queueModels = queue
     .map((id) => models.find((m) => m.id === id))
@@ -195,7 +222,61 @@ export function SetupWizard({ models, reload }: { models: ModelInfo[]; reload: (
         <p className="text-xs text-muted-foreground">{t('wizard.byokalt')}</p>
       </div>
 
-      {/* step 3 — status after files land */}
+      {/* step 3 — GPU runtime pack (desktop only, optional): the AppImage
+          ships CPU-only; CUDA arrives lazily into <app_data>/runtime-libs */}
+      {isDesktop && (
+        <div className="grid gap-1.5">
+          <p className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+            <Cpu className="size-3.5" /> {t('wizard.gpuStep')}
+          </p>
+          {gpu?.installed ? (
+            <p className="text-xs text-emerald-600 flex items-center gap-1.5">
+              <CheckCircle2 className="size-3.5" /> {t('wizard.gpuInstalled')}
+            </p>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">{t('wizard.gpuHint')}</p>
+              {gpuInstalling ? (
+                <div className="grid gap-1">
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    {gpuLive?.status === 'extracting' ? t('wizard.gpuExtracting') : t('wizard.gpuDownloading')}
+                    {(gpuLive?.total ?? 0) > 0 && (
+                      <> · {fmtGB(gpuLive?.downloaded ?? 0)} / {fmtGB(gpuLive?.total ?? 0)}</>
+                    )}
+                  </span>
+                  {(gpuLive?.total ?? 0) > 0 && (
+                    <Progress
+                      value={Math.min(100, Math.round(((gpuLive?.downloaded ?? 0) / (gpuLive?.total ?? 1)) * 100))}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={gpuBusy}
+                    onClick={() => {
+                      setGpuBusy(true);
+                      installGpuRuntime().catch(() => setGpuBusy(false));
+                    }}
+                  >
+                    <Download className="size-3.5" /> {t('wizard.gpuInstall')}
+                  </Button>
+                  {gpuLive?.status === 'error' && (
+                    <span className="text-xs text-red-500 break-all">
+                      {t('wizard.gpuError')}: {gpuLive.error}
+                    </span>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* step 4 — status after files land */}
       <div className="grid gap-1.5">
         <p className="text-xs font-medium text-muted-foreground">{t('wizard.step3')}</p>
         {queue.length === 0 ? (
@@ -232,6 +313,14 @@ export function SetupWizard({ models, reload }: { models: ModelInfo[]; reload: (
               {t('models.retry')}
             </Button>
           )}
+        </div>
+      )}
+
+      {onSkip && (
+        <div className="flex justify-end border-t pt-3">
+          <Button size="sm" variant="ghost" onClick={onSkip}>
+            {t('wizard.skip')}
+          </Button>
         </div>
       )}
     </div>

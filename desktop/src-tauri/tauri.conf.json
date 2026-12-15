@@ -24,15 +24,17 @@
         "minWidth": 800,
         "minHeight": 600,
         "dragDropEnabled": true
-        }
+      }
     ],
     "security": {
-            "csp": null,
-            "assetProtocol": {
-              "enable": true,
-              "scope": ["**"]
-            }
-          }
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "**"
+        ]
+      }
+    }
   },
   "bundle": {
     "active": true,
@@ -53,6 +55,7 @@
     "resources": [
       "ort/*",
       "llama/*",
+      "llama/backends/*",
       "fonts/*"
     ]
   }

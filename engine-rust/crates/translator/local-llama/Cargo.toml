@@ -16,8 +16,12 @@ tokio = { workspace = true, features = ["time", "rt"] }
 # no nvcc: enabling the cuda feature there makes llama-cpp-sys-2 try to build
 # ggml-cuda and the whole CI build dies in CMake. Windows runs CPU llama.
 [target.'cfg(target_os = "linux")'.dependencies]
-llama-cpp-2 = { version = "0.1.161", features = ["cuda", "common"] }
-llama-cpp-sys-2 = { version = "0.1.161", features = ["cuda", "common"] }
+# dynamic-backends: ggml backends become dlopen'd MODULE libs instead of
+# NEEDED links — libggml no longer drags libggml-cuda/libcuda at load time,
+# so the CPU-only AppImage boots on machines without any CUDA, and the CUDA
+# backend ships in the lazy GPU-runtime pack (loaded via GGML_BACKEND_PATH).
+llama-cpp-2 = { version = "0.1.161", features = ["cuda", "common", "dynamic-backends"] }
+llama-cpp-sys-2 = { version = "0.1.161", features = ["cuda", "common", "dynamic-backends"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 llama-cpp-2 = { version = "0.1.161", features = ["common"] }
