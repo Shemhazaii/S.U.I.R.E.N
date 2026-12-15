@@ -37,6 +37,7 @@ type Block = {
   fg_color?: [number, number, number] | null;
   bg_color?: [number, number, number] | null;
   bubble_polygon?: [number, number][] | null; // engine-computed bubble outline (display only)
+  onomatopoeia?: boolean; // engine flag: SFX/onomatopoeia lettering (no balloon)
   angle?: number; // render rotation in degrees (from the detector; editable)
   skew_x?: number | null; // horizontal shear in degrees (manual 'morph')
   [k: string]: unknown;
@@ -406,7 +407,7 @@ export default function PageEditor({
     const key = `${jobId}@${page}`;
     if (
       arr.length > 0 &&
-      arr.some((b) => !Array.isArray(b.bubble_polygon)) &&
+      arr.some((b) => !b.onomatopoeia && !Array.isArray(b.bubble_polygon)) &&
       !bubblesTriedRef.current.has(key)
     ) {
       bubblesTriedRef.current.add(key);
@@ -2122,6 +2123,7 @@ export default function PageEditor({
                the Layers panel or the global show-all switch */
             const polys: { i: number; pts: string; active: boolean }[] = [];
             blocks.forEach((b, i) => {
+              if (b.onomatopoeia) return; // SFX lettering has no balloon; an outline here traces bodies/panels
               const poly = b.bubble_polygon;
               if (!Array.isArray(poly) || poly.length < 3) return;
               const active = selected === i || bubbleHi === i;
@@ -2638,12 +2640,12 @@ export default function PageEditor({
                 </div>
               ))}
             </div>
-            {blocks.some((b) => Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3) && (
+            {blocks.some((b) => !b.onomatopoeia && Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3) && (
               <>
                 <div className="flex items-center gap-1.5 text-xs font-semibold mt-3 mb-1.5">
                   Balon
                   <span className="px-1.5 rounded-full bg-neutral-200 dark:bg-neutral-800 text-[10px] tabular-nums">
-                    {blocks.filter((b) => Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3).length}
+                    {blocks.filter((b) => !b.onomatopoeia && Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3).length}
                   </span>
                   <button
                     type="button"
@@ -2658,6 +2660,7 @@ export default function PageEditor({
                 </div>
                 <div className="flex flex-col gap-1">
                   {blocks.map((b, i) => {
+                    if (b.onomatopoeia) return null; // SFX is lettering, not a balloon
                     const poly = b.bubble_polygon;
                     if (!Array.isArray(poly) || poly.length < 3) return null;
                     return (
@@ -2703,10 +2706,12 @@ export default function PageEditor({
             <details className="text-[11px] text-neutral-500">
               <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
               <p className="mt-1">
-                Kurung biru = area penempatan teks; tarik 8 handle untuk resize. Klik kurung →
-                teks bisa langsung diedit di tempatnya, bar kecil melayang di atas teks membuka
-                font/bold/warna per blok (panel &quot;Style blok&quot; di kanan juga lengkap), dan
-                outline balon aslinya ikut di-highlight. Panel <b>Balon</b> di Layers menampilkan
+                Kotak garis putus-putus = area penempatan teks; klik untuk memilih, kurung biru +
+                8 handle resize muncul hanya saat blok terpilih (tarik bar kecil di atas untuk
+                memindah). Teks bisa langsung diedit di tempatnya, bar kecil melayang di atas teks
+                membuka font/bold/warna per blok (panel &quot;Style blok&quot; di kanan juga lengkap),
+                dan outline balon aslinya ikut di-highlight — blok SFX/onomatope memang tidak
+                punya balon, jadi outline-nya dilewati. Panel <b>Balon</b> di Layers menampilkan
                 tiap balon sebagai layer — klik barisnya untuk pin highlight, ikon mata untuk pin outline.
                 Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas (di mode
                 edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan). Pintasan:
@@ -2932,19 +2937,23 @@ function BlockBox({
         {selected && (
           <div className="absolute -inset-[2px] outline outline-2 outline-offset-1 outline-rose-500/80 pointer-events-none" />
         )}
-        {/* L corners, unfilled so the artwork stays visible */}
-        <div className="absolute -top-[3px] -left-[3px] w-5 h-5 border-t-[3px] border-l-[3px] border-sky-400" />
-        <div className="absolute -top-[3px] -right-[3px] w-5 h-5 border-t-[3px] border-r-[3px] border-sky-400" />
-        <div className="absolute -bottom-[3px] -left-[3px] w-5 h-5 border-b-[3px] border-l-[3px] border-sky-400" />
-        <div className="absolute -bottom-[3px] -right-[3px] w-5 h-5 border-b-[3px] border-r-[3px] border-sky-400" />
-        {/* slim grab bar to move the bracket itself */}
-        <div
-          className="absolute -top-[10px] left-1/4 right-1/4 h-[12px] bg-sky-400/80 rounded-full cursor-move pointer-events-auto"
-          onPointerDown={onPointerDown('movebr')}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          title="geser area penempatan teks"
-        />
+        {/* L corners + grab bar: selection-only, canvas stays clean until a
+            block is picked (the dashed band below remains the click target) */}
+        {selected && (
+          <>
+            <div className="absolute -top-[3px] -left-[3px] w-5 h-5 border-t-[3px] border-l-[3px] border-sky-400" />
+            <div className="absolute -top-[3px] -right-[3px] w-5 h-5 border-t-[3px] border-r-[3px] border-sky-400" />
+            <div className="absolute -bottom-[3px] -left-[3px] w-5 h-5 border-b-[3px] border-l-[3px] border-sky-400" />
+            <div className="absolute -bottom-[3px] -right-[3px] w-5 h-5 border-b-[3px] border-r-[3px] border-sky-400" />
+            <div
+              className="absolute -top-[10px] left-1/4 right-1/4 h-[12px] bg-sky-400/80 rounded-full cursor-move pointer-events-auto"
+              onPointerDown={onPointerDown('movebr')}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              title="geser area penempatan teks"
+            />
+          </>
+        )}
         </div>
         {/* floating type bar: hovers right above the
             clicked text; flips below the block when there is no room on top */}
@@ -3085,8 +3094,8 @@ function BlockBox({
             />
           </>
         )}
-        {/* 8 resize handles on the bracket */}
-        {(
+        {/* 8 resize handles on the bracket - selected block only */}
+        {selected && (
           [
             ['nw', '0%', '0%', 'nwse-resize'],
             ['n', '50%', '0%', 'ns-resize'],
@@ -3115,7 +3124,7 @@ function BlockBox({
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
           />
-        ))}
+          ))}
         </div>
         {/* per-block controls now live INSIDE the floating type bar below —
             a separate row here used to sit exactly where the rotate knob is */}

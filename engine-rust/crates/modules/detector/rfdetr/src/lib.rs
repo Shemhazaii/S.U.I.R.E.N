@@ -248,7 +248,14 @@ impl Detector for RfDetrDetector {
                 }
                 bubble_insts.push(inst);
             }
-            let (cls, score) = if opts.onomatopoeia && s_ono > s_text {
+            // The `onomatopoeia` setting gates only textline CLASSIFICATION
+            // (which threshold the query is judged by). The SFX mask — the
+            // source of the per-block `onomatopoeia` flag that the editor
+            // uses to skip balloon outlines on lettering — is built
+            // unconditionally, so SFX stays identifiable even with the SFX
+            // styling pipeline switched off.
+            let is_ono = s_ono > s_text && s_ono > th_ono;
+            let (cls, score) = if opts.onomatopoeia && is_ono {
                 (1usize, s_ono)
             } else {
                 (0usize, s_text)
@@ -279,7 +286,7 @@ impl Detector for RfDetrDetector {
                     }
                 }
             }
-            if cls == 1 {
+            if is_ono {
                 // The onomatopoeia mask marks whole lettering regions rather
                 // than glyph strokes: at mask resolution the strokes are
                 // barely a pixel wide, so per-block pixel coverage would never
