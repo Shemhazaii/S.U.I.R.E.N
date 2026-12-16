@@ -2,7 +2,7 @@ mod bubbles;
 mod decensor;
 mod detector;
 mod dict;
-mod inpainter;
+pub(crate) mod inpainter;
 mod mask_refinement;
 mod ocr;
 mod seg_bars;

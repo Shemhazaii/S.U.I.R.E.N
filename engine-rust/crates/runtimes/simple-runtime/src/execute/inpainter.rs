@@ -1,6 +1,7 @@
 use interface_image::{Mask, RawImage};
 use interface_inpainter::InpainterOptions;
 use log::info;
+use std::sync::atomic::{AtomicBool, Ordering};
 use util::spawn_blocking;
 
 use crate::{
@@ -8,6 +9,19 @@ use crate::{
     settings::{self, InpainterSettings},
     setup::Models,
 };
+
+/// Batch Pass C keeps the sd.cpp context warm across the pages of one
+/// stage chunk and releases once at chunk end — the same pattern the
+/// translator uses for a translate chunk. Without this, every page of a
+/// folder job pays the full multi-GB weight reload (~10 s), which showed
+/// up as ~5 min of pure reload on a 33-page pass on an 8 GB card.
+/// Only the folder-job inpaint loop sets this; editor fills and the
+/// single-page wrapper keep releasing per call (the VRAM safety rule).
+static CHUNK_HOLD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_chunk_hold(on: bool) {
+    CHUNK_HOLD.store(on, Ordering::SeqCst);
+}
 
 impl Models {
     pub async fn run_inpainter(
@@ -164,8 +178,19 @@ impl Models {
         // allocation failure in the NEXT job after an editor fill. This
         // function serves both the pipeline stage and inpaint_region, so
         // releasing here covers both. Reload costs seconds.
-        self.get_inpainter(config.inpainter).release_weights().await;
+        // Batch Pass C defers this to chunk end (CHUNK_HOLD): the loop
+        // calls release_inpainter_chunk() once before the next chunk.
+        if !CHUNK_HOLD.load(Ordering::SeqCst) {
+            self.get_inpainter(config.inpainter).release_weights().await;
+        }
 
         Ok((base, mask_))
+    }
+
+    /// Chunk-end release for the batch loop: hands the sd.cpp context
+    /// back once per stage chunk, then re-arms the per-call rule.
+    pub async fn release_inpainter_chunk(&self, config: &InpainterSettings) {
+        CHUNK_HOLD.store(false, Ordering::SeqCst);
+        self.get_inpainter(config.inpainter).release_weights().await;
     }
 }

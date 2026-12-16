@@ -735,6 +735,9 @@ async fn run_ocr_region(models: &mut Models, cmd: &Value) {
 }
 
 async fn run_inpaint_region(models: &Models, cmd: &Value) {
+    // Editor fills always release their sd.cpp context at the end of
+    // run_inpainter; clear any stale batch chunk-hold just in case.
+    crate::execute::inpainter::set_chunk_hold(false);
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
     let page = cmd["page"].as_str().unwrap_or("").to_string();
     let page_ok = !page.is_empty()
@@ -2017,6 +2020,10 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             }
             continue;
         }
+        // Warm-hold: one sd.cpp context for the whole inpaint chunk
+        // instead of a multi-GB reload per page. Released once at chunk
+        // end below, before the next chunk's detector/OCR sessions.
+        crate::execute::inpainter::set_chunk_hold(true);
         for (i, slot) in states.into_iter().enumerate() {
             let Some(page) = slot else { continue };
             let idx = chunk_start + i;
@@ -2069,6 +2076,9 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
                 }
             }
         }
+        // Chunk end: hand the sd.cpp context back before the next
+        // chunk's detector/OCR sessions (or before job teardown).
+        models.release_inpainter_chunk(&settings.inpainter).await;
     }
 
     emit(&json!({
