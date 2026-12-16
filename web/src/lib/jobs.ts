@@ -125,13 +125,14 @@ export type CompareRow = {
   libraryTag?: string | null;
   libraryKind?: string | null;
 };
+export type VocabEntry = { name: string; kind?: string | null };
 
 /** How tags relate to the connected library vocabulary (exact/fuzzy/new). */
 export async function compareTags(
   job: JobRecord,
   tags: string[],
   cfg?: TagLaneCfg
-): Promise<{ connected: boolean; vocabSize?: number; tags: CompareRow[] }> {
+): Promise<{ connected: boolean; vocabSize?: number; vocab: VocabEntry[]; tags: CompareRow[] }> {
   try {
     const res = await fetch(apiUrl(`/translations/${job.jobId}/tags/compare`), {
       method: 'POST',
@@ -139,14 +140,15 @@ export async function compareTags(
       body: JSON.stringify({ tags, ...laneBody(cfg) }),
     });
     const data = await res.json().catch(() => null);
-    if (!res.ok) return { connected: false, tags: [] };
+    if (!res.ok) return { connected: false, vocab: [], tags: [] };
     return {
       connected: !!data?.connected,
       vocabSize: data?.vocabSize,
+      vocab: (data?.vocab ?? []) as VocabEntry[],
       tags: (data?.tags ?? []) as CompareRow[],
     };
   } catch {
-    return { connected: false, tags: [] };
+    return { connected: false, vocab: [], tags: [] };
   }
 }
 

@@ -30,10 +30,18 @@ import {
   type JobRecord,
   type TagEntry,
   type TagsDoc,
+  type VocabEntry,
 } from '@/lib/jobs';
 
 const KINDS = ['general', 'character', 'copyright'] as const;
 const KIND_GLYPH: Record<string, string> = { general: '', character: '★', copyright: '©' };
+
+// POC taxonomy kind -> WD-style kind for rows the user picks from autocomplete
+function kindFromPoc(k?: string | null): (typeof KINDS)[number] {
+  if (k === 'CHARACTER') return 'character';
+  if (k === 'PARODY') return 'copyright';
+  return 'general';
+}
 
 export function TagsEditDialog({
   job,
@@ -51,6 +59,7 @@ export function TagsEditDialog({
   const { t } = useI18n();
   const [rows, setRows] = useState<TagEntry[]>(doc?.tags ?? []);
   const [cmp, setCmp] = useState<CompareRow[] | null>(null);
+  const [vocab, setVocab] = useState<VocabEntry[]>([]);
   const [connected, setConnected] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [input, setInput] = useState('');
@@ -74,12 +83,36 @@ export function TagsEditDialog({
       .then((r) => {
         setConnected(r.connected);
         setCmp(r.tags);
+        setVocab(r.vocab);
       })
       .finally(() => setComparing(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job.jobId, tagsJson]);
 
   const cmpOf = (tag: string) => cmp?.find((c) => c.tag === tag);
+
+  // inline autocomplete over the POC vocabulary (skip tags already added)
+  const suggestions = useMemo(() => {
+    const q = input.trim().toLowerCase();
+    if (q.length < 2 || vocab.length === 0) return [];
+    return vocab
+      .filter(
+        (v) =>
+          v.name.toLowerCase().includes(q) &&
+          !rows.some((r) => r.tag.toLowerCase() === v.name.toLowerCase()),
+      )
+      .slice(0, 8);
+  }, [input, vocab, rows]);
+
+  function addFromVocab(v: VocabEntry) {
+    setRows((rs) => [...rs, { tag: v.name, kind: kindFromPoc(v.kind) }]);
+    setInput('');
+    if (connected) {
+      compareTags(job, [...rows.map((r) => r.tag), v.name], cfg).then((r) =>
+        setCmp(r.tags),
+      );
+    }
+  }
 
   function cycleKind(i: number) {
     setRows((rs) =>
@@ -94,8 +127,9 @@ export function TagsEditDialog({
   function addTag() {
     const tag = input.trim().toLowerCase();
     if (!tag) return;
+    const hit = vocab.find((v) => v.name.toLowerCase() === tag);
     if (!rows.some((r) => r.tag.toLowerCase() === tag)) {
-      setRows((rs) => [...rs, { tag, kind }]);
+      setRows((rs) => [...rs, { tag: hit?.name ?? tag, kind: hit ? kindFromPoc(hit.kind) : kind }]);
       if (connected) {
         // extend the compare view with the freshly added tag
         compareTags(job, [...rows.map((r) => r.tag), tag], cfg).then((r) => setCmp(r.tags));
@@ -177,7 +211,7 @@ export function TagsEditDialog({
           {rows.length === 0 && <p className="text-xs text-muted-foreground">{t('jobs.tagEmpty')}</p>}
         </div>
         <form
-          className="flex gap-1.5"
+          className="relative flex gap-1.5"
           onSubmit={(e) => {
             e.preventDefault();
             addTag();
@@ -189,6 +223,27 @@ export function TagsEditDialog({
             placeholder={t('jobs.tagAddPlaceholder')}
             className="h-8 flex-1 text-xs"
           />
+          {suggestions.length > 0 && (
+            <ul className="absolute bottom-9 left-0 z-10 w-72 max-h-44 overflow-y-auto rounded-md border bg-background shadow-md">
+              {suggestions.map((v) => (
+                <li key={v.name}>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      addFromVocab(v);
+                    }}
+                    className="flex w-full items-center justify-between px-2 py-1 text-xs hover:bg-accent"
+                  >
+                    <span>
+                      {KIND_GLYPH[kindFromPoc(v.kind)]} {v.name}
+                    </span>
+                    {v.kind && <span className="text-[10px] text-muted-foreground">{v.kind}</span>}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <Select value={kind} onValueChange={(v) => setKind(v as (typeof KINDS)[number])}>
             <SelectTrigger className="h-8 w-28 text-xs">
               <SelectValue />

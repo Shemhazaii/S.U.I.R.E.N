@@ -3150,5 +3150,11 @@ pub async fn compare_tags(
             }
         })
         .collect();
-    Ok(ok_json(json!({ "connected": true, "vocabSize": vocab.len(), "tags": out })))
+    Ok(ok_json(json!({
+        "connected": true,
+        "vocabSize": vocab.len(),
+        // full vocabulary so the editor can autocomplete against it
+        "vocab": vocab.iter().map(|(n, k)| json!({ "name": n, "kind": k })).collect::<Vec<_>>(),
+        "tags": out,
+    })))
 }
