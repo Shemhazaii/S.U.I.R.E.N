@@ -141,7 +141,10 @@ export default function Dashboard() {
   async function actTag(j: JobRecord) {
     setTagBusy((m) => ({ ...m, [j.jobId]: true }));
     setError('');
-    const r = await autoTag(j);
+    const r = await autoTag(j, {
+      libraryUrl: pipe.tagLibraryUrl,
+      libraryKey: pipe.tagLibraryKey,
+    });
     if (!r.ok) setError(`${t('jobs.tagFail')}: ${r.error}`);
     else {
       const tg = r.tags;
@@ -157,7 +160,10 @@ export default function Dashboard() {
     if (!url) return;
     setExtBusy((m) => ({ ...m, [j.jobId]: true }));
     setError('');
-    const r = await externalTags(j, url);
+    const r = await externalTags(j, url, {
+      libraryUrl: pipe.tagLibraryUrl,
+      libraryKey: pipe.tagLibraryKey,
+    });
     if (!r.ok) setError(`${t('jobs.extFail')}: ${r.error}`);
     else {
       const tg = r.tags;

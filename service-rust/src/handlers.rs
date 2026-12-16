@@ -2279,6 +2279,35 @@ pub async fn health(
 // user explicitly hits these endpoints (Suiren translates non-adult manga
 // too — nothing tag-related ever fires on its own).
 
+/// Library lane config. Per-request values from the Settings dialog win
+/// over the process env (MANGA_LIBRARY_URL / MANGA_TAG_API_KEY remain the
+/// headless/run-all.sh fallback).
+#[derive(Clone, Default)]
+struct TagCfg {
+    url: String,
+    key: String,
+}
+
+fn parse_tag_cfg(body: &[u8]) -> TagCfg {
+    let mut cfg = TagCfg {
+        url: std::env::var("MANGA_LIBRARY_URL").unwrap_or_default().trim().to_string(),
+        key: std::env::var("MANGA_TAG_API_KEY").unwrap_or_default().trim().to_string(),
+    };
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        if let Some(u) = v.get("libraryUrl").and_then(Value::as_str).map(str::trim) {
+            if !u.is_empty() {
+                cfg.url = u.to_string();
+            }
+        }
+        if let Some(k) = v.get("libraryKey").and_then(Value::as_str).map(str::trim) {
+            if !k.is_empty() {
+                cfg.key = k.to_string();
+            }
+        }
+    }
+    cfg
+}
+
 /// Stored content tags for a job (null until auto-tag is run).
 pub async fn get_tags(
     registry: Inject<Registry>,
@@ -2327,11 +2356,12 @@ pub async fn external_tags(
     };
     // Merge, don't replace: generated tags that are similar adopt the
     // source site's spelling; site tags the model missed are appended.
+    let cfg = parse_tag_cfg(&body);
     let existing = registry.get(&job_id).and_then(|j| j.tags.clone());
     let mut doc = merge_api_tags(existing, &api_tags, &host);
-    reconcile_vocab(&mut doc, &[]).await;
+    reconcile_vocab(&mut doc, &[], &cfg.url).await;
     registry.update(&job_id, |j| j.tags = Some(doc.clone()));
-    sync_tags_to_library(&job_id, &storage, &doc);
+    sync_tags_to_library(&job_id, &storage, &doc, &cfg);
     Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
 }
 
@@ -2558,20 +2588,21 @@ fn best_match(tag_norm: &str, vocab: &[String]) -> Option<String> {
 /// Library tag names (GET {MANGA_LIBRARY_URL}/api/v1/tags, anonymous),
 /// cached hourly so auto-tag does not hit the network per job. Empty when
 /// the library lane is not configured or unreachable.
-async fn library_vocab() -> Vec<String> {
+async fn library_vocab(base: &str) -> Vec<String> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<String>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>> =
+        OnceLock::new();
     let lock = CACHE.get_or_init(Default::default);
-    if let Some((at, v)) = lock.lock().unwrap().as_ref() {
+    let base = base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Vec::new();
+    }
+    if let Some((at, v)) = lock.lock().unwrap().get(&base) {
         if at.elapsed() < std::time::Duration::from_secs(3600) {
             return v.clone();
         }
     }
-    let base = std::env::var("MANGA_LIBRARY_URL").unwrap_or_default();
-    if base.trim().is_empty() {
-        return Vec::new();
-    }
-    let api = format!("{}/api/v1/tags?limit=1000", base.trim_end_matches('/'));
+    let api = format!("{base}/api/v1/tags?limit=1000");
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent("SuirenTranslate/0.4 (local desktop app)")
@@ -2612,15 +2643,15 @@ async fn library_vocab() -> Vec<String> {
             })
         })
         .unwrap_or_default();
-    *lock.lock().unwrap() = Some((std::time::Instant::now(), got.clone()));
+    lock.lock().unwrap().insert(base.clone(), (std::time::Instant::now(), got.clone()));
     got
 }
 
 /// Rename entries in a tags doc toward reference vocabularies. `api_vocab`
 /// (source-site tags) renames first; the library vocabulary then sets
 /// libraryTag (and normalizes spelling if nothing else matched).
-async fn reconcile_vocab(doc: &mut Value, api_vocab: &[String]) {
-    let lib = library_vocab().await;
+async fn reconcile_vocab(doc: &mut Value, api_vocab: &[String], lib_url: &str) {
+    let lib = library_vocab(lib_url).await;
     let entries = match doc.get_mut("tags").and_then(Value::as_array_mut) {
         Some(e) => e,
         None => return,
@@ -2696,6 +2727,7 @@ pub async fn autotag(
     registry: Inject<Registry>,
     storage: Inject<Storage>,
     Params(job_id): Params<String>,
+    body: Bytes,
 ) -> laravel::Result<Response> {
     let Some(_job) = registry.get(&job_id) else {
         return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
@@ -2732,9 +2764,10 @@ pub async fn autotag(
         },
     };
     // Normalize spelling toward the library taxonomy when reachable.
-    reconcile_vocab(&mut doc, &[]).await;
+    let cfg = parse_tag_cfg(&body);
+    reconcile_vocab(&mut doc, &[], &cfg.url).await;
     registry.update(&job_id, |j| j.tags = Some(doc.clone()));
-    sync_tags_to_library(&job_id, &storage, &doc);
+    sync_tags_to_library(&job_id, &storage, &doc, &cfg);
     Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
 }
 
@@ -2744,15 +2777,19 @@ pub async fn autotag(
 /// sha256 of the original uploaded archive (uploads/<job>/input.zip).
 /// Best-effort: hashing + POST run detached, failures only log. The library
 /// never auto-applies a prediction, so even a blind push stays safe.
-fn sync_tags_to_library(job_id: &str, storage: &Storage, doc: &Value) {
-    let base = match std::env::var("MANGA_LIBRARY_URL") {
-        Ok(v) if !v.trim().is_empty() => v.trim_end_matches('/').to_string(),
-        _ => return,
+fn sync_tags_to_library(job_id: &str, storage: &Storage, doc: &Value, cfg: &TagCfg) {
+    let base = {
+        let t = cfg.url.trim();
+        if t.is_empty() {
+            return;
+        }
+        t.trim_end_matches('/')
     };
-    let key = match std::env::var("MANGA_TAG_API_KEY") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => return,
-    };
+    let key = cfg.key.trim();
+    if key.is_empty() {
+        return;
+    }
+    let key = key.to_string();
     let archive = storage.uploads(job_id).join("input.zip");
     if !archive.is_file() {
         return; // single-image jobs have no archive hash to match on

@@ -163,6 +163,11 @@ const STRINGS = {
     'settings.stageCardHint': 'Untuk job "edit saja": deteksi & OCR selalu jalan; matikan terjemahan atau inpaint+render kalau tidak dibutuhkan — hasil mentah tetap bisa dikoreksi manual di editor.',
     'settings.stageTranslate': 'Terjemahkan (matikan untuk job persiapan)',
     'settings.stageFinish': 'Inpaint + render teks',
+    'settings.tagCard': 'Sumber Tag',
+    'settings.tagCardHint':
+      'Isi URL manga-library untuk sinkron prediksi tag + menyamakan ejaan tag model dengan taksonomi library. Kosong = mati. URL galeri per-job tetap lewat tombol 🔗.',
+    'settings.tagLibUrl': 'URL manga-library (cth https://poc.shemhazai.my.id)',
+    'settings.tagLibKey': 'Kunci API tag library',
     'settings.inpaintPromptHint': 'Prompt hanya berlaku untuk model generatif (Diffusion).',
     'settings.decensor': 'Decensor bar sensor',
     'settings.decensorHint': 'Sebelum pipeline: bar sensor hitam dideteksi, lalu model edit menggambar ulang area yang tertutupnya (deteksi konservatif — minimal 2 bar bertumpuk). Aktifkan lalu tinjau hasilnya; model tambah ±4 GB VRAM di awal job.',
@@ -381,6 +386,11 @@ const STRINGS = {
     'settings.stageCardHint': 'For an "edit only" job: detection & OCR always run; turn translation or inpaint+render off when you do not need them — raw output stays editable in the editor.',
     'settings.stageTranslate': 'Translate (turn off for prep-only jobs)',
     'settings.stageFinish': 'Inpaint + render text',
+    'settings.tagCard': 'Tag Sources',
+    'settings.tagCardHint':
+      'Set the manga-library URL to sync tag predictions and align model tag spellings with the library taxonomy. Empty = off. Per-job gallery URLs still go through the 🔗 button.',
+    'settings.tagLibUrl': 'manga-library URL (e.g. https://poc.shemhazai.my.id)',
+    'settings.tagLibKey': 'Library tag API key',
     'settings.inpaintPromptHint': 'Applies only to generative models (Diffusion).',
     'settings.decensor': 'Decensor censor bars',
     'settings.decensorHint': 'Before the pipeline: solid black censor bars are detected, then an edit model redraws what they cover (conservative detection — at least 2 stacked bars). Turn on and review the result; the model adds ±4 GB VRAM at job start.',

@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Cpu, Languages, ListChecks, Palette, ScanText, Settings, Sparkles, Type } from 'lucide-react';
+import { Cpu, Languages, ListChecks, Palette, ScanText, Settings, Sparkles, Tag, Type } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -310,6 +310,26 @@ export function SettingsDialog({
                 />
                 {t('settings.stageFinish')}
               </label>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
+            <div className="text-sm mb-0.5 flex items-center gap-1.5">
+              <Tag className="size-4 text-muted-foreground" /> {t('settings.tagCard')}
+            </div>
+            <p className="text-xs text-muted-foreground mb-2">{t('settings.tagCardHint')}</p>
+            <div className="grid gap-2">
+              <Input
+                placeholder={t('settings.tagLibUrl')}
+                value={pipe.tagLibraryUrl}
+                onChange={(e) => patchPipe({ tagLibraryUrl: e.target.value })}
+              />
+              <Input
+                type="password"
+                placeholder={t('settings.tagLibKey')}
+                value={pipe.tagLibraryKey}
+                onChange={(e) => patchPipe({ tagLibraryKey: e.target.value })}
+              />
             </div>
           </div>
 

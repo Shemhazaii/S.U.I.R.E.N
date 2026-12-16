@@ -91,12 +91,24 @@ export async function fetchTags(job: JobRecord): Promise<TagsDoc> {
   }
 }
 
+export type TagLaneCfg = { libraryUrl?: string; libraryKey?: string };
+
+function laneBody(cfg?: TagLaneCfg): Record<string, string> {
+  const b: Record<string, string> = {};
+  if (cfg?.libraryUrl) b.libraryUrl = cfg.libraryUrl;
+  if (cfg?.libraryKey) b.libraryKey = cfg.libraryKey;
+  return b;
+}
+
 export async function autoTag(
-  job: JobRecord
+  job: JobRecord,
+  cfg?: TagLaneCfg
 ): Promise<{ ok: boolean; tags?: TagsDoc; error?: string }> {
   try {
     const res = await fetch(apiUrl(`/translations/${job.jobId}/tags`), {
       method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(laneBody(cfg)),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
@@ -109,13 +121,14 @@ export async function autoTag(
 /** Fetch tags from an external source URL (nhentai/MangaDex/booru/any JSON). */
 export async function externalTags(
   job: JobRecord,
-  url: string
+  url: string,
+  cfg?: TagLaneCfg
 ): Promise<{ ok: boolean; tags?: TagsDoc; error?: string }> {
   try {
     const res = await fetch(apiUrl(`/translations/${job.jobId}/tags/external`), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, ...laneBody(cfg) }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };

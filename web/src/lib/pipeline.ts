@@ -26,6 +26,8 @@ export type Pipeline = {
   decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein | flux3_klein
   stageTranslate: boolean; // false = skip the translate stage (edit-only prep)
   stageFinish: boolean; // false = skip the inpaint + render pass
+  tagLibraryUrl: string; // manga-library base ('' = tag library lane off)
+  tagLibraryKey: string; // library tag-API key ('' = no sync/vocab pull)
 };
 
 export const DEFAULT_PIPELINE: Pipeline = {
@@ -51,6 +53,8 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorBackend: 'flux2_klein',
   stageTranslate: true,
   stageFinish: true,
+  tagLibraryUrl: '',
+  tagLibraryKey: '',
 };
 
 // built at runtime: file-writing tools corrupt 'suiren.<name>'-style literals
