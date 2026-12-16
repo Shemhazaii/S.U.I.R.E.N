@@ -49,11 +49,14 @@ pub fn model_source(model: &str, file: &str) -> Option<ModelSource> {
 pub struct Hit {
     pub tag: String,
     pub score: f32,
+    /// WD category: general / character / copyright.
+    pub kind: &'static str,
 }
 
 pub struct Tagger {
     session: Session,
     tags: Vec<String>,
+    kinds: Vec<&'static str>,
 }
 
 impl Tagger {
@@ -64,12 +67,20 @@ impl Tagger {
             .with_context(|| format!("open {}", model_dir.display()))?;
         let csv = std::fs::read_to_string(model_dir.join("selected_tags.csv"))
             .with_context(|| format!("read {}", model_dir.display()))?;
-        let tags = parse_tags_csv(&csv)?;
-        Ok(Tagger { session, tags })
+        let (tags, kinds) = parse_tags_csv(&csv)?;
+        Ok(Tagger {
+            session,
+            tags,
+            kinds,
+        })
     }
 
     pub fn tag_count(&self) -> usize {
         self.tags.len()
+    }
+
+    pub fn tag_kind(&self, idx: usize) -> &'static str {
+        self.kinds.get(idx).copied().unwrap_or("general")
     }
 
     pub fn tag_index(&self, tag: &str) -> Option<usize> {
@@ -99,27 +110,38 @@ impl Tagger {
             .map(|i| Hit {
                 tag: self.tags[i].clone(),
                 score: scores[i],
+                kind: self.tag_kind(i),
             })
             .collect()
     }
 }
 
-/// `selected_tags.csv` header: `tag_id,name,category,count` — keep `name`.
-fn parse_tags_csv(csv: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+/// `selected_tags.csv` header: `tag_id,name,category,count` — keep `name`
+/// and map `category` (0=general, 4=character, 9=copyright) to a stable kind.
+fn parse_tags_csv(csv: &str) -> Result<(Vec<String>, Vec<&'static str>)> {
+    let mut names = Vec::new();
+    let mut kinds = Vec::new();
     for (n, line) in csv.lines().enumerate() {
         if n == 0 {
             continue; // header
         }
-        match line.split(',').nth(1) {
-            Some(name) if !name.is_empty() => out.push(name.to_string()),
+        let mut cols = line.split(',');
+        match (cols.next(), cols.next(), cols.next()) {
+            (Some(_), Some(name), Some(cat)) if !name.is_empty() => {
+                names.push(name.to_string());
+                kinds.push(match cat.trim() {
+                    "4" => "character",
+                    "9" => "copyright",
+                    _ => "general",
+                });
+            }
             _ => bail!("selected_tags.csv line {n}: missing name field"),
         }
     }
-    if out.is_empty() {
+    if names.is_empty() {
         bail!("selected_tags.csv: no tags parsed");
     }
-    Ok(out)
+    Ok((names, kinds))
 }
 
 /// Entry-level aggregation over per-page score vectors: a tag survives when
@@ -132,7 +154,7 @@ pub fn aggregate(
     thr: f32,
     min_frac: f32,
     top_k: usize,
-) -> Vec<(String, usize, f32)> {
+) -> Vec<(String, &'static str, usize, f32)> {
     if pages.is_empty() {
         return Vec::new();
     }
@@ -154,7 +176,7 @@ pub fn aggregate(
     votes.truncate(top_k);
     votes
         .into_iter()
-        .map(|(i, v, s)| (tagger.tags[i].clone(), v, s))
+        .map(|(i, v, s)| (tagger.tags[i].clone(), tagger.tag_kind(i), v, s))
         .collect()
 }
 

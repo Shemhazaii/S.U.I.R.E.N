@@ -151,6 +151,8 @@ pub fn routes(route: &mut Router) {
         // GET = stored tags, POST = run the tagger/archive-meta parse.
         route.get("/v1/translations/{jobId}/tags", handlers::get_tags);
         route.post("/v1/translations/{jobId}/tags/external", handlers::external_tags);
+        route.put("/v1/translations/{jobId}/tags", handlers::edit_tags);
+        route.post("/v1/translations/{jobId}/tags/compare", handlers::compare_tags);
         route
             .post("/v1/translations/{jobId}/tags", handlers::autotag)
             .middleware(Timeout::after(route_secs(1_200)));

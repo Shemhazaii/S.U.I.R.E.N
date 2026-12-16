@@ -2585,13 +2585,14 @@ fn best_match(tag_norm: &str, vocab: &[String]) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-/// Library tag names (GET {MANGA_LIBRARY_URL}/api/v1/tags, anonymous),
-/// cached hourly so auto-tag does not hit the network per job. Empty when
-/// the library lane is not configured or unreachable.
-async fn library_vocab(base: &str) -> Vec<String> {
+/// Library tag vocabulary (GET {MANGA_LIBRARY_URL}/api/v1/tags, anonymous),
+/// cached hourly so auto-tag does not hit the network per job. Rows are
+/// (name, library kind). Empty when the lane is unconfigured or unreachable.
+async fn library_vocab(base: &str) -> Vec<(String, Option<String>)> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<(String, Option<String>)>)>>,
+    > = OnceLock::new();
     let lock = CACHE.get_or_init(Default::default);
     let base = base.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
@@ -2633,12 +2634,16 @@ async fn library_vocab(base: &str) -> Vec<String> {
             return Vec::new();
         }
     };
-    let got: Vec<String> = serde_json::from_str::<Value>(&raw)
+    let got: Vec<(String, Option<String>)> = serde_json::from_str::<Value>(&raw)
         .ok()
         .and_then(|v| {
             v.as_array().map(|arr| {
                 arr.iter()
-                    .filter_map(|o| o.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .filter_map(|o| {
+                        o.get("name")
+                            .and_then(Value::as_str)
+                            .map(|n| (n.to_owned(), o.get("kind").and_then(Value::as_str).map(str::to_owned)))
+                    })
                     .collect()
             })
         })
@@ -2652,6 +2657,7 @@ async fn library_vocab(base: &str) -> Vec<String> {
 /// libraryTag (and normalizes spelling if nothing else matched).
 async fn reconcile_vocab(doc: &mut Value, api_vocab: &[String], lib_url: &str) {
     let lib = library_vocab(lib_url).await;
+    let lib: Vec<String> = lib.into_iter().map(|(n, _)| n).collect();
     let entries = match doc.get_mut("tags").and_then(Value::as_array_mut) {
         Some(e) => e,
         None => return,
@@ -2801,7 +2807,11 @@ fn sync_tags_to_library(job_id: &str, storage: &Storage, doc: &Value, cfg: &TagC
             arr.iter()
                 .filter_map(|t| {
                     let tag = t.get("tag").and_then(Value::as_str)?;
-                    Some(json!({ "tag": tag, "score": t.get("score").and_then(Value::as_f64) }))
+                    Some(json!({
+                        "tag": tag,
+                        "score": t.get("score").and_then(Value::as_f64),
+                        "kind": t.get("kind").and_then(Value::as_str),
+                    }))
                 })
                 .collect()
         })
@@ -2980,6 +2990,7 @@ async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> 
             json!({
                 "tag": t.get("tag"),
                 "score": t.get("score"),
+                "kind": t.get("kind"),
                 "pages": t.get("pages"),
                 "libraryTag": t.get("library_tag"),
             })
@@ -3018,4 +3029,126 @@ fn resolve_taggerd(storage: &Storage) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Menu "Edit tags": replace the stored tag doc with user-curated entries
+/// (rename/remove/add + WD-style kind). Reconciles toward the library
+/// vocabulary when the lane is configured and re-pushes the predictions to
+/// the library review queue best-effort — manual curation reaches the POC
+/// exactly like auto-tag does.
+pub async fn edit_tags(
+    registry: Inject<Registry>,
+    storage: Inject<Storage>,
+    Params(job_id): Params<String>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || registry.get(&job_id).is_none() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid JSON body"));
+    };
+    let Some(list) = v.get("tags").and_then(Value::as_array) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "tags[] required"));
+    };
+    if list.len() > 300 {
+        return Ok(error(StatusCode::BAD_REQUEST, "too many tags (max 300)"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut tags: Vec<Value> = Vec::new();
+    for t in list {
+        let Some(name) = t
+            .get("tag")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+        else {
+            continue;
+        };
+        let key = name.to_lowercase();
+        if seen.iter().any(|k| *k == key) {
+            continue;
+        }
+        seen.push(key);
+        let mut entry = json!({ "tag": name });
+        if let Some(k) = t
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|k| matches!(*k, "general" | "character" | "copyright"))
+        {
+            entry["kind"] = json!(k);
+        }
+        if let Some(s) = t.get("score").and_then(Value::as_f64) {
+            entry["score"] = json!(s);
+        }
+        if let Some(p) = t.get("pages").and_then(Value::as_u64) {
+            entry["pages"] = json!(p);
+        }
+        tags.push(entry);
+    }
+    let mut doc = registry
+        .get(&job_id)
+        .and_then(|j| j.tags.clone())
+        .unwrap_or_else(|| json!({ "source": "manual" }));
+    doc["tags"] = json!(tags);
+    doc["generatedAt"] = json!(now_iso());
+    let cfg = parse_tag_cfg(&body);
+    reconcile_vocab(&mut doc, &[], &cfg.url).await;
+    registry.update(&job_id, |j| j.tags = Some(doc.clone()));
+    sync_tags_to_library(&job_id, &storage, &doc, &cfg);
+    Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
+}
+
+/// Compare view for the tag editor: reports how each given tag relates to
+/// the connected library's vocabulary — exact (already curated; includes
+/// the library kind), fuzzy (closest library spelling), or new.
+/// {"connected": false} when the lane is not configured.
+pub async fn compare_tags(
+    Params(job_id): Params<String>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let v = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) => v,
+        Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "Invalid JSON body")),
+    };
+    let Some(list) = v.get("tags").and_then(Value::as_array) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "tags[] required"));
+    };
+    let base = v
+        .get("libraryUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if base.is_empty() {
+        return Ok(ok_json(json!({ "connected": false })));
+    }
+    let vocab = library_vocab(&base).await;
+    let names: Vec<String> = vocab.iter().map(|(n, _)| n.clone()).collect();
+    let out: Vec<Value> = list
+        .iter()
+        .filter_map(|t| {
+            t.as_str()
+                .map(str::to_owned)
+                .or_else(|| t.get("tag").and_then(Value::as_str).map(str::to_owned))
+        })
+        .map(|tag| {
+            let tn = norm_tag(&tag);
+            if let Some((n, k)) = vocab.iter().find(|(n, _)| norm_tag(n) == tn) {
+                return json!({ "tag": tag, "state": "exact", "libraryTag": n, "libraryKind": k });
+            }
+            match best_match(&tn, &names) {
+                Some(m) => {
+                    let k = vocab.iter().find(|(n, _)| *n == m).and_then(|(_, k)| k.clone());
+                    json!({ "tag": tag, "state": "fuzzy", "libraryTag": m, "libraryKind": k })
+                }
+                None => json!({ "tag": tag, "state": "new" }),
+            }
+        })
+        .collect();
+    Ok(ok_json(json!({ "connected": true, "vocabSize": vocab.len(), "tags": out })))
 }

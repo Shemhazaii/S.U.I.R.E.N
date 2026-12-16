@@ -50,6 +50,8 @@ struct TagScore {
     tag: String,
     score: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pages: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     library_tag: Option<String>,
@@ -122,6 +124,7 @@ fn main() -> Result<()> {
             .map(|h| TagScore {
                 tag: h.tag,
                 score: (h.score * 1000.0 / 1000.0),
+                kind: Some(h.kind.to_string()),
                 pages: None,
                 library_tag: None,
             })
@@ -136,9 +139,10 @@ fn main() -> Result<()> {
     let entry = (!args.no_agg).then(|| {
         aggregate(&tagger, &all_scores, args.thr, args.min_frac, args.top)
             .into_iter()
-            .map(|(tag, pcount, score)| TagScore {
+            .map(|(tag, kind, pcount, score)| TagScore {
                 library_tag: wd_tagger::library_synonym(&tag).map(str::to_string),
                 tag,
+                kind: Some(kind.to_string()),
                 pages: Some(pcount),
                 score,
             })

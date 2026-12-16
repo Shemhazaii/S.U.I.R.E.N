@@ -70,6 +70,7 @@ export type TagEntry = {
   tag: string;
   score?: number | null;
   pages?: number | null;
+  kind?: string | null; // wd-tagger category: general/character/copyright
   libraryTag?: string | null;
 };
 export type TagsDoc = {
@@ -109,6 +110,57 @@ export async function autoTag(
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(laneBody(cfg)),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true, tags: (data?.tags ?? null) as TagsDoc };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export type CompareRow = {
+  tag: string;
+  state: 'exact' | 'fuzzy' | 'new';
+  libraryTag?: string | null;
+  libraryKind?: string | null;
+};
+
+/** How tags relate to the connected library vocabulary (exact/fuzzy/new). */
+export async function compareTags(
+  job: JobRecord,
+  tags: string[],
+  cfg?: TagLaneCfg
+): Promise<{ connected: boolean; vocabSize?: number; tags: CompareRow[] }> {
+  try {
+    const res = await fetch(apiUrl(`/translations/${job.jobId}/tags/compare`), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tags, ...laneBody(cfg) }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { connected: false, tags: [] };
+    return {
+      connected: !!data?.connected,
+      vocabSize: data?.vocabSize,
+      tags: (data?.tags ?? []) as CompareRow[],
+    };
+  } catch {
+    return { connected: false, tags: [] };
+  }
+}
+
+/** Replace the job's tag list (manual curation); re-syncs to the library. */
+export async function editTags(
+  job: JobRecord,
+  tags: TagEntry[],
+  cfg?: TagLaneCfg
+): Promise<{ ok: boolean; tags?: TagsDoc; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/translations/${job.jobId}/tags`), {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tags, ...laneBody(cfg) }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };

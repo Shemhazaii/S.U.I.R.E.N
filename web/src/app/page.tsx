@@ -17,6 +17,7 @@ import {
   Sparkles,
   ScanText,
   Frame,
+  Pencil,
   Tag,
   Link2,
   Trash2,
@@ -37,6 +38,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { TagsEditDialog } from '@/components/TagsEditDialog';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { TKey } from '@/lib/i18n';
@@ -97,6 +99,7 @@ export default function Dashboard() {
   const [filter, setFilter] = useState<'all' | 'running' | 'done'>('all');
   // optional content tags per job (auto-tag is menu-triggered, never automatic)
   const [tagsMap, setTagsMap] = useState<Record<string, NonNullable<TagsDoc>>>({});
+  const [tagEdit, setTagEdit] = useState<JobRecord | null>(null);
   const [tagsOpen, setTagsOpen] = useState<Record<string, boolean>>({});
   const [tagBusy, setTagBusy] = useState<Record<string, boolean>>({});
   const [extJob, setExtJob] = useState<string | null>(null);
@@ -402,6 +405,15 @@ export default function Dashboard() {
           )}
           <LangToggle />
           <SettingsDialog models={catalog} pipe={pipe} setPipe={setPipe} />
+          {tagEdit && (
+            <TagsEditDialog
+              job={tagEdit}
+              doc={tagsMap[tagEdit.jobId] ?? null}
+              cfg={{ libraryUrl: pipe.tagLibraryUrl, libraryKey: pipe.tagLibraryKey }}
+              onSaved={(d) => setTagsMap((m) => ({ ...m, [tagEdit.jobId]: d }))}
+              onOpenChange={(o) => !o && setTagEdit(null)}
+            />
+          )}
         </div>
       </header>
 
@@ -666,6 +678,14 @@ export default function Dashboard() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => setTagEdit(j)}
+                          title={t('jobs.editTags')}
+                          className="p-1.5 rounded-md text-muted-foreground hover:text-violet-300 hover:bg-accent transition-colors"
+                        >
+                          <Pencil className="size-4" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             setExtJob(extJob === j.jobId ? null : j.jobId);
                             setExtUrl('');
@@ -741,12 +761,14 @@ export default function Dashboard() {
                           className="text-[10px] font-normal"
                           title={[
                             tg.score != null ? `p=${tg.score.toFixed(2)}` : null,
+                            tg.kind && tg.kind !== 'general' ? tg.kind : null,
                             tg.pages != null ? `${tg.pages}p` : null,
                             tg.libraryTag && tg.libraryTag !== tg.tag ? `→ ${tg.libraryTag}` : null,
                           ]
                             .filter(Boolean)
                             .join(' ') || undefined}
                         >
+                          {tg.kind === 'character' ? '★ ' : tg.kind === 'copyright' ? '© ' : ''}
                           {tg.tag}
                         </Badge>
                       ))}
