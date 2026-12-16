@@ -146,5 +146,12 @@ pub fn routes(route: &mut Router) {
                 handlers::put_page_blocks,
             )
             .middleware(LimitBody::megabytes(4));
+
+        // Optional content tags (menu-triggered; never runs on its own).
+        // GET = stored tags, POST = run the tagger/archive-meta parse.
+        route.get("/v1/translations/{jobId}/tags", handlers::get_tags);
+        route
+            .post("/v1/translations/{jobId}/tags", handlers::autotag)
+            .middleware(Timeout::after(route_secs(1_200)));
     });
 }

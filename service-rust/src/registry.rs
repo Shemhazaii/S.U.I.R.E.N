@@ -104,6 +104,14 @@ pub struct JobView {
     /// (None = engine default backend). Persisted for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor_backend: Option<String>,
+    /// Optional content tags detected for the upload (WD auto-tagger or
+    /// tags parsed from the archive's own ComicInfo.xml/meta.json).
+    /// Shape: {source, model?, generatedAt, pagesSampled?, tags:[
+    ///   {tag, score?, pages?, libraryTag?}]}. Never set automatically —
+    /// only when the user asks for it (Suiren also translates non-adult
+    /// manga).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<serde_json::Value>,
     /// QUEUED | SUBMITTED | TRANSLATING | PACKAGING | COMPLETED | FAILED
     pub status: String,
     pub created_at: String,

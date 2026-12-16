@@ -11,11 +11,11 @@ use laravel::http::{File, UploadedFile};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::registry::{JobView, Registry, now_iso};
 use crate::services::suiren::Suiren;
-use crate::storage::Storage;
+use crate::storage::{Storage, IMAGE_EXTS};
 
 // ---------------------------------------------------------------- responses
 
@@ -402,6 +402,7 @@ pub async fn submit_single(
     let job = JobView {
         job_id: job_id.clone(),
         kind: "single".into(),
+        tags: None,
         original_filename: Some(client_name),
         stages: None,
         source_lang: lang(form.sourceLang, "ja"),
@@ -606,6 +607,7 @@ pub async fn submit_batch(
     let job = JobView {
         job_id: job_id.clone(),
         kind: "batch".into(),
+        tags: None,
         original_filename: Some(
             Path::new(&client_name)
                 .file_name()
@@ -2269,4 +2271,313 @@ pub async fn health(
         "translator": suiren.translator_ready(),
         "jobs": registry.all().len(),
     })))
+}
+
+// ------------------------------------------------------------ content tags
+//
+// OPTIONAL feature, outside the translation pipeline: only runs when the
+// user explicitly hits these endpoints (Suiren translates non-adult manga
+// too — nothing tag-related ever fires on its own).
+
+/// Stored content tags for a job (null until auto-tag is run).
+pub async fn get_tags(
+    registry: Inject<Registry>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let Some(job) = registry.get(&job_id) else {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    };
+    Ok(ok_json(json!({ "jobId": job_id, "tags": job.tags })))
+}
+
+/// Run the content tagger for a job. Prefers tags the archive carries
+/// itself (extract_archive parked ComicInfo.xml / meta.json under meta/);
+/// otherwise spawns the WD tagger sidecar over sampled pages.
+pub async fn autotag(
+    registry: Inject<Registry>,
+    storage: Inject<Storage>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    let Some(_job) = registry.get(&job_id) else {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    };
+    let extracted = storage.extracted(&job_id);
+    let target: PathBuf = if extracted.is_dir() {
+        extracted
+    } else {
+        // single-image jobs: the input file itself
+        let ups = storage.uploads(&job_id);
+        IMAGE_EXTS
+            .iter()
+            .find_map(|e| {
+                let p = ups.join(format!("input.{e}"));
+                p.is_file().then_some(p)
+            })
+            .unwrap_or(extracted)
+    };
+    if !target.exists() {
+        return Ok(error(StatusCode::NOT_FOUND, "No taggable upload found for this job"));
+    }
+
+    let doc = match tags_from_archive_meta(&storage.meta(&job_id)) {
+        Some(parsed) => parsed,
+        None => match run_taggerd(&storage, &target).await {
+            Ok(doc) => doc,
+            Err(e) => {
+                warn!("auto-tag failed for job {job_id}: {e}");
+                return Ok(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Auto-tag failed: {e}"),
+                ));
+            }
+        },
+    };
+    registry.update(&job_id, |j| j.tags = Some(doc.clone()));
+    sync_tags_to_library(&job_id, &storage, &doc);
+    Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
+}
+
+/// Opt-in library sync (phase 3): push predictions to the manga-library
+/// human-review queue (POST /api/v1/tags/predicted/ingest, X-Api-Key).
+/// Enabled by MANGA_LIBRARY_URL + MANGA_TAG_API_KEY; entries are matched by
+/// sha256 of the original uploaded archive (uploads/<job>/input.zip).
+/// Best-effort: hashing + POST run detached, failures only log. The library
+/// never auto-applies a prediction, so even a blind push stays safe.
+fn sync_tags_to_library(job_id: &str, storage: &Storage, doc: &Value) {
+    let base = match std::env::var("MANGA_LIBRARY_URL") {
+        Ok(v) if !v.trim().is_empty() => v.trim_end_matches('/').to_string(),
+        _ => return,
+    };
+    let key = match std::env::var("MANGA_TAG_API_KEY") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return,
+    };
+    let archive = storage.uploads(job_id).join("input.zip");
+    if !archive.is_file() {
+        return; // single-image jobs have no archive hash to match on
+    }
+    let tags: Vec<Value> = doc
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let tag = t.get("tag").and_then(Value::as_str)?;
+                    Some(json!({ "tag": tag, "score": t.get("score").and_then(Value::as_f64) }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if tags.is_empty() {
+        return;
+    }
+    let source = doc
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("wd_tagger")
+        .to_string();
+    let job = job_id.to_string();
+    let url = format!("{base}/api/v1/tags/predicted/ingest");
+    tokio::spawn(async move {
+        let sha = match hash_file(&archive).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("tag sync for job {job}: archive hash failed: {e}");
+                return;
+            }
+        };
+        let body = json!({ "fileSha256": sha, "source": source, "tags": tags });
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("tag sync for job {job}: http client: {e}");
+                return;
+            }
+        };
+        match client
+            .post(&url)
+            .header("X-Api-Key", key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&body).unwrap_or_default())
+            .send()
+            .await
+        {
+            Ok(res) if res.status().is_success() => {
+                info!("tag sync for job {job}: accepted by library");
+            }
+            Ok(res) => {
+                let status = res.status();
+                let detail = res.text().await.unwrap_or_default();
+                warn!("tag sync for job {job}: library answered {status}: {detail}");
+            }
+            Err(e) => warn!("tag sync for job {job}: {e}"),
+        }
+    });
+}
+
+async fn hash_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Tags the archive shipped with: nhentai-style meta.json
+/// (tags[{name,type}], content = type "tag") or ComicInfo.xml <Tags>.
+fn tags_from_archive_meta(meta_dir: &Path) -> Option<Value> {
+    if let Some(path) = find_meta_file(meta_dir, "meta.json") {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let tags: Vec<Value> = v
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| t.get("type").and_then(Value::as_str) == Some("tag"))
+                    .filter_map(|t| t.get("name").and_then(Value::as_str))
+                    .map(|name| json!({ "tag": name }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tags.is_empty() {
+            return Some(json!({
+                "source": "archive_meta",
+                "generatedAt": now_iso(),
+                "tags": tags,
+            }));
+        }
+    }
+    if let Some(path) = find_meta_file(meta_dir, "ComicInfo.xml") {
+        let xml = std::fs::read_to_string(path).ok()?;
+        let start = xml.find("<Tags>")? + "<Tags>".len();
+        let end = start + xml[start..].find("</Tags>")?;
+        let tags: Vec<Value> = xml[start..end]
+            .split(',')
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| json!({ "tag": t }))
+            .collect();
+        if !tags.is_empty() {
+            return Some(json!({
+                "source": "archive_meta",
+                "generatedAt": now_iso(),
+                "tags": tags,
+            }));
+        }
+    }
+    None
+}
+
+fn find_meta_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Spawn the WD tagger sidecar (engine-rust taggerd) and map its
+/// entry-level aggregate to the stored camelCase shape.
+async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> {
+    let bin = resolve_taggerd(storage).ok_or("taggerd binary not found (set TAGGERD_PATH)")?;
+    // base_util root_path() falls back to CWD: run from the engine root so
+    // the tagger finds/installs models under <engine>/models/tagger/.
+    let engine_root = storage.root.parent().ok_or("storage root has no parent")?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.current_dir(engine_root)
+        .arg(target)
+        .args(["--sample", "16", "--top", "40"]);
+    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+        let dylib = engine_root.join("ort-dylib").join("libonnxruntime.so");
+        if dylib.exists() {
+            cmd.env("ORT_DYLIB_PATH", dylib);
+        }
+    }
+    let out = timeout(Duration::from_secs(1_140), cmd.output())
+        .await
+        .map_err(|_| "taggerd timed out".to_string())?
+        .map_err(|e| format!("spawn taggerd: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.contains("[ORT]"))
+            .unwrap_or("no stderr");
+        return Err(format!("taggerd exited {}: {}", out.status, tail));
+    }
+    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("taggerd JSON: {e}"))?;
+    let entry = parsed
+        .get("entry")
+        .and_then(Value::as_array)
+        .ok_or("taggerd output lacks entry aggregate")?;
+    let tags: Vec<Value> = entry
+        .iter()
+        .map(|t| {
+            json!({
+                "tag": t.get("tag"),
+                "score": t.get("score"),
+                "pages": t.get("pages"),
+                "libraryTag": t.get("library_tag"),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "source": "wd_tagger",
+        "model": parsed.get("model"),
+        "generatedAt": now_iso(),
+        "pagesSampled": parsed.get("pages").and_then(Value::as_array).map(|p| p.len()),
+        "tags": tags,
+    }))
+}
+
+fn resolve_taggerd(storage: &Storage) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("TAGGERD_PATH") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Packaged desktop layout: sidecar sits next to the service binary.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        let cand = dir.join("taggerd");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // Dev tree: storage root is <engine>/files, taggerd in <engine>/target/*.
+    if let Some(engine_root) = storage.root.parent() {
+        for profile in ["release", "debug"] {
+            let cand = engine_root.join("target").join(profile).join("taggerd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
