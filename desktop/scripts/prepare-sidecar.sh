@@ -5,13 +5,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ( cd ../service-rust && cargo build --release )
-( cd ../engine-rust && cargo build --release -p simple-runtime )
+( cd ../engine-rust && cargo build --release -p simple-runtime -p wd-tagger )
 
 T="$(rustc -Vv | grep host | cut -d' ' -f2)"
 cp ../service-rust/target/release/translation-service-rs \
    "src-tauri/binaries/translation-service-rs-$T"
 cp ../engine-rust/target/release/simple-runtime \
    "src-tauri/binaries/simple-runtime-$T"
+# content tagger CLI: the service resolves it next to its own binary at
+# runtime (Auto-Tag menu); bundles as a plain externalBin, never exec'd by tauri.
+cp ../engine-rust/target/release/taggerd \
+   "src-tauri/binaries/taggerd-$T"
 
 mkdir -p src-tauri/ort
 cp ../engine-rust/ort-dylib/libonnxruntime.so.1.32.0 src-tauri/ort/

@@ -676,6 +676,31 @@ pub fn run() {
                     .env("APP_DEBUG", "false")
                     .env("APP_URL", "http://127.0.0.1:8083")
                     .env("APP_KEY", key);
+                // The taggerd (Auto-Tag) child inherits the SERVICE's env:
+                // give it the same ORT assembly the engine spawn uses, or it
+                // dies at session init — the dylib is not on the system.
+                let ort_res = app
+                    .path()
+                    .resolve("ort", tauri::path::BaseDirectory::Resource)
+                    .unwrap_or_default();
+                let svc_ort = assemble_ort_runtime(&data_dir, &ort_res);
+                if svc_ort.is_file() {
+                    let rt = runtime_libs_dir(&data_dir);
+                    let mut ld = format!(
+                        "{}:{}",
+                        ort_res.display(),
+                        svc_ort.parent().unwrap_or(Path::new(".")).display()
+                    );
+                    if rt.is_dir() {
+                        ld = format!("{ld}:{}", rt.display());
+                    }
+                    svc.env("ORT_DYLIB_PATH", &svc_ort)
+                        .env("LD_LIBRARY_PATH", &ld)
+                        // Tagger stays on CPU: the engine may hold GBs of
+                        // VRAM mid-job, and a ViT classifier costs ~10 s on
+                        // CPU anyway — never compete for the GPU budget.
+                        .env("ENGINE_EP", "cpu");
+                }
                 pdeathsig(&mut svc);
                 let spawned = svc.spawn();
                 match spawned {
