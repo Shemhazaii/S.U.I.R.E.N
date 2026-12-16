@@ -15,6 +15,7 @@ members = [
     "crates/modules/font-style",
     "crates/modules/ocr/*",
     "crates/modules/renderer/*",
+    "crates/modules/tagger/*",
     "crates/modules/upscaler/*",
     "crates/modules/watermarks/lsb",
     "crates/modules/watermarks/rexiv",

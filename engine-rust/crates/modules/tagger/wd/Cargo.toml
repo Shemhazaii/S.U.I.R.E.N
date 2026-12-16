@@ -1,0 +1,18 @@
+[package]
+name = "wd-tagger"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+interface-model.workspace = true
+base-util.workspace = true
+anyhow.workspace = true
+image.workspace = true
+log.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+env_logger.workspace = true
+zip.workspace = true
