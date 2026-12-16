@@ -2987,8 +2987,14 @@ async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> 
     let tags: Vec<Value> = entry
         .iter()
         .map(|t| {
+            // WD vocab uses underscores; users prefer real spaces. Matching
+            // is unaffected (norm_tag collapses both forms).
+            let name = t
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(|s| s.replace('_', " "));
             json!({
-                "tag": t.get("tag"),
+                "tag": name,
                 "score": t.get("score"),
                 "kind": t.get("kind"),
                 "pages": t.get("pages"),
