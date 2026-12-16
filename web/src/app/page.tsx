@@ -97,6 +97,7 @@ export default function Dashboard() {
   const [filter, setFilter] = useState<'all' | 'running' | 'done'>('all');
   // optional content tags per job (auto-tag is menu-triggered, never automatic)
   const [tagsMap, setTagsMap] = useState<Record<string, NonNullable<TagsDoc>>>({});
+  const [tagsOpen, setTagsOpen] = useState<Record<string, boolean>>({});
   const [tagBusy, setTagBusy] = useState<Record<string, boolean>>({});
   const [extJob, setExtJob] = useState<string | null>(null);
   const [extUrl, setExtUrl] = useState('');
@@ -733,7 +734,7 @@ export default function Dashboard() {
                             : t('jobs.tagsModel')}
                         :
                       </span>
-                      {doc.tags.slice(0, 12).map((tg) => (
+                      {(tagsOpen[j.jobId] ? doc.tags : doc.tags.slice(0, 12)).map((tg) => (
                         <Badge
                           key={tg.tag}
                           variant="outline"
@@ -749,10 +750,24 @@ export default function Dashboard() {
                           {tg.tag}
                         </Badge>
                       ))}
-                      {doc.tags.length > 12 && (
-                        <span className="text-[11px] text-muted-foreground">
-                          +{doc.tags.length - 12}
-                        </span>
+                      {doc.tags.length > 12 && !tagsOpen[j.jobId] && (
+                        <button
+                          type="button"
+                          onClick={() => setTagsOpen((m) => ({ ...m, [j.jobId]: true }))}
+                          className="rounded px-1 text-[11px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
+                          title={`${doc.tags.length} tags`}
+                        >
+                          +{doc.tags.length - 12} {t('jobs.tagsShow')}
+                        </button>
+                      )}
+                      {tagsOpen[j.jobId] && doc.tags.length > 12 && (
+                        <button
+                          type="button"
+                          onClick={() => setTagsOpen((m) => ({ ...m, [j.jobId]: false }))}
+                          className="rounded px-1 text-[11px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground"
+                        >
+                          {t('jobs.tagsHide')}
+                        </button>
                       )}
                     </div>
                   );
