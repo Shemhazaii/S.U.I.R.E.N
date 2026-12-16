@@ -98,6 +98,11 @@ const STRINGS = {
     'jobs.continue': 'Lanjutkan',
     'jobs.delete': 'Hapus',
     'jobs.deleteConfirm': 'Hapus job ini beserta file aslinya dan hasilnya?',
+    'jobs.autoTag': 'Deteksi tag otomatis',
+    'jobs.tagging': 'Menganalisis halaman…',
+    'jobs.tagFail': 'Auto-tag gagal',
+    'jobs.tagsMeta': 'tag dari arsip',
+    'jobs.tagsModel': 'tag terdeteksi',
     'jobs.errAct': 'Aksi job gagal',
 
     'login.username': 'Username',
@@ -307,6 +312,11 @@ const STRINGS = {
     'jobs.continue': 'Continue',
     'jobs.delete': 'Delete',
     'jobs.deleteConfirm': 'Delete this job with its original files and results?',
+    'jobs.autoTag': 'Auto-detect tags',
+    'jobs.tagging': 'Analyzing pages…',
+    'jobs.tagFail': 'Auto-tag failed',
+    'jobs.tagsMeta': 'tags from archive',
+    'jobs.tagsModel': 'detected tags',
     'jobs.errAct': 'Job action failed',
 
     'login.username': 'Username',

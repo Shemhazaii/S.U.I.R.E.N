@@ -17,6 +17,7 @@ import {
   Sparkles,
   ScanText,
   Frame,
+  Tag,
   Trash2,
   Type,
   UploadCloud,
@@ -34,7 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { fmtAge, fetchStatus, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { autoTag, fetchStatus, fetchTags, fmtAge, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { TKey } from '@/lib/i18n';
@@ -47,7 +48,7 @@ import { FONTS, loadFontDefault } from '@/lib/fonts';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { loadPipeline, type Pipeline } from '@/lib/pipeline';
 import { loadByok, saveByok, type Byok } from '@/lib/byok';
-import type { BatchStatus, JobRecord } from '@/lib/jobs';
+import type { BatchStatus, JobRecord, TagsDoc } from '@/lib/jobs';
 
 // value -> i18n label for the OCR badge on the composer
 const OCR_KEYS: Record<string, TKey> = {
@@ -93,10 +94,25 @@ export default function Dashboard() {
   }, []);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState<'all' | 'running' | 'done'>('all');
+  // optional content tags per job (auto-tag is menu-triggered, never automatic)
+  const [tagsMap, setTagsMap] = useState<Record<string, NonNullable<TagsDoc>>>({});
+  const [tagBusy, setTagBusy] = useState<Record<string, boolean>>({});
   const fileInput = useRef<HTMLInputElement>(null);
 
   const loadJobs = useCallback(async () => {
-    setJobs(await listJobs());
+    const js = await listJobs();
+    setJobs(js);
+    // restore stored content tags alongside the job list
+    const entries = await Promise.all(
+      js.map(async (j) => [j.jobId, await fetchTags(j)] as const)
+    );
+    setTagsMap(
+      Object.fromEntries(
+        entries
+          .filter(([, tg]) => tg != null)
+          .map(([id, tg]) => [id, tg as NonNullable<TagsDoc>])
+      )
+    );
   }, []);
 
   // job-level actions: continue = resume failed/missing pages (batch),
@@ -106,7 +122,28 @@ export default function Dashboard() {
     setError('');
     const r = await jobAction(j, action);
     if (!r.ok) setError(`${t('jobs.errAct')}: ${r.error}`);
+    if (action === 'delete') {
+      setTagsMap((m) => {
+        const n = { ...m };
+        delete n[j.jobId];
+        return n;
+      });
+    }
     loadJobs();
+  }
+
+  // optional content tags: parse the archive's own metadata first, else run
+  // the WD tagger sidecar server-side. Explicit user action only.
+  async function actTag(j: JobRecord) {
+    setTagBusy((m) => ({ ...m, [j.jobId]: true }));
+    setError('');
+    const r = await autoTag(j);
+    if (!r.ok) setError(`${t('jobs.tagFail')}: ${r.error}`);
+    else {
+      const tg = r.tags;
+      if (tg) setTagsMap((m) => ({ ...m, [j.jobId]: tg }));
+    }
+    setTagBusy((m) => ({ ...m, [j.jobId]: false }));
   }
 
   useEffect(() => {
@@ -585,6 +622,19 @@ export default function Dashboard() {
                         >
                           <Trash2 className="size-4" />
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => actTag(j)}
+                          title={tagBusy[j.jobId] ? t('jobs.tagging') : t('jobs.autoTag')}
+                          disabled={!!tagBusy[j.jobId]}
+                          className="p-1.5 rounded-md text-muted-foreground hover:text-violet-400 hover:bg-accent transition-colors"
+                        >
+                          {tagBusy[j.jobId] ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <Tag className="size-4" />
+                          )}
+                        </button>
                       </div>
                     )}
                     <Badge variant="secondary">{j.sourceLang}→{j.targetLang}</Badge>
@@ -603,6 +653,38 @@ export default function Dashboard() {
                   {' · '}
                   {fmtAge(j.createdAt, lang === 'id' ? 'id-ID' : 'en-US')}
                 </p>
+                {(() => {
+                  const doc = tagsMap[j.jobId];
+                  if (!doc || doc.tags.length === 0) return null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[11px] text-muted-foreground">
+                        {doc.source === 'archive_meta' ? t('jobs.tagsMeta') : t('jobs.tagsModel')}:
+                      </span>
+                      {doc.tags.slice(0, 12).map((tg) => (
+                        <Badge
+                          key={tg.tag}
+                          variant="outline"
+                          className="text-[10px] font-normal"
+                          title={[
+                            tg.score != null ? `p=${tg.score.toFixed(2)}` : null,
+                            tg.pages != null ? `${tg.pages}p` : null,
+                            tg.libraryTag && tg.libraryTag !== tg.tag ? `→ ${tg.libraryTag}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' ') || undefined}
+                        >
+                          {tg.tag}
+                        </Badge>
+                      ))}
+                      {doc.tags.length > 12 && (
+                        <span className="text-[11px] text-muted-foreground">
+                          +{doc.tags.length - 12}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}

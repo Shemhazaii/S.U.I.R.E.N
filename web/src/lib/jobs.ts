@@ -65,6 +65,47 @@ export async function fetchStatus(job: JobRecord): Promise<BatchStatus | null> {
   return res.ok ? res.json() : null;
 }
 
+// Optional content tags (menu-triggered auto-tag; never runs by itself).
+export type TagEntry = {
+  tag: string;
+  score?: number | null;
+  pages?: number | null;
+  libraryTag?: string | null;
+};
+export type TagsDoc = {
+  source: string; // 'archive_meta' | 'wd_tagger'
+  model?: string | null;
+  generatedAt?: string;
+  pagesSampled?: number | null;
+  tags: TagEntry[];
+} | null;
+
+export async function fetchTags(job: JobRecord): Promise<TagsDoc> {
+  try {
+    const res = await fetch(apiUrl(`/translations/${job.jobId}/tags`));
+    if (!res.ok) return null;
+    const data = await res.json();
+    return (data?.tags ?? null) as TagsDoc;
+  } catch {
+    return null;
+  }
+}
+
+export async function autoTag(
+  job: JobRecord
+): Promise<{ ok: boolean; tags?: TagsDoc; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/translations/${job.jobId}/tags`), {
+      method: 'POST',
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true, tags: (data?.tags ?? null) as TagsDoc };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
 // Job-level actions served by translation-service: re-run everything,
 // resume only the missing/failed pages, or delete the job + its files.
 export async function jobAction(
