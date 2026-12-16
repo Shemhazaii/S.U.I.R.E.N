@@ -18,6 +18,7 @@ import {
   ScanText,
   Frame,
   Tag,
+  Link2,
   Trash2,
   Type,
   UploadCloud,
@@ -35,7 +36,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { autoTag, fetchStatus, fetchTags, fmtAge, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import type { TKey } from '@/lib/i18n';
@@ -97,6 +98,9 @@ export default function Dashboard() {
   // optional content tags per job (auto-tag is menu-triggered, never automatic)
   const [tagsMap, setTagsMap] = useState<Record<string, NonNullable<TagsDoc>>>({});
   const [tagBusy, setTagBusy] = useState<Record<string, boolean>>({});
+  const [extJob, setExtJob] = useState<string | null>(null);
+  const [extUrl, setExtUrl] = useState('');
+  const [extBusy, setExtBusy] = useState<Record<string, boolean>>({});
   const fileInput = useRef<HTMLInputElement>(null);
 
   const loadJobs = useCallback(async () => {
@@ -144,6 +148,24 @@ export default function Dashboard() {
       if (tg) setTagsMap((m) => ({ ...m, [j.jobId]: tg }));
     }
     setTagBusy((m) => ({ ...m, [j.jobId]: false }));
+  }
+
+  // optional external tags: user pastes a source URL (nhentai/MangaDex/
+  // booru/any JSON API); the service maps it and sniffs tag names.
+  async function actExtTag(j: JobRecord) {
+    const url = extUrl.trim();
+    if (!url) return;
+    setExtBusy((m) => ({ ...m, [j.jobId]: true }));
+    setError('');
+    const r = await externalTags(j, url);
+    if (!r.ok) setError(`${t('jobs.extFail')}: ${r.error}`);
+    else {
+      const tg = r.tags;
+      if (tg) setTagsMap((m) => ({ ...m, [j.jobId]: tg }));
+      setExtJob(null);
+      setExtUrl('');
+    }
+    setExtBusy((m) => ({ ...m, [j.jobId]: false }));
   }
 
   useEffect(() => {
@@ -635,6 +657,21 @@ export default function Dashboard() {
                             <Tag className="size-4" />
                           )}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExtJob(extJob === j.jobId ? null : j.jobId);
+                            setExtUrl('');
+                          }}
+                          title={t('jobs.extTip')}
+                          className="p-1.5 rounded-md text-muted-foreground hover:text-sky-400 hover:bg-accent transition-colors"
+                        >
+                          {extBusy[j.jobId] ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <Link2 className="size-4" />
+                          )}
+                        </button>
                       </div>
                     )}
                     <Badge variant="secondary">{j.sourceLang}→{j.targetLang}</Badge>
@@ -653,13 +690,42 @@ export default function Dashboard() {
                   {' · '}
                   {fmtAge(j.createdAt, lang === 'id' ? 'id-ID' : 'en-US')}
                 </p>
+                {extJob === j.jobId && (
+                  <form
+                    className="flex gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      actExtTag(j);
+                    }}
+                  >
+                    <input
+                      value={extUrl}
+                      onChange={(e) => setExtUrl(e.target.value)}
+                      placeholder={t('jobs.extPlaceholder')}
+                      className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs"
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="secondary"
+                      disabled={extBusy[j.jobId] || !extUrl.trim()}
+                    >
+                      {t('jobs.extGo')}
+                    </Button>
+                  </form>
+                )}
                 {(() => {
                   const doc = tagsMap[j.jobId];
                   if (!doc || doc.tags.length === 0) return null;
                   return (
                     <div className="flex flex-wrap items-center gap-1">
                       <span className="text-[11px] text-muted-foreground">
-                        {doc.source === 'archive_meta' ? t('jobs.tagsMeta') : t('jobs.tagsModel')}:
+                        {doc.source === 'archive_meta'
+                          ? t('jobs.tagsMeta')
+                          : doc.source === 'external_api'
+                            ? `tags ${doc.model ?? ''}`
+                            : t('jobs.tagsModel')}
+                        :
                       </span>
                       {doc.tags.slice(0, 12).map((tg) => (
                         <Badge

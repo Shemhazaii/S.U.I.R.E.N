@@ -2290,6 +2290,191 @@ pub async fn get_tags(
     Ok(ok_json(json!({ "jobId": job_id, "tags": job.tags })))
 }
 
+/// Optional external tag lookup: the user pastes the source gallery/post URL.
+/// Recognized shapes: nhentai gallery (unofficial API), MangaDex manga,
+/// danbooru/e621 post. Anything else is GET as-is and tags are sniffed
+/// generically (.tags[] or .tag_string*), so any JSON-emitting service works.
+pub async fn external_tags(
+    registry: Inject<Registry>,
+    storage: Inject<Storage>,
+    Params(job_id): Params<String>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || registry.get(&job_id).is_none() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let url = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_owned)
+        });
+    let Some(url) = url else {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "body must be {\"url\": \"https://…\"}",
+        ));
+    };
+    let doc = match fetch_external_tags(&url).await {
+        Ok(doc) => doc,
+        Err(e) => {
+            warn!("external tag lookup failed for {url}: {e}");
+            return Ok(error(StatusCode::BAD_GATEWAY, format!("Tag lookup failed: {e}")));
+        }
+    };
+    registry.update(&job_id, |j| j.tags = Some(doc.clone()));
+    sync_tags_to_library(&job_id, &storage, &doc);
+    Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
+}
+
+/// Map a user-pasted source URL to its JSON API endpoint (or keep it as-is).
+fn external_api_url(url: &str) -> String {
+    let host: String = url
+        .split_once("://")
+        .map(|(_, rest)| rest.chars().take_while(|c| *c != '/' && *c != '?').collect())
+        .unwrap_or_default();
+    if let Some(pos) = url.find("/gallery/") {
+        let id: String = url[pos + 9..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if !id.is_empty() {
+            // nhentai-style downloader URL on any (mirror) host -> same-host API
+            return format!("https://{host}/api/gallery/{id}");
+        }
+    }
+    if let Some(pos) = url.find("/manga/") {
+        let id: String = url[pos + 7..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        if !id.is_empty() {
+            return if host.ends_with("mangadex.org") {
+                format!("https://api.mangadex.org/manga/{id}?includes%5B%5D=tags")
+            } else {
+                url.to_string()
+            };
+        }
+    }
+    for site in ["danbooru.donmai.us", "e621.net", "e621.red"] {
+        if host.ends_with(site) {
+            if let Some(pos) = url.find("/posts/") {
+                let id: String = url[pos + 7..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if !id.is_empty() {
+                    return format!("https://{host}/posts/{id}.json");
+                }
+            }
+        }
+    }
+    url.to_string()
+}
+
+async fn fetch_external_tags(url: &str) -> Result<Value, String> {
+    let api = external_api_url(url);
+    let host: String = api
+        .split_once("://")
+        .map(|(_, rest)| rest.chars().take_while(|c| *c != '/').collect())
+        .unwrap_or_else(|| "external".into());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("SuirenTranslate/0.4 (local desktop app)")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .get(&api)
+        .send()
+        .await
+        .map_err(|e| format!("{api}: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("{api} answered {}", res.status()));
+    }
+    let raw = res.text().await.map_err(|e| format!("{api}: bad JSON ({e})"))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{api}: bad JSON ({e})"))?;
+    let tags = sniff_tags(&v);
+    if tags.is_empty() {
+        return Err(format!("{api}: no tags found in response"));
+    }
+    Ok(json!({
+        "source": "external_api",
+        "model": host,
+        "generatedAt": now_iso(),
+        "tags": tags.iter().map(|t| json!({ "tag": t })).collect::<Vec<_>>(),
+    }))
+}
+
+/// Pull tag names out of whichever common shape the JSON uses.
+fn sniff_tags(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim().to_lowercase();
+        if !t.is_empty() && t.len() <= 64 && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    // danbooru/e621: space-separated strings
+    for path in [
+        "/post/tag_string_general",
+        "/tag_string_general",
+        "/post/tag_string",
+        "/tag_string",
+    ] {
+        if let Some(s) = v.pointer(path).and_then(Value::as_str) {
+            s.split_whitespace().for_each(&mut push);
+        }
+    }
+    // nhentai / generic / .tags[] arrays; MangaDex /data/attributes/tags
+    let arrays = [
+        v.get("tags").and_then(Value::as_array),
+        v.pointer("/data/attributes/tags").and_then(Value::as_array),
+        v.pointer("/result").and_then(Value::as_array),
+    ];
+    for arr in arrays.into_iter().flatten() {
+        for el in arr {
+            match el {
+                Value::String(s) => push(s),
+                Value::Object(_) => {
+                    // typed sources tag more than content (nhentai artist/
+                    // language/category, MangaDex content/format) — keep only "tag"
+                    if let Some(ty) = el.get("type").and_then(Value::as_str) {
+                        if ty != "tag" {
+                            continue;
+                        }
+                    }
+                    let name = el
+                        .get("name")
+                        .or_else(|| el.get("attributes").and_then(|a| a.get("name")))
+                        .or_else(|| el.get("tag"));
+                    match name {
+                        // nhentai/danbooru: name is a plain string
+                        Some(Value::String(s)) => push(s),
+                        // MangaDex: attributes.name = {en:...} or [..]
+                        Some(Value::Object(m)) => {
+                            if let Some(s) = m.get("en").and_then(Value::as_str) {
+                                push(s);
+                            }
+                        }
+                        Some(Value::Array(a)) => {
+                            if let Some(Value::String(s)) = a.first() {
+                                push(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.truncate(100);
+    out
+}
+
 /// Run the content tagger for a job. Prefers tags the archive carries
 /// itself (extract_archive parked ComicInfo.xml / meta.json under meta/);
 /// otherwise spawns the WD tagger sidecar over sampled pages.

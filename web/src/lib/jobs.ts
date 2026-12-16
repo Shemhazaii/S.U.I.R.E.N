@@ -106,6 +106,25 @@ export async function autoTag(
   }
 }
 
+/** Fetch tags from an external source URL (nhentai/MangaDex/booru/any JSON). */
+export async function externalTags(
+  job: JobRecord,
+  url: string
+): Promise<{ ok: boolean; tags?: TagsDoc; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/translations/${job.jobId}/tags/external`), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    return { ok: true, tags: (data?.tags ?? null) as TagsDoc };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
 // Job-level actions served by translation-service: re-run everything,
 // resume only the missing/failed pages, or delete the job + its files.
 export async function jobAction(
