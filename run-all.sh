@@ -82,6 +82,7 @@ else
     TRANSLATION_STORAGE_ROOT="$STORAGE" \
     SUIREN_WS_URL="$WS_URL" \
     SUIREN_MODEL_SEARCH_DIRS="$HOME/Projects/suiren/models/translation" \
+    ENGINE_EP="${ENGINE_EP:-cpu}" \
     nohup "$BIN" > "$LOGS/service-rust.log" 2>&1 &
     start_pid $! service-rust
     for i in $(seq 1 30); do up 8083 && break; sleep 1; done
