@@ -2318,13 +2318,18 @@ pub async fn external_tags(
             "body must be {\"url\": \"https://…\"}",
         ));
     };
-    let doc = match fetch_external_tags(&url).await {
-        Ok(doc) => doc,
+    let (host, api_tags) = match fetch_external_tags(&url).await {
+        Ok(v) => v,
         Err(e) => {
             warn!("external tag lookup failed for {url}: {e}");
             return Ok(error(StatusCode::BAD_GATEWAY, format!("Tag lookup failed: {e}")));
         }
     };
+    // Merge, don't replace: generated tags that are similar adopt the
+    // source site's spelling; site tags the model missed are appended.
+    let existing = registry.get(&job_id).and_then(|j| j.tags.clone());
+    let mut doc = merge_api_tags(existing, &api_tags, &host);
+    reconcile_vocab(&mut doc, &[]).await;
     registry.update(&job_id, |j| j.tags = Some(doc.clone()));
     sync_tags_to_library(&job_id, &storage, &doc);
     Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
@@ -2375,7 +2380,7 @@ fn external_api_url(url: &str) -> String {
     url.to_string()
 }
 
-async fn fetch_external_tags(url: &str) -> Result<Value, String> {
+async fn fetch_external_tags(url: &str) -> Result<(String, Vec<String>), String> {
     let api = external_api_url(url);
     let host: String = api
         .split_once("://")
@@ -2400,12 +2405,7 @@ async fn fetch_external_tags(url: &str) -> Result<Value, String> {
     if tags.is_empty() {
         return Err(format!("{api}: no tags found in response"));
     }
-    Ok(json!({
-        "source": "external_api",
-        "model": host,
-        "generatedAt": now_iso(),
-        "tags": tags.iter().map(|t| json!({ "tag": t })).collect::<Vec<_>>(),
-    }))
+    Ok((host, tags))
 }
 
 /// Pull tag names out of whichever common shape the JSON uses.
@@ -2475,6 +2475,220 @@ fn sniff_tags(v: &Value) -> Vec<String> {
     out
 }
 
+// ---- Tag vocabulary reconciliation ---------------------------------------
+//
+// Model (WD) tags and source-site vocabularies (nhentai, MangaDex, booru,
+// the manga-library taxonomy) name the same thing differently often enough
+// that humans redo the mapping by hand. Rule: when a reference-vocabulary
+// entry is *close enough* to a generated tag, rename the generated tag to
+// the reference spelling; a library match additionally fills libraryTag.
+// Matching stays conservative on purpose: normalized exact match, or
+// Levenshtein similarity >= 0.87 (so "big breasts" vs "huge breasts" at
+// ~0.73 is NOT merged — they are genuinely different tags).
+
+fn norm_tag(t: &str) -> String {
+    let base = t
+        .to_lowercase()
+        .replace('_', " ")
+        .split_whitespace()
+        .map(|w| {
+            if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+                &w[..w.len() - 1]
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Known cross-vocabulary synonyms that string similarity can never
+    // link. Keys/values are in the singularized form above. Deliberately
+    // tiny: "huge breasts" stays distinct from "big breasts" (the library
+    // treats them as different tags).
+    const ALIASES: &[(&str, &str)] = &[
+        ("large breast", "big breast"),
+        ("fellatio", "blowjob"),
+        ("deepthroat", "blowjob"),
+        ("face sit", "facesitting"),
+    ];
+    ALIASES
+        .iter()
+        .find(|(from, _)| *from == base.as_str())
+        .map_or(base, |(_, to)| (*to).to_owned())
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn lev_ratio(a: &str, b: &str) -> f64 {
+    let m = a.chars().count().max(b.chars().count());
+    if m == 0 {
+        return 1.0;
+    }
+    1.0 - lev(a, b) as f64 / m as f64
+}
+
+fn best_match(tag_norm: &str, vocab: &[String]) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for v in vocab {
+        let vn = norm_tag(v);
+        if vn == tag_norm {
+            return Some(v.clone());
+        }
+        let r = lev_ratio(&vn, tag_norm);
+        if r >= 0.87 && best.as_ref().map_or(true, |(b, _)| r > *b) {
+            best = Some((r, v.clone()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Library tag names (GET {MANGA_LIBRARY_URL}/api/v1/tags, anonymous),
+/// cached hourly so auto-tag does not hit the network per job. Empty when
+/// the library lane is not configured or unreachable.
+async fn library_vocab() -> Vec<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<String>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(Default::default);
+    if let Some((at, v)) = lock.lock().unwrap().as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(3600) {
+            return v.clone();
+        }
+    }
+    let base = std::env::var("MANGA_LIBRARY_URL").unwrap_or_default();
+    if base.trim().is_empty() {
+        return Vec::new();
+    }
+    let api = format!("{}/api/v1/tags?limit=1000", base.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("SuirenTranslate/0.4 (local desktop app)")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("library tag vocab client: {e}");
+            return Vec::new();
+        }
+    };
+    let raw = match client.get(&api).send().await {
+        Ok(res) => {
+            if !res.status().is_success() {
+                warn!("library tag vocab: {api} answered {}", res.status());
+                return Vec::new();
+            }
+            match res.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!("library tag vocab: {api}: {e}");
+                    return Vec::new();
+                }
+            }
+        }
+        Err(e) => {
+            warn!("library tag vocab fetch failed: {e}");
+            return Vec::new();
+        }
+    };
+    let got: Vec<String> = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|o| o.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    *lock.lock().unwrap() = Some((std::time::Instant::now(), got.clone()));
+    got
+}
+
+/// Rename entries in a tags doc toward reference vocabularies. `api_vocab`
+/// (source-site tags) renames first; the library vocabulary then sets
+/// libraryTag (and normalizes spelling if nothing else matched).
+async fn reconcile_vocab(doc: &mut Value, api_vocab: &[String]) {
+    let lib = library_vocab().await;
+    let entries = match doc.get_mut("tags").and_then(Value::as_array_mut) {
+        Some(e) => e,
+        None => return,
+    };
+    for entry in entries.iter_mut() {
+        let Some(tag) = entry.get("tag").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let mut cur = tag.clone();
+        if !api_vocab.is_empty() {
+            if let Some(c) = best_match(&norm_tag(&cur), api_vocab) {
+                entry["tag"] = json!(c);
+                cur = c;
+            }
+        }
+        if !lib.is_empty() {
+            if let Some(c) = best_match(&norm_tag(&cur), &lib) {
+                if entry.get("libraryTag").and_then(Value::as_str).map(str::to_owned) != Some(c.clone()) {
+                    entry["libraryTag"] = json!(c);
+                }
+                if c != cur {
+                    entry["tag"] = json!(c);
+                }
+            }
+        }
+    }
+}
+
+/// Fold source-site tags into an existing generated-tag doc instead of
+/// replacing it: similar generated tags adopt the site's spelling, site
+/// tags the model missed are appended without scores.
+fn merge_api_tags(existing: Option<Value>, api_tags: &[String], host: &str) -> Value {
+    let mut doc = match existing {
+        Some(mut d) if d.get("tags").and_then(Value::as_array).is_some() => {
+            d["source"] = json!("model+external");
+            d
+        }
+        _ => json!({ "source": "external_api", "model": host }),
+    };
+    let entries = doc["tags"].as_array_mut().unwrap();
+    for t in api_tags {
+        let tn = norm_tag(t);
+        let mut matched = false;
+        for entry in entries.iter_mut() {
+            let Some(tag) = entry.get("tag").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let r = if norm_tag(&tag) == tn {
+                1.0
+            } else {
+                lev_ratio(&norm_tag(&tag), &tn)
+            };
+            if r >= 0.87 {
+                entry["tag"] = json!(t);
+                entry["external"] = json!(true);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            entries.push(json!({ "tag": t, "external": true }));
+        }
+    }
+    doc["model"] = json!(format!("{}+{}", doc.get("model").and_then(Value::as_str).unwrap_or("tags"), host));
+    doc["generatedAt"] = json!(now_iso());
+    doc
+}
+
 /// Run the content tagger for a job. Prefers tags the archive carries
 /// itself (extract_archive parked ComicInfo.xml / meta.json under meta/);
 /// otherwise spawns the WD tagger sidecar over sampled pages.
@@ -2504,7 +2718,7 @@ pub async fn autotag(
         return Ok(error(StatusCode::NOT_FOUND, "No taggable upload found for this job"));
     }
 
-    let doc = match tags_from_archive_meta(&storage.meta(&job_id)) {
+    let mut doc = match tags_from_archive_meta(&storage.meta(&job_id)) {
         Some(parsed) => parsed,
         None => match run_taggerd(&storage, &target).await {
             Ok(doc) => doc,
@@ -2517,6 +2731,8 @@ pub async fn autotag(
             }
         },
     };
+    // Normalize spelling toward the library taxonomy when reachable.
+    reconcile_vocab(&mut doc, &[]).await;
     registry.update(&job_id, |j| j.tags = Some(doc.clone()));
     sync_tags_to_library(&job_id, &storage, &doc);
     Ok(ok_json(json!({ "jobId": job_id, "tags": doc })))
