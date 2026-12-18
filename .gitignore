@@ -23,3 +23,6 @@ engine-rust/ort-libs/
 
 # local dev-stack env (APP_KEY)
 .dev-service.env
+
+# GPU runtime pack build artifacts (libggml-cuda.so, stage/, tar.gz)
+desktop/gpu-pack/
