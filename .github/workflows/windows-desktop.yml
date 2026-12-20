@@ -14,7 +14,7 @@ on:
         type: string
       release_tag:
         description: "Release tag to upload the installer to (empty = artifact only)"
-        default: "v0.5.3"
+        default: "v0.5.4"
         type: string
 
 permissions:
