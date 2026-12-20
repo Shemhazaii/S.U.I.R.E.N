@@ -1516,6 +1516,19 @@ pub async fn stage_page(
     // subset ("stages" = translate/finish opt-outs); the per-page stage
     // command reuses the field name with its own [detect|ocr|...] list.
     cmd["stages"] = json!(stages);
+    // Per-stage translator pick from the editor Tahap panel: overrides the
+    // job's submit-time snapshot (empty/"auto" keeps it). The web sends the
+    // composer codes; byok rides on the custom_openai backend + the job's
+    // saved BYOK config that apply_job_options already attached.
+    if let Some(tr) = form.get("translator").and_then(Value::as_str) {
+        let tr = tr.trim().to_lowercase();
+        let tr = if tr == "byok" { "custom_openai".to_string() } else { tr };
+        if !tr.is_empty()
+            && matches!(tr.as_str(), "offline" | "google" | "custom_openai" | "local_llama")
+        {
+            cmd["translator"] = json!(tr);
+        }
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_render(&job_id, &page);
         warn!("stage dispatch failed: {e}");

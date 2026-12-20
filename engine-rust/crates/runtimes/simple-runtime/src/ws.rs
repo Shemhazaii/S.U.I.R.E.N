@@ -1174,6 +1174,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     b.text = src.clone();
                 }
                 b.source_text = Some(src);
+                // Stage-panel detect creates boxes as review stubs
+                // (skip_translate=true); freshly OCR'd text IS machine
+                // translatable, so clear the flag or the translate stage's
+                // !skip_translate filter silently drops every block.
+                b.skip_translate = false;
                 done += 1;
             }
             save_blocks(&blocks)?;
@@ -1189,6 +1194,10 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 if b.source_text.is_none() {
                     b.source_text = Some(b.text.clone());
                 }
+                // Re-runs must not trip run_translator_list's empty-
+                // translations assert; the stage panel replaces the previous
+                // machine translation by design.
+                b.translations.clear();
             }
             blocks = models
                 .run_translators(blocks, &settings.translator)

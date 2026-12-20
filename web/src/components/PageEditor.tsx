@@ -272,6 +272,9 @@ export default function PageEditor({
   const [stageScope, setStageScope] = useState<'page' | 'all'>('page');
   const [stageBusy, setStageBusy] = useState(false);
   const [stageProg, setStageProg] = useState('');
+  // Tahap-panel model picks ('' = keep the job's stored pipeline config)
+  const [stageTranslator, setStageTranslator] = useState('');
+  const [stageInpaintModel, setStageInpaintModel] = useState('');
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   // region re-OCR tool: engine output lines + popup state
   const [ocrBusy, setOcrBusy] = useState(false);
@@ -1216,9 +1219,29 @@ export default function PageEditor({
     setStageBusy(true);
     setError('');
     let failed = '';
+    let stagePoll: ReturnType<typeof setInterval> | null = null;
     try {
       for (let i = 0; i < targets.length; i++) {
-        setStageProg(`${stages.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`);
+        const base = `${stages.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`;
+        setStageProg(base);
+        if (stagePoll) clearInterval(stagePoll);
+        // live stage mirror: the engine's model_download bytes + current
+        // stage land on the job view (same chain the fill toast uses)
+        stagePoll = setInterval(() => {
+          fetch(apiUrl, { cache: 'no-store' })
+            .then((r) => r.json())
+            .then((j) => {
+              const st: string = j?.currentStage || '';
+              if (st === 'model_download') {
+                const mb = (n: unknown) => Math.round((Number(n) || 0) / 1048576);
+                const frac = j.currentTotalSteps ? ` ${mb(j.currentStep)}/${mb(j.currentTotalSteps)} MB` : '';
+                setStageProg(`${base} · unduh model${frac}${j.progressDetail ? ` (${String(j.progressDetail).slice(0, 42)})` : ''}`);
+              } else if (st) {
+                setStageProg(`${base} · ${st}`);
+              }
+            })
+            .catch(() => {});
+        }, 4000);
         const isCurrent = targets[i] === page;
         // undo anchor for the CURRENT page only (a snapshot of another
         // page's state would not restore correctly from this canvas)
@@ -1226,9 +1249,12 @@ export default function PageEditor({
           ? { blocks: copyBlocks(blocks), bg: await snapshotBg() }
           : null;
         const body: Record<string, unknown> = { stages };
+        if (stageTranslator && stages.includes('translate')) body.translator = stageTranslator;
         if (stages.includes('inpaint')) {
-          // the fill panel's model/prompt carry over to the batch inpaint
-          body.inpaintModel = fillModel;
+          // explicit Tahap picker wins; empty = the job's stored inpainter.
+          // The fill panel's model must NOT hijack stage runs (a Tahap
+          // inpaint silently downloading FLUX is a support ticket).
+          if (stageInpaintModel) body.inpaintModel = stageInpaintModel;
           if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
         }
         try {
@@ -1255,6 +1281,7 @@ export default function PageEditor({
         }
       }
     } finally {
+      if (stagePoll) clearInterval(stagePoll);
       setStageBusy(false);
       setStageProg('');
       await load(true);
@@ -1688,10 +1715,12 @@ export default function PageEditor({
               fit
             </button>
           </div>
-          {/* one tidy action cluster on the right, groups divided by hairlines */}
+          {/* one tidy action cluster on the right: [edit] · [engine ops] ·
+              [download] · [save] — icon-only where the icon is unambiguous
+              (ZIP/CBZ/PNG stay text: no icon distinguishes them) */}
           <div className="ml-auto flex items-center gap-1.5 flex-wrap">
-            <Button size="sm" variant="outline" onClick={addBlock} title="tambah kotak teks baru">
-              <Plus className="size-3.5 mr-1.5" /> Teks
+            <Button size="icon-sm" variant="outline" onClick={addBlock} title="tambah kotak teks baru">
+              <Plus className="size-3.5" />
             </Button>
             <Button size="icon-sm" variant="outline" onClick={undo} disabled={undoN === 0} title="undo (Ctrl+Z)">
               <Undo2 className="size-3.5" />
@@ -1723,22 +1752,22 @@ export default function PageEditor({
               <RefreshCw className="size-3.5" />
             </Button>
             <Button
-              size="sm"
+              size="icon-sm"
               variant="secondary"
               onClick={saveEngine}
               disabled={busy}
               title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview"
             >
-              <Wand2 className="size-3.5 mr-1.5" /> Render
+              <Wand2 className="size-3.5" />
             </Button>
             <Button
-              size="sm"
+              size="icon-sm"
               variant={stagePanel ? 'default' : 'outline'}
               onClick={() => setStagePanel((v) => !v)}
               disabled={busy || retrying || stageBusy}
               title="jalankan sebagian tahap pipeline saja (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
             >
-              <ListChecks className="size-3.5 mr-1.5" /> Tahap
+              <ListChecks className="size-3.5" />
             </Button>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
             <Button
@@ -1789,8 +1818,14 @@ export default function PageEditor({
                 PNG
               </Button>
             )}
-            <Button size="sm" onClick={saveAll} disabled={busy} title="simpan SEMUA halaman yang diedit — halaman yang ditinggalkan juga tersimpan otomatis saat pindah">
-              <Save className="size-3.5 mr-1.5" /> {busy ? 'menyimpan…' : 'Simpan'}
+            <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+            <Button
+              size="icon-sm"
+              onClick={saveAll}
+              disabled={busy}
+              title={busy ? 'menyimpan…' : 'simpan SEMUA halaman yang diedit — halaman yang ditinggalkan juga tersimpan otomatis saat pindah'}
+            >
+              <Save className={`size-3.5 ${busy ? 'animate-pulse' : ''}`} />
             </Button>
           </div>
         </div>
@@ -1838,11 +1873,43 @@ export default function PageEditor({
                 semua halaman ({pageList?.length || 1})
               </label>
             </span>
+            {stageSel.translate && (
+              <label className="flex items-center gap-1.5">
+                <span className="text-muted-foreground">Model translate:</span>
+                <select
+                  value={stageTranslator}
+                  disabled={stageBusy}
+                  onChange={(e) => setStageTranslator(e.target.value)}
+                  className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
+                >
+                  <option value="">default job</option>
+                  <option value="local_llama">Hy-MT3 (in-engine)</option>
+                  <option value="custom_openai">Hy-MT3 (llama-server)</option>
+                  <option value="offline">Offline (model lama)</option>
+                </select>
+              </label>
+            )}
             {stageSel.inpaint && (
-              <span className="text-muted-foreground">
-                fill: {fillModel}
-                {fillPrompt.trim() ? ` · "${fillPrompt.trim().slice(0, 40)}"` : ' · prompt default'}
-              </span>
+              <label className="flex items-center gap-1.5">
+                <span className="text-muted-foreground">Model inpaint:</span>
+                <select
+                  value={stageInpaintModel}
+                  disabled={stageBusy}
+                  onChange={(e) => setStageInpaintModel(e.target.value)}
+                  className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
+                >
+                  <option value="">default job</option>
+                  <option value="lama">LaMa (cepat)</option>
+                  <option value="lama_large">LaMa Large</option>
+                  <option value="qwen_edit">Qwen Edit</option>
+                  <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
+                  <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
+                  <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
+                </select>
+                {fillPrompt.trim() && (
+                  <span className="text-muted-foreground">· prompt: "{fillPrompt.trim().slice(0, 40)}"</span>
+                )}
+              </label>
             )}
             <Button size="sm" onClick={runStages} disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}>
               {stageBusy ? stageProg || 'Memproses…' : 'Jalankan'}
