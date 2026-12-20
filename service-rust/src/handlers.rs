@@ -579,6 +579,140 @@ pub async fn get_single_result(
 
 // ---------------------------------------------------------------- batch submit
 
+/// Import as a DRAFT project: extract the archive and seed the editor
+/// with the untouched scans, but do NOT dispatch any pipeline run. The
+/// user drives stages (detect / OCR / translate / inpaint) per page or
+/// whole project from the editor instead of the job flow.
+#[laravel::routing::debug_handler]
+pub async fn create_project(
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Valid(form): Valid<BatchForm>,
+) -> laravel::Result<Response> {
+    let client_name = form.file.client_name().to_string();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let upload_dir = storage.uploads(&job_id);
+    let extracted = storage.extracted(&job_id);
+    let meta = storage.meta(&job_id);
+    let output = storage.translated(&job_id);
+    for dir in [&upload_dir, &extracted, &meta, &output] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let archive = upload_dir.join("input.zip");
+
+    let extract_result: Result<usize, String> = (|| {
+        std::fs::copy(form.file.path(), &archive).map_err(|e| e.to_string())?;
+        storage
+            .extract_archive(&archive, &extracted, &meta)
+            .map_err(|e| e.to_string())?;
+        let mut images: Vec<(String, u64, i64)> = Vec::new();
+        collect_images_into(&extracted, &mut images);
+        if images.is_empty() {
+            return Err("ZIP archive does not contain supported images".to_string());
+        }
+        // Seed results/<id>/originals so stage_page finds a base image
+        // and the editor can show untouched scans before any stage runs.
+        let orig_dir = storage.results(&job_id).join("originals");
+        std::fs::create_dir_all(&orig_dir).map_err(|e| e.to_string())?;
+        for (name, _, _) in &images {
+            let src = extracted.join(name);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, orig_dir.join(name));
+            }
+        }
+        Ok(images.len())
+    })();
+
+    let total = match extract_result {
+        Ok(n) => n as i64,
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(&upload_dir);
+            let _ = std::fs::remove_dir_all(&storage.results(&job_id));
+            let msg = if msg.contains("ZIP") {
+                msg
+            } else {
+                "Failed to create project".to_string()
+            };
+            return Ok(error(StatusCode::BAD_REQUEST, msg));
+        }
+    };
+
+    let created = now_iso();
+    let job = JobView {
+        job_id: job_id.clone(),
+        kind: "batch".into(),
+        tags: None,
+        original_filename: Some(
+            Path::new(&client_name)
+                .file_name()
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or(client_name),
+        ),
+        stages: None,
+        source_lang: lang(form.sourceLang, "ja"),
+        target_lang: lang(form.targetLang, "en"),
+        translator: lang(form.translator, "offline"),
+        font_family: form
+            .fontFamily
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        custom_openai: byok(form.customOpenAi),
+        proofread: truthy(form.proofread),
+        ocr: ocr_choice(form.ocr),
+        detector: detector_choice(form.detector),
+        inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
+        inpainter: form.inpainter.filter(|s| {
+            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+        }),
+        inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
+        review_below: review_gate_choice(form.reviewBelow),
+        onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
+        onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
+        sfx_style: onomatopoeia_choice(form.sfxStyle),
+        decensor: onomatopoeia_choice(form.decensor),
+        decensor_backend: decensor_backend_choice(form.decensorBackend),
+        decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
+        decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
+        decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
+        decensor_white_prompt: form.decensorWhitePrompt.filter(|s| !s.trim().is_empty()),
+        decensor_bar_group: form
+            .decensorBarGroup
+            .as_ref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| *v <= 256),
+        decensor_seg_threshold: form
+            .decensorSegThreshold
+            .as_ref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| (0.05..=0.95).contains(v)),
+        status: "DRAFT".into(),
+        created_at: created.clone(),
+        updated_at: created,
+        total_images: total,
+        completed_images: 0,
+        failed_images: 0,
+        current_image_index: 0,
+        current_image_path: None,
+        current_stage: None,
+        current_step: 0,
+        current_total_steps: 0,
+        progress_detail: None,
+        error_message: None,
+        status_url: format!("/api/v1/translations/batch/{job_id}"),
+        result_url: format!("/api/v1/translations/batch/{job_id}/result"),
+        output_path: None,
+        width: 0,
+        height: 0,
+    };
+    registry.insert(job);
+    Ok(ok_json(json!({
+        "success": true,
+        "jobId": job_id,
+        "editorUrl": format!("/jobs?id={job_id}"),
+    })))
+}
+
 pub async fn submit_batch(
     suiren: Inject<Suiren>,
     storage: Inject<Storage>,

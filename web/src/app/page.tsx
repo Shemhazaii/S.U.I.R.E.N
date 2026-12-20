@@ -85,6 +85,9 @@ export default function Dashboard() {
   // pipeline model picks + options live in the Settings dialog (Koharu-style)
   const [pipe, setPipe] = useState<Pipeline>(() => loadPipeline());
   const [busy, setBusy] = useState(false);
+  // Project (Koharu-style) import: extract only, land in the editor and
+  // drive stages per page / whole project instead of queueing a run.
+  const [projectMode, setProjectMode] = useState(false);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
   useEffect(() => {
@@ -286,7 +289,7 @@ export default function Dashboard() {
       form.append('onomatopoeiaThreshold', pipe.onomatopoeiaThreshold.trim());
     if (pipe.onomatopoeia && !pipe.onomatopoeiaStyle) form.append('sfxStyle', '0');
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
-    if (pipe.inpainter.startsWith('diffusion')) form.append('inpainter', pipe.inpainter);
+    if (pipe.inpainter.startsWith('diffusion') || pipe.inpainter === 'lama_large' || pipe.inpainter === 'lama_mpe') form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
     // "edit only" jobs: omit translate and/or the inpaint+render tail —
     // detection + OCR always run, everything else is opt-out (see Settings).
@@ -299,12 +302,19 @@ export default function Dashboard() {
       // explicit prep-only sentinel.
       form.append('stages', st.length ? st.join(',') : 'none');
     }
-    const url = isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
+    const url = projectMode && isZip
+      ? apiUrl('/translations/projects')
+      : isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
     const res = await fetch(url, { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.jobId) {
       setError(data?.error || `${t('form.err.submit')} (HTTP ${res.status})`);
       setBusy(false);
+      return;
+    }
+    if (projectMode && isZip) {
+      // Land directly in the editor; stages run on demand from there.
+      window.location.assign(data.editorUrl ?? `/jobs?id=${data.jobId}`);
       return;
     }
     // Browser build records the job in the Next.js store; the desktop build
@@ -572,13 +582,23 @@ export default function Dashboard() {
             </div>
 
             <div className="flex items-center justify-between gap-3">
-              <Button type="submit" disabled={busy || !file}>
-                {busy ? (
-                  <><Loader2 className="size-4 animate-spin" /> {t('form.sending')}</>
-                ) : (
-                  <><Send className="size-4" /> {t('form.submit')}</>
-                )}
-              </Button>
+              <div className="flex items-center gap-3">
+                <Button type="submit" disabled={busy || !file}>
+                  {busy ? (
+                    <><Loader2 className="size-4 animate-spin" /> {t('form.sending')}</>
+                  ) : (
+                    <><Send className="size-4" /> {t('form.submit')}</>
+                  )}
+                </Button>
+                <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={projectMode}
+                    onChange={(e) => setProjectMode(e.target.checked)}
+                  />
+                  {t('form.projectMode')}
+                </label>
+              </div>
               {error && <p className="text-sm text-red-500 text-right">{error}</p>}
             </div>
             </form>

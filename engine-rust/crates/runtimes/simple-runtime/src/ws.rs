@@ -1120,6 +1120,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 }
             }
             blocks = fresh;
+            // Fresh detection owns the bubble outlines: assign from the
+            // detector's bubble segmentation (RF-DETR bubble class) rather
+            // than carrying stale polygons over from a previous run.
+            crate::execute::bubbles::assign_detected_bubbles(
+                &mut blocks,
+                det.bubbles.as_ref(),
+                &det.bubble_instances,
+            );
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "detect", "blocks": blocks.len()}));
         }

@@ -1,4 +1,4 @@
-mod bubbles;
+pub(crate) mod bubbles;
 mod decensor;
 mod detector;
 mod dict;
