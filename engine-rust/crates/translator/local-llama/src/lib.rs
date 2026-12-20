@@ -337,8 +337,10 @@ fn split_pair(line: &str) -> Option<(String, String)> {
 /// `<|n|>` parsing as custom-openai).
 fn parse_numbered(content: &str, expected: usize) -> Vec<String> {
     static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Tolerant: models (notably small GGUFs) drop the angle brackets and
+    // sometimes the space: `|1|> Halo`, `< |1|Halo`, `1> Halo` all count.
     let prefix = PREFIX.get_or_init(|| {
-        regex::Regex::new(r"^\s*<\s*\|?\s*(\d+)\s*\|?\s*>?\s+").expect("valid regex")
+        regex::Regex::new(r"^\s*<?\s*\|?\s*(\d+)\s*\|?\s*?>?\s*").expect("valid regex")
     });
     let mut out = vec![String::new(); expected];
     let mut fallback = 0usize;
@@ -389,6 +391,15 @@ impl LocalLlamaTranslator {
     }
 
     fn build_messages(&self, lines: &[String], to: &Language) -> Vec<(String, String)> {
+        self.build_messages_with_samples(lines, to, true)
+    }
+
+    fn build_messages_with_samples(
+        &self,
+        lines: &[String],
+        to: &Language,
+        include_samples: bool,
+    ) -> Vec<(String, String)> {
         let to_lang = Self::lang_name(to);
         let mut system = SYSTEM_TEMPLATE.replace("{to_lang}", &to_lang);
         if let Ok(Some(p)) = INJECTED_PROMPT.read().map(|g| g.clone()) {
@@ -415,11 +426,13 @@ impl LocalLlamaTranslator {
                 ),
             ));
         }
-        if let Some((_, sample_in, sample_out)) =
-            SAMPLES.iter().find(|(name, _, _)| *name == to_lang)
-        {
-            messages.push(("user".to_owned(), sample_in.to_string()));
-            messages.push(("assistant".to_owned(), sample_out.to_string()));
+        if include_samples {
+            if let Some((_, sample_in, sample_out)) =
+                SAMPLES.iter().find(|(name, _, _)| *name == to_lang)
+            {
+                messages.push(("user".to_owned(), sample_in.to_string()));
+                messages.push(("assistant".to_owned(), sample_out.to_string()));
+            }
         }
         let numbered = lines
             .iter()
@@ -433,13 +446,60 @@ impl LocalLlamaTranslator {
         ));
         messages
     }
+}
 
-    async fn translate_batch(
+/// True when a parsed batch merely echoes the few-shot sample output
+/// instead of translating the requested lines. Small GGUFs (1.8B) do
+/// this often: the first lines come back as the sample's translations,
+/// shifting every subsequent line by the sample length.
+fn is_sample_echo(parsed: &[String], lines: &[String], to: &Language) -> bool {
+    let to_lang = LocalLlamaTranslator::lang_name(to);
+    let Some((_, sample_in, sample_out)) =
+        SAMPLES.iter().find(|(name, _, _)| *name == to_lang)
+    else {
+        return false;
+    };
+    let sample_inputs: Vec<&str> = sample_in.lines().map(|l| l.trim()).collect();
+    let sample_outputs = parse_numbered(sample_out, sample_out.lines().count());
+    if sample_inputs.is_empty() || parsed.len() < sample_outputs.len() {
+        return false;
+    }
+    // Echo = the first sample_outputs.len() parsed lines match the sample
+    // answers verbatim while the requested lines are not the samples.
+    if lines.iter().map(|l| l.trim()).collect::<Vec<_>>() == sample_inputs {
+        return false;
+    }
+    parsed[..sample_outputs.len()]
+        .iter()
+        .zip(sample_outputs.iter())
+        .all(|(got, want)| got.trim() == want.trim())
+}
+
+impl LocalLlamaTranslator {
+    /// Generate once; if the result echoes the few-shot samples, retry the
+    /// same batch without them (small models parrot the example instead of
+    /// translating the real lines).
+    async fn generate_batch(
         &self,
         lines: &[String],
         to: &Language,
+        include_samples: bool,
     ) -> anyhow::Result<Vec<String>> {
-        let messages = self.build_messages(lines, to);
+        let parsed = self.generate_once(lines, to, include_samples).await?;
+        if include_samples && is_sample_echo(&parsed, lines, to) {
+            warn!("few-shot echo detected; retrying batch without samples");
+            return self.generate_once(lines, to, false).await;
+        }
+        Ok(parsed)
+    }
+
+    async fn generate_once(
+        &self,
+        lines: &[String],
+        to: &Language,
+        include_samples: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        let messages = self.build_messages_with_samples(lines, to, include_samples);
         let max_tokens = self.max_tokens;
         let temperature = self.temperature;
         let content = tokio::task::spawn_blocking(move || {
@@ -459,6 +519,10 @@ impl LocalLlamaTranslator {
                 }
             })
             .collect())
+    }
+
+    async fn translate_batch(&self, lines: &[String], to: &Language) -> anyhow::Result<Vec<String>> {
+        self.generate_batch(lines, to, true).await
     }
 
     async fn translate_all(
@@ -608,5 +672,42 @@ mod tests {
     fn degenerate_line_flagged() {
         let (_, deg) = sanitize_degenerate(&"・".repeat(20));
         assert!(deg);
+    }
+
+    #[test]
+    fn parse_numbered_tolerates_dropped_brackets() {
+        // small GGUFs drop angle brackets / the space after the marker
+        let resp = "|1|> Halo, terima kasih.\n< |2|>Wah, keren banget!\n|3| ...nyapu ♡";
+        let lines = parse_numbered(resp, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "Halo, terima kasih.".to_string(),
+                "Wah, keren banget!".to_string(),
+                "...nyapu ♡".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn sample_echo_detected_only_when_inputs_differ() {
+        use interface_translator::Language;
+        let inputs = vec!["ただいま".to_string(), "ベッド...行きません?".to_string()];
+        let echoed = vec![
+            "Halo, terima kasih atas kerja samamu hari ini juga.".to_string(),
+            "Wah, keren banget! Ini kamu dapat dari mana?".to_string(),
+            "…nyapu ♡".to_string(),
+        ];
+        assert!(is_sample_echo(&echoed, &inputs, &Language::Indonesian));
+        // the samples themselves are not an echo
+        let sample_inputs = SAMPLES
+            .iter()
+            .find(|(name, _, _)| *name == "Indonesian")
+            .unwrap()
+            .1
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect::<Vec<_>>();
+        assert!(!is_sample_echo(&echoed, &sample_inputs, &Language::Indonesian));
     }
 }

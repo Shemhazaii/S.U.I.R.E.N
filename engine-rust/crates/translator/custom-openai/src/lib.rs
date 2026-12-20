@@ -402,8 +402,9 @@ impl CustomOpenAiTranslator {
 /// Split a completion into one translation per expected line.
 /// Honors `<|n|>` prefixes when present, otherwise takes lines in order.
 fn parse_numbered(content: &str, expected: usize) -> Vec<String> {
-    // tolerant prefix match: models sometimes emit `< |15>` or `<|15 >` variants
-    let prefix = regex::Regex::new(r"^\s*<\s*\|?\s*(\d+)\s*\|?\s*>?\s+").expect("valid regex");
+    // tolerant prefix match: models sometimes emit `< |15>` or `< |15 >`,
+    // and small models drop the angle brackets entirely (`|1|> Halo`)
+    let prefix = regex::Regex::new(r"^\s*<?\s*\|?\s*(\d+)\s*\|?\s*?>?\s*").expect("valid regex");
     let mut out = vec![String::new(); expected];
     let mut fallback = 0usize;
     for line in content.lines() {
