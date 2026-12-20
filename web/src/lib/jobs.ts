@@ -16,6 +16,8 @@ export type BatchStatus = {
   currentImagePath?: string | null;
   currentStage?: string | null;
   progressDetail?: string | null;
+  currentStep?: number | null;
+  currentTotalSteps?: number | null;
   errorMessage?: string | null;
 };
 

@@ -24,6 +24,9 @@ type Status = {
   completedImages: number;
   failedImages: number;
   currentStage?: string | null;
+  progressDetail?: string | null;
+  currentStep?: number | null;
+  currentTotalSteps?: number | null;
   currentImagePath?: string | null;
   errorMessage?: string | null;
 };
@@ -33,6 +36,13 @@ type Page = {
   original: PageEntry | null;
   key: string;
 };
+
+function fmtBytes(n?: number | null): string {
+  if (!n || n <= 0) return '0 MB';
+  const gb = n / 1e9;
+  if (gb >= 0.1) return gb.toFixed(1).replace(/\.0$/, '') + ' GB';
+  return Math.max(1, Math.round(n / 1e6)) + ' MB';
+}
 
 export default function JobDetailClient() {
   const { t } = useI18n();
@@ -268,7 +278,14 @@ export default function JobDetailClient() {
               {status.completedImages}/{status.totalImages} {t('detail.pagesDone')}
               {status.failedImages ? ` · ${status.failedImages} ${t('detail.failed')}` : ''}
             </span>
-            {running && status.currentStage ? <span className="truncate">{status.currentStage}</span> : null}
+            {running && status.currentStage === 'model_download' ? (
+              <span className="truncate">
+                {t('jobs.downloadingModel')}{status.progressDetail ? ` · ${status.progressDetail}` : ''}
+                {' · '}{fmtBytes(status.currentStep)}/{fmtBytes(status.currentTotalSteps)}
+              </span>
+            ) : running && status.currentStage ? (
+              <span className="truncate">{status.currentStage}</span>
+            ) : null}
             {status.currentImagePath && running ? <span className="truncate">{status.currentImagePath}</span> : null}
             {status.errorMessage && <span className="text-red-500 truncate">{status.errorMessage}</span>}
           </div>

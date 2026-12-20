@@ -623,6 +623,13 @@ export default function Dashboard() {
                 ? Math.round(((st.completedImages + st.failedImages) / st.totalImages) * 100)
                 : 0;
             const isFinished = st ? isDone(st.status) : false;
+            // Lazy weight downloads surface as stage 'model_download' with
+            // currentStep/total as BYTES (see service suiren.rs); show a
+            // byte bar + filename instead of a frozen 0% page counter.
+            const downloading = !isFinished && st?.currentStage === 'model_download';
+            const dlPct = downloading && st?.currentTotalSteps
+              ? Math.min(99, Math.max(1, Math.round(((st.currentStep ?? 0) / st.currentTotalSteps) * 100)))
+              : 0;
             return (
               <div key={j.jobId} className="rounded-md p-3 grid gap-2 border border-transparent hover:bg-accent/40 transition-colors">
                 <div className="flex items-center justify-between gap-2">
@@ -705,14 +712,21 @@ export default function Dashboard() {
                     <StatusBadge status={st?.status || 'QUEUED'} />
                   </div>
                 </div>
-                {!isFinished && <Progress value={donePct} />}
+                {!isFinished && <Progress value={downloading ? dlPct : donePct} />}
+                {downloading && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('jobs.downloadingModel') ?? 'Unduh bobot model'}
+                    {st?.progressDetail ? ` · ${st.progressDetail}` : ''}
+                    {' · '}{fmtBytes(st?.currentStep)}/{fmtBytes(st?.currentTotalSteps)} ({dlPct}%)
+                  </p>
+                )}
                 <p className="text-xs text-muted-foreground">
                   {st
                     ? (typeof st.completedImages === 'number' && typeof st.totalImages === 'number'
                         ? `${st.completedImages}/${st.totalImages} ${t('jobs.pages')}` +
                           (st.failedImages ? ` (${st.failedImages} ${t('jobs.failed')})` : '')
                         : (st.status || t('jobs.waiting'))) +
-                      (st.currentStage ? ` · ${st.currentStage}` : '')
+                      (st.currentStage && st.currentStage !== 'model_download' ? ` · ${st.currentStage}` : '')
                     : t('jobs.waiting')}
                   {' · '}
                   {fmtAge(j.createdAt, lang === 'id' ? 'id-ID' : 'en-US')}
@@ -807,6 +821,13 @@ export default function Dashboard() {
       </footer>
     </div>
   );
+}
+
+function fmtBytes(n?: number | null): string {
+  if (!n || n <= 0) return '0 MB';
+  const gb = n / 1e9;
+  if (gb >= 0.1) return gb.toFixed(1).replace(/\.0$/, '') + ' GB';
+  return Math.max(1, Math.round(n / 1e6)) + ' MB';
 }
 
 function StatusBadge({ status }: { status: string }) {
