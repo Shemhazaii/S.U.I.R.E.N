@@ -171,9 +171,13 @@ export default function JobDetailClient() {
   // original — live inside it).
   useEffect(() => {
     if (editing || running) return;
-    const first = pages.find((p) => p.result);
+    // DRAFT projects have no translated results yet: open on the first
+    // untouched scan so the user can drive stages from the editor.
+    const first = status?.status === 'DRAFT'
+      ? pages.find((p) => p.original)
+      : pages.find((p) => p.result);
     if (first) setEditing(first);
-  }, [pages, editing, running]);
+  }, [pages, editing, running, status?.status]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -193,16 +197,16 @@ export default function JobDetailClient() {
   // the editor is a full page now, not an overlay: as soon as the job has a
   // result this route renders the editor directly (no job-detail wrapper
   // behind it, no popup transition)
-  if (editing?.result) {
+  if (editing?.result || (status?.status === 'DRAFT' && editing?.original)) {
     return (
       <PageEditor
         jobId={id}
         page={editing.key}
-        resultPath={editing.result.name}
+        resultPath={editing.result?.name ?? `originals/${editing.original!.name}`}
         initialFont={status?.fontFamily ?? undefined}
         pageList={pages
-          .filter((p) => p.result)
-          .map((p) => ({ key: p.key, name: p.result!.name }))}
+          .filter((p) => p.result || (status?.status === 'DRAFT' && p.original))
+          .map((p) => ({ key: p.key, name: p.result?.name ?? `originals/${p.original!.name}` }))}
         onSwitch={(item) => {
           const pg = pages.find((p) => p.key === item.key);
           if (pg) setEditing(pg);
