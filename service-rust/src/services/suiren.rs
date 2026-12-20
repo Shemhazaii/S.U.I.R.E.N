@@ -163,6 +163,21 @@ impl Suiren {
             "manga_folder_image_started" => {
                 self.registry.update_if_active(job_id, |job| {
                     job.status = "TRANSLATING".into();
+                    // Surface the stage immediately: the first page's
+                    // detector load (weight download + TRT engine build on
+                    // first use) can take minutes, and without this the job
+                    // sits at SUBMITTED with no stage until it finishes.
+                    let idx = msg
+                        .get("image_index")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let total = msg
+                        .get("total_images")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if total > 0 {
+                        job.current_stage = Some(format!("preprocess {}/{}", idx + 1, total));
+                    }
                     job.current_image_path = msg
                         .get("image_path")
                         .and_then(|v| v.as_str())
