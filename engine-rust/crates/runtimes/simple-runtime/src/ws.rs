@@ -1463,7 +1463,11 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "furigana": false, "method": "FitText"
         },
         "inpainter": {
-            "inpainter": if is_diff { "QwenEdit" } else { "LamaAot" },
+            "inpainter": match inpainter {
+                "lama_large" => json!("LamaLarge"),
+                "lama_mpe" => json!("LamaMpe"),
+                _ => if is_diff { json!("QwenEdit") } else { json!("LamaAot") },
+            },
             "variant": if uncensored { json!("uncensored") } else { serde_json::Value::Null },
             "inpainting_size": 1024,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",

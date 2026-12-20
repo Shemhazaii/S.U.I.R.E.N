@@ -244,6 +244,7 @@ export function SettingsDialog({
                 value={pipe.inpainter}
                 options={[
                   { value: 'lama', label: t('form.inpainter.lama') },
+                  { value: 'lama_large', label: t('form.inpainter.lamaLarge') },
                   { value: 'diffusion', label: t('form.inpainter.diffusion') },
                   { value: 'diffusion_uncensored', label: t('form.inpainter.diffusionUncensored') },
                 ]}

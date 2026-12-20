@@ -417,7 +417,9 @@ pub async fn submit_single(
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
-        inpainter: form.inpainter.filter(|s| s.starts_with("diffusion")),
+        inpainter: form.inpainter.filter(|s| {
+            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+        }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
@@ -627,7 +629,9 @@ pub async fn submit_batch(
         ocr: ocr_choice(form.ocr),
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
-        inpainter: form.inpainter.filter(|s| s.starts_with("diffusion")),
+        inpainter: form.inpainter.filter(|s| {
+            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+        }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
         onomatopoeia: onomatopoeia_choice(form.onomatopoeia),

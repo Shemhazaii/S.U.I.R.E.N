@@ -105,6 +105,14 @@ fn baked_catalog() -> Vec<ModelDef> {
             Some("c5965aca4e5ffa8269051dca1fc30e379d2bded46e0a55366e299ade47086cfc"),
         ),
         (
+            "engine-lama-large",
+            "Engine · penghapus teks (LaMa Large)",
+            "inpainter/lama_large/model.onnx",
+            "https://github.com/frederik-uni/manga-image-translator-rust/releases/download/lama_large_512px/model.onnx",
+            207_482_655_u64,
+            None,
+        ),
+        (
             "engine-fontstyle-onnx",
             "Engine · gaya lettering SFX (classifier)",
             "font-style/yuzumarker-font-detection.onnx",
