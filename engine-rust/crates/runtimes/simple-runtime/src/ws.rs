@@ -1219,6 +1219,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         }
 
         if has("inpaint") {
+            // VRAM truce on 8 GB cards: stage runs don't chain the
+            // full-pipeline unloads, so a detect/OCR earlier in the session
+            // keeps the TRT context (~2.7 GB) + OCR arena pinned and LaMa
+            // Large / diffusion then OOMs in ConvTranspose. Release them
+            // first — mirrors execute_translate's detector/OCR unload
+            // (execute/mod.rs); warm caches make the next reload cheap.
+            models.get_detector(settings.detector.detector).unload().await;
+            models.get_ocr(settings.ocr.ocr).unload().await;
             let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
             let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
             let (w, h) = (bg_img.width(), bg_img.height());
