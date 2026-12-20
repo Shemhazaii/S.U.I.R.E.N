@@ -164,7 +164,8 @@ export default function JobDetailClient() {
     return () => clearInterval(timer);
   }, [load]);
 
-  const running = status && !['COMPLETED', 'FAILED'].includes(status.status);
+  // DRAFT projects are idle by design (stages run on demand), not running.
+  const running = status && !['COMPLETED', 'FAILED', 'DRAFT'].includes(status.status);
 
   // batch flow has no page grid anymore: when the job is done, this route
   // renders the editor directly (all per-page actions — edit, retry, compare
