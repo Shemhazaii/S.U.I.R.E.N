@@ -61,7 +61,9 @@ impl ModelDb {
                     let _ = std::fs::remove_file(&file_path);
                     download_and_extract(url, &file_path, folder)?;
                     if failure(Some(&base_path), &file_path, hash) {
-                        panic!()
+                        return Err(anyhow::anyhow!(
+                            "model hash mismatch after 3 download attempts: {url}"
+                        ));
                     }
                 }
             }

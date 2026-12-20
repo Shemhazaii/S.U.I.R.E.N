@@ -105,6 +105,17 @@ const ENGINE_MODEL_FILES: [&str; 5] = [
 const GPU_RUNTIME_URL: &str =
     "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/gpu-runtime-v1/suiren-gpu-runtime-linux-x86_64.tar.gz";
 
+/// Slim TensorRT 10.16.1 provider libs (libnvinfer + builder resources)
+/// the AppImage does NOT ship (~1.9 GB). Without them the RF-DETR detector
+/// has no GPU session builder (CUDA EP OOMs on this graph) and silently
+/// falls back to CPU @1152 — whose ONNX export is not published, so the
+/// detector fails outright. The GPU-runtime install pulls this pack into
+/// <app_data>/trt-libs, which the engine spawn puts on LD_LIBRARY_PATH.
+/// Linux-only, x86_64 only (builder resources are per-SM; aarch64/Win
+/// builds keep their existing fallbacks).
+const TRT_RUNTIME_URL: &str =
+    "https://github.com/Shemhazaii/S.U.I.R.E.N/releases/download/trt-libs-v1/suiren-trt-libs-linux-x86_64.tar.gz";
+
 fn runtime_libs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime-libs")
 }
@@ -272,8 +283,10 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     };
     let ort_dylib = assemble_ort_runtime(&data_dir, &ort_dir);
     // Optional TensorRT provider libs (RF-DETR @1920 fp16 detector path).
-    // Not bundled — ~3 GB; drop the extracted tensorrt_libs/ dir into
-    // <app_data>/trt-libs to enable, anything less falls back to CPU @1152.
+    // Installed automatically with the GPU runtime pack into
+    // <app_data>/trt-libs (see TRT_RUNTIME_URL); a hand-seeded dir works too.
+    // Without it the detector has no GPU session builder and the CPU @1152
+    // path is unusable (its ONNX export is not published).
     let ld_path = {
         let trt = data_dir.join("trt-libs");
         if trt.is_dir() {
@@ -574,7 +587,83 @@ fn gpu_runtime_worker(app: &AppHandle) -> Result<(), String> {
     if !rt.join("libonnxruntime_providers_cuda.so").is_file() {
         return Err("pack extracted but CUDA provider is missing".into());
     }
+    // TensorRT pack for the RF-DETR @1920 detector (see TRT_RUNTIME_URL).
+    // Soft-fail: CUDA OCR/llama already work without it, so a TRT download
+    // error must not undo the CUDA install — just surface it in the log.
+    if let Err(e) = trt_runtime_worker(app) {
+        eprintln!("suiren: trt runtime install failed (CUDA still installed): {e}");
+    }
     Ok(())
+}
+
+/// Download + extract the slim TensorRT libs pack into <app_data>/trt-libs.
+/// Mirrors gpu_runtime_worker (resumable .part, flat extract, 0o755).
+/// Linux x86_64 only; other targets skip silently.
+#[cfg(target_os = "linux")]
+fn trt_runtime_worker(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::io::{Read, Seek, Write};
+        let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let dest = data_dir.join("trt-libs");
+        if dest.join("libnvinfer.so.10").is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        let part = data_dir.join("trt-libs.tar.gz.part");
+        let offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut req = ureq::get(TRT_RUNTIME_URL);
+        if offset > 0 {
+            req = req.set("Range", &format!("bytes={offset}-"));
+        }
+        let resp = req.call().map_err(|e| format!("fetch: {e}"))?;
+        let restart = offset > 0 && resp.status() != 206;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(restart)
+            .open(&part)
+            .map_err(|e| e.to_string())?;
+        if !restart && offset > 0 {
+            file.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        }
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
+        }
+        drop(file);
+        let gz = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz));
+        for ent in ar.entries().map_err(|e| e.to_string())? {
+            let mut ent = ent.map_err(|e| e.to_string())?;
+            let ent_path = ent.path().map_err(|e| e.to_string())?;
+            let name = match ent_path.file_name() {
+                Some(n) => std::path::PathBuf::from(n.to_os_string()),
+                None => continue,
+            };
+            if name.as_os_str().is_empty() {
+                continue;
+            }
+            ent.unpack(&dest.join(&name)).map_err(|e| format!("unpack {name:?}: {e}"))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dest.join(&name), std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_file(&part);
+        if !dest.join("libnvinfer.so.10").is_file() {
+            return Err("pack extracted but libnvinfer.so.10 is missing".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

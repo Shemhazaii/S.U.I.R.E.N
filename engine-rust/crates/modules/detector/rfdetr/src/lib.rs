@@ -153,7 +153,7 @@ impl Model for RfDetrDetector {
             // before bundling. The engine only downloads on a cache miss.
             "model" => ModelSource {
                 url: "https://huggingface.co/mayocream/koharu-layout-highres/resolve/main/model.safetensors",
-                hash: "e1444c52a759692dd64d015389c1763d3409ca85ebed8189ca025f4b25e1606b",
+                hash: "03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255",
             },
             // 1920px ONNX export of the same weights (see
             // ~/Projects/koharu-layout/onnx), published as a release asset.
