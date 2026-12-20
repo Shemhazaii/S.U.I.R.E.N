@@ -19,7 +19,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/lib/i18n';
-import { isDesktop } from '@/lib/api';
+import { apiUrl, isDesktop } from '@/lib/api';
 import type { ModelInfo } from '@/lib/models';
 import { useSystemStats } from '@/lib/models';
 import { getEngineGpu, getLlamaModel, setEngineGpu, setLlamaModel } from '@/lib/native';
@@ -49,6 +49,16 @@ export function SettingsDialog({
   const [engineGpu, setEngineGpuState] = useState(false);
   const [font, setFont] = useState('none');
   const [busy, setBusy] = useState(false);
+  const [prefetchState, setPrefetchState] = useState<'idle' | 'started' | 'error'>('idle');
+  const prefetchDiffusion = async () => {
+    setPrefetchState('started');
+    try {
+      const res = await fetch(apiUrl('/models/prefetch-diffusion'), { method: 'POST' });
+      if (!res.ok) setPrefetchState('error');
+    } catch {
+      setPrefetchState('error');
+    }
+  };
   const [gguf, setGguf] = useState('');
   const [byok, setByok] = useState<Byok>(EMPTY_BYOK);
   const [theme, setTheme] = useState<Theme>('night');
@@ -261,6 +271,20 @@ export function SettingsDialog({
                     className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
                   />
                   <p className="text-[11px] text-muted-foreground">{t('settings.inpaintPromptHint')}</p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="self-start"
+                    disabled={prefetchState === 'started'}
+                    onClick={() => void prefetchDiffusion()}
+                  >
+                    {prefetchState === 'started'
+                      ? t('form.inpainter.prefetchRunning')
+                      : prefetchState === 'error'
+                        ? t('form.inpainter.prefetchError')
+                        : t('form.inpainter.prefetch')}
+                  </Button>
                 </div>
               )}
               <div className="grid gap-1 pt-1 border-t border-border/40">

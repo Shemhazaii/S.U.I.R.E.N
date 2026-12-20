@@ -111,6 +111,9 @@ static EVENTS: Mutex<Vec<UnboundedSender<String>>> = Mutex::new(Vec::new());
 /// downloads happen deep inside stage code with no job context of their
 /// own; the download hook reads this to tag its progress events.
 static CURRENT_JOB: Mutex<Option<String>> = Mutex::new(None);
+/// One diffusion-weight prefetch at a time (duplicate clicks are no-ops).
+static PRELOADING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn state<R>(f: impl FnOnce(&EngineState) -> R) -> R {
     let mut guard = STATE.lock();
@@ -2214,6 +2217,40 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         }
         "stage_page" => {
             let _ = job_tx.send(Job::Stage(msg.clone()));
+        }
+        "preload_inpainter" => {
+            // Background weight fetch for the diffusion inpainter so the
+            // first job does not stall on ~11 GB of first-use downloads.
+            // Never blocks the command loop or a running job.
+            let model = msg.get("model").and_then(|v| v.as_str()).unwrap_or("qwen_edit");
+            if model != "qwen_edit" {
+                emit(&json!({
+                    "type": "inpainter_prefetch", "status": "error",
+                    "error": format!("preload not supported for {model}"),
+                }));
+                return;
+            }
+            if PRELOADING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                emit(&json!({ "type": "inpainter_prefetch", "status": "already_running" }));
+                return;
+            }
+            emit(&json!({ "type": "inpainter_prefetch", "status": "started" }));
+            tokio::spawn(async {
+                let result = tokio::task::spawn_blocking(|| {
+                    qwen_edit::QwenEditInpainter::new().preload_weights()
+                })
+                .await;
+                PRELOADING.store(false, std::sync::atomic::Ordering::SeqCst);
+                match result {
+                    Ok(Ok(())) => emit(&json!({ "type": "inpainter_prefetch", "status": "done" })),
+                    Ok(Err(e)) => emit(&json!({
+                        "type": "inpainter_prefetch", "status": "error", "error": format!("{e:#}"),
+                    })),
+                    Err(e) => emit(&json!({
+                        "type": "inpainter_prefetch", "status": "error", "error": format!("prefetch task: {e}"),
+                    })),
+                }
+            });
         }
         other => {
             info!("ignoring command: {other}");

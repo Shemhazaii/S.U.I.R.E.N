@@ -30,6 +30,8 @@ pub fn routes(route: &mut Router) {
         route.get("/v1/system/stats", models::system_stats);
         route.post("/v1/models/{id}/download", models::download_model);
         route.get("/v1/models/{id}/download", models::model_download_status);
+        // background diffusion-weight prefetch (engine-side, fire-and-forget)
+        route.post("/v1/models/prefetch-diffusion", handlers::prefetch_diffusion);
 
         // single-image translation
         route

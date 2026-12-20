@@ -378,6 +378,22 @@ fn detector_choice(form_value: Option<String>) -> Option<String> {
 
 // ---------------------------------------------------------------- single
 
+/// Kick off a background diffusion-weight prefetch in the engine so the
+/// first job using the diffusion inpainter does not stall on ~11 GB of
+/// first-use downloads. Fire-and-forget: returns 202 as soon as the
+/// command is queued; the engine emits inpainter_prefetch events and the
+/// existing model_download_progress hook covers per-file progress.
+#[laravel::routing::debug_handler]
+pub async fn prefetch_diffusion(suiren: Inject<Suiren>) -> laravel::Result<Response> {
+    match suiren.send(json!({ "type": "preload_inpainter", "model": "qwen_edit" })) {
+        Ok(()) => Ok(ok_json(json!({ "success": true, "started": true }))),
+        Err(e) => Ok(error(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to dispatch prefetch: {e}"),
+        )),
+    }
+}
+
 #[laravel::routing::debug_handler]
 pub async fn submit_single(
     suiren: Inject<Suiren>,

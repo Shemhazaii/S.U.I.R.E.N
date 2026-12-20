@@ -102,6 +102,36 @@ impl QwenEditInpainter {
             uncensored: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
+
+    /// Fetch every weight (diffusion + text encoder + vision + VAE + the
+    /// sd.cpp library) through ModelDb without opening a context, so a job
+    /// submitted later does not stall on first-use downloads. Idempotent:
+    /// ModelDb::get returns immediately for files already present. Blocking —
+    /// callers must run this off the async runtime (spawn_blocking).
+    pub fn preload_weights(&self) -> anyhow::Result<()> {
+        let db = interface_model::db::ModelDb {};
+        let sources = self.models();
+        for (key, src) in &sources {
+            let file = src
+                .url
+                .rsplit('/')
+                .next()
+                .filter(|f| !f.ends_with(".tar.gz") && !f.ends_with(".zip"))
+                .unwrap_or("libstable-diffusion")
+                .to_string();
+            let file = if *key == "sd" {
+                libloading::library_filename("stable-diffusion")
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                file
+            };
+            log::info!("qwen_edit prefetch: {key} -> {file}");
+            db.get("inpainter", "qwen_edit", &file, &src.url, &src.hash)
+                .with_context(|| format!("qwen_edit prefetch failed for {key}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
