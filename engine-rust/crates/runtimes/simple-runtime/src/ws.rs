@@ -1044,10 +1044,17 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
         let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
         let orig_path = [
-            results_root.join("translated").join("originals").join(format!("{page}.png")),
-            results_root.join("originals").join(format!("{page}.png")),
+            results_root.join("translated").join("originals"),
+            results_root.join("originals"),
+            root().join("files").join("uploads").join(&job_id).join("extracted"),
         ]
         .into_iter()
+        .flat_map(|dir| {
+            let page = page.clone();
+            [".png", ".webp", ".jpg", ".jpeg", ".bmp"]
+                .into_iter()
+                .map(move |ext| dir.join(format!("{page}{ext}")))
+        })
         .find(|p| p.is_file());
         if !blocks_path.is_file() && !bg_path.is_file() && orig_path.is_none() {
             return Err(format!("no page artifacts found for page {page} (job {job_id})"));

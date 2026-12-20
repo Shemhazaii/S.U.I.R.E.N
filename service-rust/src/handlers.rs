@@ -1464,7 +1464,7 @@ pub async fn stage_page(
         Some(job) if job.kind == "batch" || job.kind == "single" => job,
         _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
     };
-    if job.status != "COMPLETED" && job.status != "FAILED" {
+    if !matches!(job.status.as_str(), "COMPLETED" | "FAILED" | "DRAFT") {
         return Ok(error(
             StatusCode::CONFLICT,
             "Cannot run stages while the job is running",
