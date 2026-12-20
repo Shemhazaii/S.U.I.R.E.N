@@ -460,6 +460,7 @@ fn is_sample_echo(parsed: &[String], lines: &[String], to: &Language) -> bool {
         return false;
     };
     let sample_inputs: Vec<&str> = sample_in.lines().map(|l| l.trim()).collect();
+    let sample_inputs_stripped = parse_numbered(sample_in, sample_in.lines().count());
     let sample_outputs = parse_numbered(sample_out, sample_out.lines().count());
     if sample_inputs.is_empty() || parsed.len() < sample_outputs.len() {
         return false;
@@ -469,10 +470,15 @@ fn is_sample_echo(parsed: &[String], lines: &[String], to: &Language) -> bool {
     if lines.iter().map(|l| l.trim()).collect::<Vec<_>>() == sample_inputs {
         return false;
     }
-    parsed[..sample_outputs.len()]
-        .iter()
-        .zip(sample_outputs.iter())
-        .all(|(got, want)| got.trim() == want.trim())
+    let prefix_matches = |want: &[String]| {
+        parsed[..want.len()]
+            .iter()
+            .zip(want.iter())
+            .all(|(got, want)| got.trim() == want.trim())
+    };
+    // Small models echo either the sample answers OR the sample inputs
+    // (Japanese lines, mistaken for the request) — both shift the batch.
+    prefix_matches(&sample_outputs) || prefix_matches(&sample_inputs_stripped)
 }
 
 impl LocalLlamaTranslator {
@@ -709,5 +715,19 @@ mod tests {
             .map(|l| l.trim().to_string())
             .collect::<Vec<_>>();
         assert!(!is_sample_echo(&echoed, &sample_inputs, &Language::Indonesian));
+    }
+
+    #[test]
+    fn sample_input_echo_detected() {
+        // page 22 failure mode: model repeats the sample INPUT (Japanese)
+        // lines instead of translating the requested ones
+        use interface_translator::Language;
+        let inputs = vec!["お...俺も...".to_string(), "秋子さんのおっぱい吸いたいです".to_string()];
+        let echoed = vec![
+            "こんにちは、今日もよろしくお願いします。".to_string(),
+            "へえ、すごいね！これ、どこで手に入れたの？".to_string(),
+            "…にゃぷ♡".to_string(),
+        ];
+        assert!(is_sample_echo(&echoed, &inputs, &Language::Indonesian));
     }
 }
