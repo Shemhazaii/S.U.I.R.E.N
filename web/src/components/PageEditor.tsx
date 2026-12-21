@@ -269,6 +269,25 @@ export default function PageEditor({
   // (engine edits its own blocks/background artifacts), per page or all pages
   const [stagePanel, setStagePanel] = useState(false);
   const [stageSel, setStageSel] = useState({ detect: false, ocr: false, translate: false, inpaint: false });
+  // Koharu-style dependency closure: a stage can never run without what it
+  // feeds on (inpaint alone used to die on "no text boxes"). Checking a
+  // stage pulls in its prerequisites; unchecking one drops everything that
+  // depended on it.
+  const STAGE_DEPS: Record<'detect' | 'ocr' | 'translate' | 'inpaint', ('detect' | 'ocr' | 'translate' | 'inpaint')[]> = {
+    detect: [],
+    ocr: ['detect'],
+    translate: ['ocr', 'detect'],
+    inpaint: ['detect'],
+  };
+  function toggleStage(k: 'detect' | 'ocr' | 'translate' | 'inpaint', on: boolean) {
+    setStageSel((s) => {
+      const n = { ...s, [k]: on };
+      if (on) for (const d of STAGE_DEPS[k]) n[d] = true;
+      else for (const x of Object.keys(STAGE_DEPS) as (typeof k)[])
+        if (n[x] && STAGE_DEPS[x].includes(k)) n[x] = false;
+      return n;
+    });
+  }
   const [stageScope, setStageScope] = useState<'page' | 'all'>('page');
   const [stageBusy, setStageBusy] = useState(false);
   const [stageProg, setStageProg] = useState('');
@@ -1835,18 +1854,18 @@ export default function PageEditor({
             <span className="text-muted-foreground">Jalankan tahap saja:</span>
             {(
               [
-                ['detect', 'Deteksi ulang teks'],
-                ['ocr', 'OCR ulang'],
-                ['translate', 'Terjemahkan ulang'],
-                ['inpaint', 'Inpaint kotak teks'],
+                ['detect', 'Deteksi ulang teks', 'deteksi kotak teks dari scan asli'],
+                ['ocr', 'OCR ulang', 'baca teks — otomatis ikut deteksi teks'],
+                ['translate', 'Terjemahkan ulang', 'otomatis ikut deteksi teks + OCR'],
+                ['inpaint', 'Inpaint kotak teks', 'hapus teks di kotak — otomatis ikut deteksi teks'],
               ] as const
-            ).map(([k, lbl]) => (
-              <label key={k} className="flex items-center gap-1.5 cursor-pointer">
+            ).map(([k, lbl, hint]) => (
+              <label key={k} className="flex items-center gap-1.5 cursor-pointer" title={hint}>
                 <input
                   type="checkbox"
                   checked={stageSel[k]}
                   disabled={stageBusy}
-                  onChange={(e) => setStageSel((s) => ({ ...s, [k]: e.target.checked }))}
+                  onChange={(e) => toggleStage(k, e.target.checked)}
                 />
                 {lbl}
               </label>
