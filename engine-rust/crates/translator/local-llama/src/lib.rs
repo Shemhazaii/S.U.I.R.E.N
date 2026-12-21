@@ -201,11 +201,20 @@ fn generate_blocking(
         tokens.len()
     );
 
-    let mut sampler = if env_or("LOCAL_LLAMA_GREEDY", false) {
-        // A/B knob: bare greedy sampling — isolates sampler CPU cost
-        // (penalties+DRY over 151k vocab) from GPU decode cost.
+    // Sampler cost dominates decode here (measured: ~21 ms/token CPU vs
+    // ~2.4 ms GPU). DRY scans the whole 151k vocab per token — LOCAL_LLAMA_SAMPLER=fast
+    // drops it (repeat-penalty + classic nucleus remain; sanitize_degenerate
+    // and the tail guard are the safety net). "full" = original chain.
+    let sampler_kind = env_or("LOCAL_LLAMA_SAMPLER", "full".to_string());
+    let mut sampler = if sampler_kind == "fast" {
         LlamaSampler::chain(
-            [LlamaSampler::temp(temperature), LlamaSampler::dist(42)],
+            [
+                LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.9, 1),
+                LlamaSampler::temp(temperature),
+                LlamaSampler::dist(42), // fixed seed: stable reruns
+            ],
             false,
         )
     } else {
