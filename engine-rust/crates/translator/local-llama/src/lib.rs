@@ -81,6 +81,12 @@ pub fn release() {
     }
 }
 
+/// Whether the GGUF already sits in-process — its GPU offload was fitted
+/// when it loaded, so callers should NOT evict other sessions "for it" again.
+pub fn is_loaded() -> bool {
+    MODEL.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 /// (source, translation) pairs from pages translated earlier in this job;
 /// reused as a terminology reference on the next page (mirrors custom-openai).
 static PAGE_CONTEXT: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());

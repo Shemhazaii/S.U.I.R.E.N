@@ -1295,6 +1295,31 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 return Ok(());
             }
             apply_custom_openai(models, cmd).await?;
+            // Stage runs must mirror execute_page: the in-process GGUF
+            // translator sizes its GPU offload from FREE VRAM, and ORT TRT
+            // sessions (detector ~2.7 GB + Hayate OCR ~1.5-2 GB) never hand
+            // their arenas back. With them resident the 7B decodes mostly
+            // on CPU (~30 s/page — measured in profiling). Evict them before
+            // the load; the next detect/ocr stage reloads transparently
+            // (TRT engine cache ~2 s). Skipped when the translator is
+            // already resident (fitted, stay warm) or SUIREN_KEEP_WARM=1.
+            let warm = std::env::var("SUIREN_KEEP_WARM")
+                .map(|v| v == "1" || v == "always")
+                .unwrap_or(false);
+            let uses_local_llama = match &settings.translator.target {
+                crate::settings::Target::Single(list) => list
+                    .as_slice()
+                    .iter()
+                    .any(|t| matches!(t.translator, crate::settings::Translator::LocalLlama)),
+                _ => false,
+            };
+            if uses_local_llama && !warm && !local_llama::is_loaded() {
+                models.get_detector(settings.detector.detector).unload().await;
+                models.get_ocr(settings.ocr.ocr).unload().await;
+                if let Some(up) = settings.upscaler.upscaler {
+                    models.get_upscaler(up).unload().await;
+                }
+            }
             for b in blocks.iter_mut() {
                 if b.source_text.is_none() {
                     b.source_text = Some(b.text.clone());

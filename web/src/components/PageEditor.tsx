@@ -283,6 +283,19 @@ export default function PageEditor({
   // Tahap-panel model picks ('' = keep the job's stored pipeline config)
   const [stageTranslator, setStageTranslator] = useState('');
   const [stageInpaintModel, setStageInpaintModel] = useState('');
+  // Snapshot inpaint model stored on the project at import time — Tahap's
+  // "default job" silently uses THIS, not the Fill panel's model. Show it
+  // so a QwenEdit/FLUX snapshot can't masquerade as the fast LaMa path.
+  const [jobInpainter, setJobInpainter] = useState<string | null>(null);
+  useEffect(() => {
+    if (stagePanel && jobInpainter === null) {
+      fetch(svcUrl(`/translations/batch/${jobId}`))
+        .then((r) => r.json())
+        .then((j) => setJobInpainter(String(j?.inpainter ?? j?.inpaintModel ?? '?')))
+        .catch(() => setJobInpainter('?'));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stagePanel, jobId]);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   // region re-OCR tool: engine output lines + popup state
   const [ocrBusy, setOcrBusy] = useState(false);
@@ -1979,6 +1992,21 @@ export default function PageEditor({
                   <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
                   <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
                 </select>
+                {stageInpaintModel === '' && (
+                  <span
+                    className={
+                      /qwen|flux|diffusion/i.test(jobInpainter || '')
+                        ? 'text-[10px] font-medium text-red-600 dark:text-red-400'
+                        : 'text-[10px] text-muted-foreground'
+                    }
+                    title="Model inpaint yang tersimpan di project (snapshot saat impor), dipakai kalau pilih 'default job'. Ganti permanen: Settings → inpaint → impor ulang project, atau pilih model eksplisit di sini."
+                  >
+                    run Tahap ⇒ {jobInpainter ?? '…'}
+                    {/qwen|flux|diffusion/i.test(jobInpainter || '')
+                      ? ' — LAMBAT (±1 mnt/hal), pilih LaMa di sini!'
+                      : ''}
+                  </span>
+                )}
                 {fillPrompt.trim() && (
                   <span className="text-muted-foreground">· prompt: "{fillPrompt.trim().slice(0, 40)}"</span>
                 )}
