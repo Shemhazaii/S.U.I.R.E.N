@@ -201,17 +201,26 @@ fn generate_blocking(
         tokens.len()
     );
 
-    let mut sampler = LlamaSampler::chain(
-        [
-            LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
-            LlamaSampler::dry(&model, 1.5, 1.0, 2, 64, ["\n"]),
-            LlamaSampler::top_k(40),
-            LlamaSampler::top_p(0.9, 1),
-            LlamaSampler::temp(temperature),
-            LlamaSampler::dist(42), // fixed seed: stable reruns
-        ],
-        false,
-    );
+    let mut sampler = if env_or("LOCAL_LLAMA_GREEDY", false) {
+        // A/B knob: bare greedy sampling — isolates sampler CPU cost
+        // (penalties+DRY over 151k vocab) from GPU decode cost.
+        LlamaSampler::chain(
+            [LlamaSampler::temp(temperature), LlamaSampler::dist(42)],
+            false,
+        )
+    } else {
+        LlamaSampler::chain(
+            [
+                LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
+                LlamaSampler::dry(&model, 1.5, 1.0, 2, 64, ["\n"]),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.9, 1),
+                LlamaSampler::temp(temperature),
+                LlamaSampler::dist(42), // fixed seed: stable reruns
+            ],
+            false,
+        )
+    };
     let mut cparams = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(n_ctx))
         .with_n_batch(512);
@@ -255,6 +264,8 @@ fn generate_blocking(
     // asked for — the last requested line is finished by then.
     let mut gen_tokens = 0usize;
     let gen_t = std::time::Instant::now();
+    let mut gpu_us = 0u128;
+    let mut samp_us = 0u128;
     for _ in 0..budget {
         if vocab.is_eog(tok) {
             break;
@@ -280,16 +291,20 @@ fn generate_blocking(
             .add(tok, pos, &[0], true)
             .map_err(|e| anyhow::anyhow!("local-llama gen add: {e}"))?;
         pos += 1;
+        let t_dec = std::time::Instant::now();
         ctx.decode(&mut batch)
             .map_err(|e| anyhow::anyhow!("local-llama gen decode: {e}"))?;
+        gpu_us += t_dec.elapsed().as_micros();
+        let t_smp = std::time::Instant::now();
         tok = sampler.sample(&ctx, -1);
+        samp_us += t_smp.elapsed().as_micros();
     }
     // throughput instrumentation (head-to-head debugging vs Koharu)
     {
         let dec_ms = gen_t.elapsed().as_millis().max(1);
         let pre_ms = prefill_ms.max(1);
         info!(
-            "local-llama chunk: lines={} prefill={}ms ({} tok, {:.0} tok/s) decode={}ms ({} tok, {:.1} tok/s)",
+            "local-llama chunk: lines={} prefill={}ms ({} tok, {:.0} tok/s) decode={}ms ({} tok, {:.1} tok/s) gpu={}ms sampler={}ms",
             expect_lines,
             pre_ms,
             tokens.len(),
@@ -297,6 +312,8 @@ fn generate_blocking(
             dec_ms,
             gen_tokens,
             gen_tokens as f64 / (dec_ms as f64 / 1000.0),
+            gpu_us / 1000,
+            samp_us / 1000,
         );
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
