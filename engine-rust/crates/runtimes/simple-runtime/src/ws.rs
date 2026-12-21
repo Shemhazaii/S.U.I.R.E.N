@@ -830,7 +830,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         // the mask; LaMa takes a single page pass).
         let model = cmd["model"].as_str().unwrap_or("lama");
         let cfg = crate::settings::InpainterSettings {
-            inpainting_size: 1024,
+            inpainting_size: 2048,
             inpainter: match model {
                 "lama_large" => crate::settings::Inpainter::LamaLarge,
                 "lama_mpe" => crate::settings::Inpainter::LamaMpe,
@@ -1271,7 +1271,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 // otherwise the job's stored inpainter config is used
                 let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
                     Some(m) => crate::settings::InpainterSettings {
-                        inpainting_size: 1024,
+                        inpainting_size: 2048,
                         inpainter: match m {
                             "lama_large" => crate::settings::Inpainter::LamaLarge,
                             "lama_mpe" => crate::settings::Inpainter::LamaMpe,
@@ -1667,7 +1667,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
                 _ => if is_diff { json!("QwenEdit") } else { json!("LamaAot") },
             },
             "variant": if uncensored { json!("uncensored") } else { serde_json::Value::Null },
-            "inpainting_size": 1024,
+            "inpainting_size": 2048,
             "inpaint_color": [255, 255, 255], "mask": "RefinedMask",
             // per-window passes make no sense for the diffusion sidecar
             "windowed_inpaint": !is_diff,
