@@ -1609,6 +1609,14 @@ pub async fn stage_page(
             cmd["translator"] = json!(tr);
         }
     }
+    // SFX policy for this run: auto = romanize untranslated SFX (Koharu
+    // behavior, engine default), keep = never rewrite kana, off = passive.
+    if let Some(m) = form.get("sfxMode").and_then(Value::as_str) {
+        let m = m.trim().to_lowercase();
+        if matches!(m.as_str(), "auto" | "keep" | "off") {
+            cmd["sfx_mode"] = json!(m);
+        }
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_render(&job_id, &page);
         warn!("stage dispatch failed: {e}");
@@ -1646,6 +1654,26 @@ pub async fn stage_page(
             ))
         }
     }
+}
+
+/// Koharu-style Stop: flags the engine to cut the in-flight stage run.
+/// The current page is truncated/kept as-is; queued pages then error with
+/// "aborted by user" and the web loop stops. Re-runnable afterwards —
+/// the flag is one-shot.
+pub async fn abort_stage(
+    suiren: Inject<Suiren>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    if let Err(e) = suiren.send(json!({ "type": "abort", "job_id": job_id })) {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch abort: {e}"),
+        ));
+    }
+    Ok(ok_json(json!({ "ok": true, "jobId": job_id })))
 }
 
 /// Re-apply live Settings onto a retry: options are snapshotted at submit

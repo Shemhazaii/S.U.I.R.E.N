@@ -135,6 +135,7 @@ pub fn routes(route: &mut Router) {
             )
             .middleware(LimitBody::megabytes(4))
             .middleware(Timeout::after(route_secs(1_900)));
+        route.post("/v1/translations/batch/{jobId}/abort", handlers::abort_stage);
         route
             .post(
                 "/v1/translations/batch/{jobId}/retry/{page}",

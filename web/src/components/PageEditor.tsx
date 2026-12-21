@@ -14,7 +14,7 @@ const EXTRA_FONTS = FONTS.filter(
 );
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  ListChecks, MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, SquareDashed,
+  ListChecks, MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -297,6 +297,8 @@ export default function PageEditor({
   // LLM proofread pass (per-page second translator pass). Off by default:
   // it roughly halves batch throughput; batch runs follow Koharu behavior.
   const [stageProofread, setStageProofread] = useState(false);
+  // SFX policy per Tahap run (engine default = auto/romanize).
+  const [stageSfxMode, setStageSfxMode] = useState('auto');
   // Snapshot inpaint model stored on the project at import time — Tahap's
   // "default job" silently uses THIS, not the Fill panel's model. Show it
   // so a QwenEdit/FLUX snapshot can't masquerade as the fast LaMa path.
@@ -1364,6 +1366,7 @@ export default function PageEditor({
           const body: Record<string, unknown> = { stages: pass };
           if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
           if (pass.includes('translate')) body.proofread = stageProofread;
+          if (pass.includes('translate')) body.sfxMode = stageSfxMode;
           if (pass.includes('inpaint')) {
             // explicit Tahap picker wins; empty = the job's stored inpainter.
             // The fill panel's model must NOT hijack stage runs (a Tahap
@@ -1379,7 +1382,10 @@ export default function PageEditor({
             });
             const data = await res.json().catch(() => null);
             if (!res.ok) {
-              failed = `${targets[i]}: ${data?.error || res.status}`;
+              const msg = data?.error || res.status;
+              failed = typeof msg === 'string' && msg.includes('aborted')
+                ? 'dihentikan user'
+                : `${targets[i]}: ${msg}`;
               if (snap?.bg) URL.revokeObjectURL(snap.bg);
               break;
             }
@@ -1887,6 +1893,19 @@ export default function PageEditor({
               >
                 <ListChecks className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
               </Button>
+              {stageBusy && (
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  className="ml-1 border-red-300 text-red-600 hover:text-red-700 dark:border-red-900 dark:text-red-400"
+                  onClick={() => {
+                    void fetch(`${apiUrl}/abort`, { method: 'POST' }).catch(() => {});
+                  }}
+                  title="hentikan run tahap: halaman berjalan diputus, halaman berikutnya dilewati"
+                >
+                  <Square className="size-3.5" />
+                </Button>
+              )}
               {stagePanel && (
                 <div className="absolute right-0 top-full z-[60] mt-1.5 w-[360px] rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 text-xs space-y-2.5">
                   <div className="font-semibold text-[11px] uppercase tracking-wide text-muted-foreground">
@@ -1957,6 +1976,21 @@ export default function PageEditor({
                         onChange={(e) => setStageProofread(e.target.checked)}
                       />
                       <span>Koreksi otomatis (proofread) — ±2x lebih lambat</span>
+                    </label>
+                  )}
+                  {stageSel.translate && (
+                    <label className="flex flex-col gap-1">
+                      <span className="text-muted-foreground">Kebijakan SFX:</span>
+                      <select
+                        value={stageSfxMode}
+                        disabled={stageBusy}
+                        onChange={(e) => setStageSfxMode(e.target.value)}
+                        className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
+                      >
+                        <option value="auto">Auto — jadi romaji bila tak diterjemah</option>
+                        <option value="keep">Pertahankan teks Jepang (font stylized)</option>
+                        <option value="off">Mentah — apa adanya model</option>
+                      </select>
                     </label>
                   )}
                   {stageSel.inpaint && (

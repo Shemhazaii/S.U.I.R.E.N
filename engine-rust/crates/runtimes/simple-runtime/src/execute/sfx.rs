@@ -148,15 +148,23 @@ fn kana_to_romaji(c: char) -> Option<&'static str> {
     })
 }
 
-/// After translation surfaced: any SFX-ish block whose drawn text is
-/// still Japanese script becomes romaji (and gets the onomatopoeia
-/// flag so the renderer styles its lettering). Real translations are
-/// left alone.
-pub fn romanize_untranslated_sfx(blocks: &mut [TextBlock]) {
+/// After translation surfaced, apply the SFX policy (Koharu parity):
+/// - "auto"   (default): SFX still in Japanese script become romaji and
+///            get the onomatopoeia flag for styled lettering.
+/// - "keep"   : never rewrite; still flag SFX blocks for font styling.
+/// - "off"    : completely passive (Koharu-unlike, raw model output).
+pub fn romanize_untranslated_sfx(blocks: &mut [TextBlock], mode: &str) {
+    if mode == "off" {
+        return;
+    }
     let mut touched = 0usize;
     for b in blocks.iter_mut() {
         let src = b.source_text.clone().unwrap_or_else(|| b.text.clone());
         if !(b.onomatopoeia || looks_like_sfx(&src)) {
+            continue;
+        }
+        if mode == "keep" {
+            b.onomatopoeia = true;
             continue;
         }
         // drawn text still kana = translator echoed / no target term

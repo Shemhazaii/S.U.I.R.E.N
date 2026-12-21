@@ -308,7 +308,7 @@ impl Models {
         // Koharu behavior: SFX the translator left in Japanese script are
         // romanized (never raw kana in the output); flagged by the layout
         // class or the short-kana heuristic.
-        sfx::romanize_untranslated_sfx(&mut textblocks);
+        sfx::romanize_untranslated_sfx(&mut textblocks, "auto");
 
         // Flagged SFX blocks: read the original lettering style from the scan
         // and letter the translation in the matching bundled face.

@@ -31,7 +31,7 @@ use std::{
     num::NonZeroU32,
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
 };
@@ -70,6 +70,20 @@ static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 static MODEL: Mutex<Option<Arc<LlamaModel>>> = Mutex::new(None);
 /// Context size chosen by fit_params at load time (0 = not loaded yet).
 static FIT_N_CTX: AtomicU32 = AtomicU32::new(0);
+/// Koharu-style Stop: set by the engine when the user aborts a stage run.
+/// translate_all skips remaining chunks; generate stops mid-decode.
+static TRANSLATE_ABORT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_abort() {
+    TRANSLATE_ABORT.store(true, Ordering::Relaxed);
+}
+/// True + clears (one-shot so a later run starts clean).
+pub fn take_abort() -> bool {
+    TRANSLATE_ABORT.swap(false, Ordering::Relaxed)
+}
+pub fn aborted() -> bool {
+    TRANSLATE_ABORT.load(Ordering::Relaxed)
+}
 
 /// Unload the model (frees its VRAM). Called by the runtime at job start/end.
 pub fn release() {
@@ -207,7 +221,11 @@ fn generate_blocking(
     // clean (even livelier SFX), shift-guard hits dropped 21 -> 6.
     // "full" restores the original chain.
     let sampler_kind = env_or("LOCAL_LLAMA_SAMPLER", "fast".to_string());
-    let mut sampler = if sampler_kind == "fast" {
+    let mut sampler = if sampler_kind == "greedy" {
+        // argmax only — skips every logits transform (the ~21 ms/token CPU
+        // chain). Deterministic; pair with the degenerate-run safeguards.
+        LlamaSampler::chain([LlamaSampler::greedy()], false)
+    } else if sampler_kind == "fast" {
         LlamaSampler::chain(
             [
                 LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
@@ -283,6 +301,10 @@ fn generate_blocking(
         out.extend_from_slice(&vocab.detokenize(&[tok], false, false));
         gen_tokens += 1;
         if expect_lines > 0 && gen_tokens % 16 == 0 {
+            if aborted() {
+                warn!("local-llama: decode aborted mid-chunk by user stop");
+                break;
+            }
             let s = String::from_utf8_lossy(&out);
             let (npre, tail) = numbered_prefix_stats(&s);
             if npre > expect_lines {
@@ -651,6 +673,10 @@ impl LocalLlamaTranslator {
         let mut out = Vec::with_capacity(query.len());
         let target_name = Self::lang_name(to);
         for (base, chunk) in query.chunks(self.lines_per_request).enumerate() {
+            if aborted() {
+                warn!("translate_all aborted at chunk base={base}");
+                break;
+            }
             match self.translate_batch(chunk, to).await {
                 Ok(mut translated) => {
                     // Batch-shift guard: on repetitive SFX / short lines the

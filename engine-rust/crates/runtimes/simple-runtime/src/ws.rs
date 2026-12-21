@@ -1020,6 +1020,12 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         bad("bad job_id or page name".into());
         return;
     }
+    // User stop pending? Consume it and skip this page entirely (the web
+    // loop breaks on the first error, so one-shot is enough).
+    if local_llama::take_abort() {
+        bad("aborted by user".into());
+        return;
+    }
     let wanted: Vec<String> = cmd
         .get("stages")
         .and_then(|v| v.as_array())
@@ -1218,6 +1224,9 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         // inpaint/translate stages instead of failing, so one cover page
         // never aborts a project-wide stage run.
         if has("inpaint") {
+            if local_llama::aborted() {
+                return Err("aborted by user".into());
+            }
             let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
             let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
             let (w, h) = (bg_img.width(), bg_img.height());
@@ -1303,6 +1312,9 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         }
 
         if has("translate") {
+            if local_llama::aborted() {
+                return Err("aborted by user".into());
+            }
             if blocks.is_empty() {
                 // Nothing was detected/OCR'd — Koharu-style skip, not a
                 // run-breaking error.
@@ -1360,8 +1372,15 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 }
             }
             // Koharu behavior: SFX left in Japanese script by the translator
-            // are romanized, not kept in kana.
-            crate::execute::sfx::romanize_untranslated_sfx(&mut blocks);
+            // are romanized, not kept in kana. Per-run policy from the
+            // Tahap panel: auto|keep|off.
+            {
+                let mode = cmd
+                    .get("sfx_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto");
+                crate::execute::sfx::romanize_untranslated_sfx(&mut blocks, mode);
+            }
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
         }
@@ -2332,6 +2351,12 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         }
         "stage_page" => {
             let _ = job_tx.send(Job::Stage(msg.clone()));
+        }
+        "abort" => {
+            // Koharu-style Stop button: cuts the in-flight translator decode
+            // and makes the next stage_page dispatch a no-op error.
+            local_llama::request_abort();
+            info!("stage abort requested via ws");
         }
         "preload_inpainter" => {
             // Background weight fetch for the diffusion inpainter so the
