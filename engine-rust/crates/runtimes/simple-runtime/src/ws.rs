@@ -1285,8 +1285,20 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                             .map(str::to_string)
                             .filter(|s| !s.trim().is_empty()),
                         variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
-                        windowed_inpaint: false,
-                        tiered_cleanup: false,
+                        // LaMa-family picks get the same cascade the pipeline
+                        // runs: flat/gradient regions resolve without the
+                        // model and the model works in native-scale windows.
+                        // Only diffusion picks stay bypass-everything (the
+                        // user opted into the generative model for the whole
+                        // mask, and the sidecar costs minutes per call).
+                        windowed_inpaint: !matches!(
+                            m,
+                            "qwen_edit" | "qwen_edit_uncensored" | "flux2_klein" | "flux3_klein"
+                        ),
+                        tiered_cleanup: !matches!(
+                            m,
+                            "qwen_edit" | "qwen_edit_uncensored" | "flux2_klein" | "flux3_klein"
+                        ),
                         ..Default::default()
                     },
                     None => settings.inpainter,
