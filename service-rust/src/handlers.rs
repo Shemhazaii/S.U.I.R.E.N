@@ -1586,6 +1586,12 @@ pub async fn stage_page(
         }
     }
     apply_job_options(&mut cmd, &job);
+    // Per-request proofread override from the Tahap panel: the job snapshot
+    // above carries the submit-time value, the panel may turn the (expensive)
+    // LLM proofread pass off for a batch run without re-creating the job.
+    if let Some(v) = form.get("proofread").and_then(Value::as_bool) {
+        cmd["proofread"] = json!(v);
+    }
     // After apply_job_options: that helper carries the JOB's folder-stage
     // subset ("stages" = translate/finish opt-outs); the per-page stage
     // command reuses the field name with its own [detect|ocr|...] list.

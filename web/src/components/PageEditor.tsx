@@ -294,6 +294,9 @@ export default function PageEditor({
   // Tahap-panel model picks ('' = keep the job's stored pipeline config)
   const [stageTranslator, setStageTranslator] = useState('');
   const [stageInpaintModel, setStageInpaintModel] = useState('');
+  // LLM proofread pass (per-page second translator pass). Off by default:
+  // it roughly halves batch throughput; batch runs follow Koharu behavior.
+  const [stageProofread, setStageProofread] = useState(false);
   // Snapshot inpaint model stored on the project at import time — Tahap's
   // "default job" silently uses THIS, not the Fill panel's model. Show it
   // so a QwenEdit/FLUX snapshot can't masquerade as the fast LaMa path.
@@ -1360,6 +1363,7 @@ export default function PageEditor({
             : null;
           const body: Record<string, unknown> = { stages: pass };
           if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
+          if (pass.includes('translate')) body.proofread = stageProofread;
           if (pass.includes('inpaint')) {
             // explicit Tahap picker wins; empty = the job's stored inpainter.
             // The fill panel's model must NOT hijack stage runs (a Tahap
@@ -1942,6 +1946,17 @@ export default function PageEditor({
                         <option value="custom_openai">Hy-MT3 (llama-server)</option>
                         <option value="offline">Offline (model lama)</option>
                       </select>
+                    </label>
+                  )}
+                  {stageSel.translate && (
+                    <label className="flex items-center gap-2 text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={stageProofread}
+                        disabled={stageBusy}
+                        onChange={(e) => setStageProofread(e.target.checked)}
+                      />
+                      <span>Koreksi otomatis (proofread) — ±2x lebih lambat</span>
                     </label>
                   )}
                   {stageSel.inpaint && (
