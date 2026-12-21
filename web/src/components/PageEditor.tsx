@@ -1276,6 +1276,16 @@ export default function PageEditor({
   async function runStages() {
     const stages = STAGES.filter((s) => stageSel[s]);
     if (!stages.length || stageBusy || busy || retrying) return;
+    // Model-pass batching (Koharu-style residency): run each stage group
+    // over ALL pages before moving on, so the heavy model for a pass loads
+    // ONCE for the whole project instead of thrashing llama<->TRT per page
+    // (each swap alone costs ~15-20 s on 8 GB cards). Engine order is
+    // detect → ocr → inpaint → translate; detect+ocr share TRT sessions.
+    const passes: (typeof STAGES)[number][][] = [];
+    for (const group of [['detect', 'ocr'] as const, ['inpaint'] as const, ['translate'] as const]) {
+      const sel = group.filter((s) => stageSel[s]);
+      if (sel.length) passes.push([...sel]);
+    }
     const targets =
       stageScope === 'all' && pageList && pageList.length > 1
         ? pageList.map((p) => p.key)
@@ -1285,86 +1295,92 @@ export default function PageEditor({
     let failed = '';
     let stagePoll: ReturnType<typeof setInterval> | null = null;
     const t0 = Date.now();
-    const pagePct = (i: number) =>
-      targets.length > 1 ? { pct: Math.min(99, Math.round((i / targets.length) * 100)) } : {};
+    let stepDone = 0;
+    const totalSteps = passes.length * targets.length;
+    const stepPct = () =>
+      totalSteps > 1 ? { pct: Math.min(99, Math.round((stepDone / totalSteps) * 100)) } : {};
     try {
-      for (let i = 0; i < targets.length; i++) {
-        const base = `${stages.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`;
-        setStageProg(base);
-        setToast({
-          text: `${stages.map(stageLabel).join(' → ')}`,
-          barL: `halaman ${i + 1}/${targets.length}`,
-          ...pagePct(i),
-        });
-        if (stagePoll) clearInterval(stagePoll);
-        // live stage mirror: the engine's model_download bytes + current
-        // stage land on the job view (same chain the fill toast uses)
-        stagePoll = setInterval(() => {
-          fetch(apiUrl, { cache: 'no-store' })
-            .then((r) => r.json())
-            .then((j) => {
-              const st: string = j?.currentStage || '';
-              const el = Math.round((Date.now() - t0) / 1000);
-              if (st === 'model_download') {
-                const mb = (n: unknown) => Math.round((Number(n) || 0) / 1048576);
-                const frac = j.currentTotalSteps ? ` ${mb(j.currentStep)}/${mb(j.currentTotalSteps)} MB` : '';
-                setStageProg(`${base} · unduh model${frac}${j.progressDetail ? ` (${String(j.progressDetail).slice(0, 42)})` : ''}`);
-                setToast({
-                  text: 'Menyiapkan model…',
-                  ...liveBar(
-                    { stage: st, detail: j.progressDetail, cur: j.currentStep, tot: j.currentTotalSteps },
-                    el,
-                  ),
-                });
-              } else if (st) {
-                setStageProg(`${base} · ${st}`);
-                setToast({
-                  text: `${stages.map(stageLabel).join(' → ')}`,
-                  barL: `${stageLabel(st)} · halaman ${i + 1}/${targets.length}`,
-                  barR: `berjalan ${el}s`,
-                  ...pagePct(i),
-                });
-              }
-            })
-            .catch(() => {});
-        }, 4000);
-        const isCurrent = targets[i] === page;
-        // undo anchor for the CURRENT page only (a snapshot of another
-        // page's state would not restore correctly from this canvas)
-        const snap: HistorySnap | null = isCurrent
-          ? { blocks: copyBlocks(blocks), bg: await snapshotBg() }
-          : null;
-        const body: Record<string, unknown> = { stages };
-        if (stageTranslator && stages.includes('translate')) body.translator = stageTranslator;
-        if (stages.includes('inpaint')) {
-          // explicit Tahap picker wins; empty = the job's stored inpainter.
-          // The fill panel's model must NOT hijack stage runs (a Tahap
-          // inpaint silently downloading FLUX is a support ticket).
-          if (stageInpaintModel) body.inpaintModel = stageInpaintModel;
-          if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
-        }
-        try {
-          const res = await fetch(`${apiUrl}/stage/${encodeURIComponent(targets[i])}`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(body),
+      for (const pass of passes) {
+        for (let i = 0; i < targets.length; i++) {
+          const base = `${pass.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`;
+          setStageProg(base);
+          setToast({
+            text: `${pass.map(stageLabel).join(' → ')}`,
+            barL: `halaman ${i + 1}/${targets.length}`,
+            ...stepPct(),
           });
-          const data = await res.json().catch(() => null);
-          if (!res.ok) {
-            failed = `${targets[i]}: ${data?.error || res.status}`;
+          if (stagePoll) clearInterval(stagePoll);
+          // live stage mirror: the engine's model_download bytes + current
+          // stage land on the job view (same chain the fill toast uses)
+          stagePoll = setInterval(() => {
+            fetch(apiUrl, { cache: 'no-store' })
+              .then((r) => r.json())
+              .then((j) => {
+                const st: string = j?.currentStage || '';
+                const el = Math.round((Date.now() - t0) / 1000);
+                if (st === 'model_download') {
+                  const mb = (n: unknown) => Math.round((Number(n) || 0) / 1048576);
+                  const frac = j.currentTotalSteps ? ` ${mb(j.currentStep)}/${mb(j.currentTotalSteps)} MB` : '';
+                  setStageProg(`${base} · unduh model${frac}${j.progressDetail ? ` (${String(j.progressDetail).slice(0, 42)})` : ''}`);
+                  setToast({
+                    text: 'Menyiapkan model…',
+                    ...liveBar(
+                      { stage: st, detail: j.progressDetail, cur: j.currentStep, tot: j.currentTotalSteps },
+                      el,
+                    ),
+                  });
+                } else if (st) {
+                  setStageProg(`${base} · ${st}`);
+                  setToast({
+                    text: `${pass.map(stageLabel).join(' → ')}`,
+                    barL: `${stageLabel(st)} · halaman ${i + 1}/${targets.length}`,
+                    barR: `berjalan ${el}s`,
+                    ...stepPct(),
+                  });
+                }
+              })
+              .catch(() => {});
+          }, 4000);
+          const isCurrent = targets[i] === page;
+          // undo anchor for the CURRENT page only (a snapshot of another
+          // page's state would not restore correctly from this canvas)
+          const snap: HistorySnap | null = isCurrent
+            ? { blocks: copyBlocks(blocks), bg: await snapshotBg() }
+            : null;
+          const body: Record<string, unknown> = { stages: pass };
+          if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
+          if (pass.includes('inpaint')) {
+            // explicit Tahap picker wins; empty = the job's stored inpainter.
+            // The fill panel's model must NOT hijack stage runs (a Tahap
+            // inpaint silently downloading FLUX is a support ticket).
+            if (stageInpaintModel) body.inpaintModel = stageInpaintModel;
+            if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
+          }
+          try {
+            const res = await fetch(`${apiUrl}/stage/${encodeURIComponent(targets[i])}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+              failed = `${targets[i]}: ${data?.error || res.status}`;
+              if (snap?.bg) URL.revokeObjectURL(snap.bg);
+              break;
+            }
+          } catch {
+            failed = `${targets[i]}: jaringan terputus`;
             if (snap?.bg) URL.revokeObjectURL(snap.bg);
             break;
           }
-        } catch {
-          failed = `${targets[i]}: jaringan terputus`;
-          if (snap?.bg) URL.revokeObjectURL(snap.bg);
-          break;
+          stepDone++;
+          if (snap) pushSnap(snap);
+          if (isCurrent) {
+            await loadBases();
+            setImgV(Date.now());
+          }
         }
-        if (snap) pushSnap(snap);
-        if (isCurrent) {
-          await loadBases();
-          setImgV(Date.now());
-        }
+        if (failed) break;
       }
     } finally {
       if (stagePoll) clearInterval(stagePoll);
