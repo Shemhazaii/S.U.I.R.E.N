@@ -1359,6 +1359,9 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     }
                 }
             }
+            // Koharu behavior: SFX left in Japanese script by the translator
+            // are romanized, not kept in kana.
+            crate::execute::sfx::romanize_untranslated_sfx(&mut blocks);
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
         }
