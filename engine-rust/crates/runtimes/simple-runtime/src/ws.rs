@@ -367,8 +367,19 @@ async fn run_render_page(cmd: &Value) {
                 .map_err(|e| format!("no saved blocks: {e}"))?;
             serde_json::from_slice(&raw).map_err(|e| format!("blocks parse: {e}"))?
         };
-        let bg = image::open(&bg_path)
-            .map_err(|e| format!("open background (page never processed?): {e}"))?;
+        let bg = match image::open(&bg_path) {
+            Ok(img) => img,
+            Err(e) => {
+                // textless pages (covers, splash art) skip inpaint and never
+                // get a background — render straight on the original instead
+                let orig = ["png", "webp", "jpg"]
+                    .iter()
+                    .map(|ext| results_root.join("originals").join(format!("{page}.{ext}")))
+                    .find(|p| p.is_file())
+                    .ok_or_else(|| format!("open background (page never processed?): {e}"))?;
+                image::open(&orig).map_err(|e| format!("open original for render: {e}"))?
+            }
+        };
         let (w, h) = (bg.width(), bg.height());
         let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
         let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
