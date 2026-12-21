@@ -1551,7 +1551,7 @@ pub async fn stage_page(
         .map(|a| {
             a.iter()
                 .filter_map(|s| s.as_str().map(|x| x.trim().to_lowercase()))
-                .filter(|s| matches!(s.as_str(), "detect" | "ocr" | "translate" | "inpaint"))
+                .filter(|s| matches!(s.as_str(), "detect" | "ocr" | "translate" | "inpaint" | "render"))
                 .collect()
         })
         .unwrap_or_default();
