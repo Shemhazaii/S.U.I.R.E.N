@@ -268,6 +268,17 @@ export default function PageEditor({
   // stage-subset runner: re-run only the checked pipeline stages in place
   // (engine edits its own blocks/background artifacts), per page or all pages
   const [stagePanel, setStagePanel] = useState(false);
+  // dropdown anchored to the Tahap toolbar button; click outside closes it
+  const stageMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!stagePanel) return;
+    const h = (ev: MouseEvent) => {
+      if (stageMenuRef.current && !stageMenuRef.current.contains(ev.target as Node))
+        setStagePanel(false);
+    };
+    document.addEventListener('mousedown', h);
+    return () => document.removeEventListener('mousedown', h);
+  }, [stagePanel]);
   const [stageSel, setStageSel] = useState({ detect: false, ocr: false, translate: false, inpaint: false });
   // Koharu-style: free stage selection with NO forced chain — the engine
   // always runs in pipeline order (detect → OCR → inpaint → translate),
@@ -1862,15 +1873,130 @@ export default function PageEditor({
             >
               <Wand2 className="size-3.5" />
             </Button>
-            <Button
-              size="icon-sm"
-              variant={stagePanel ? 'default' : 'outline'}
-              onClick={() => setStagePanel((v) => !v)}
-              disabled={busy || retrying || stageBusy}
-              title="jalankan sebagian tahap pipeline saja (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
-            >
-              <ListChecks className="size-3.5" />
-            </Button>
+            <div className="relative" ref={stageMenuRef}>
+              <Button
+                size="icon-sm"
+                variant={stagePanel ? 'default' : 'outline'}
+                onClick={() => setStagePanel((v) => !v)}
+                disabled={busy || retrying || stageBusy}
+                title="jalankan sebagian tahap pipeline saja (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
+              >
+                <ListChecks className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
+              </Button>
+              {stagePanel && (
+                <div className="absolute right-0 top-full z-[60] mt-1.5 w-[360px] rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 text-xs space-y-2.5">
+                  <div className="font-semibold text-[11px] uppercase tracking-wide text-muted-foreground">
+                    Jalankan tahap saja
+                  </div>
+                  {(
+                    [
+                      ['detect', 'Deteksi teks', 'kotak teks dari scan asli'],
+                      ['ocr', 'OCR', 'baca teks dari scan asli'],
+                      ['inpaint', 'Inpaint (hapus teks)', 'auto-deteksi kalau belum ada kotak; halaman tanpa teks dilewati'],
+                      ['translate', 'Terjemahkan', 'perlu OCR; halaman tanpa teks dilewati'],
+                    ] as const
+                  ).map(([k, lbl, hint]) => (
+                    <label key={k} className="flex items-center gap-2 cursor-pointer py-0.5" title={hint}>
+                      <input
+                        type="checkbox"
+                        checked={stageSel[k]}
+                        disabled={stageBusy}
+                        onChange={(e) => toggleStage(k, e.target.checked)}
+                      />
+                      <span>{lbl}</span>
+                    </label>
+                  ))}
+                  <div className="border-t border-border pt-2 flex items-center gap-3">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="stage-scope"
+                        checked={stageScope === 'page'}
+                        disabled={stageBusy}
+                        onChange={() => setStageScope('page')}
+                      />
+                      halaman ini
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="stage-scope"
+                        checked={stageScope === 'all'}
+                        disabled={stageBusy || !pageList || pageList.length < 2}
+                        onChange={() => setStageScope('all')}
+                      />
+                      semua halaman ({pageList?.length || 1})
+                    </label>
+                  </div>
+                  {stageSel.translate && (
+                    <label className="flex flex-col gap-1">
+                      <span className="text-muted-foreground">Model translate:</span>
+                      <select
+                        value={stageTranslator}
+                        disabled={stageBusy}
+                        onChange={(e) => setStageTranslator(e.target.value)}
+                        className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
+                      >
+                        <option value="">default job</option>
+                        <option value="local_llama">Hy-MT3 (in-engine)</option>
+                        <option value="custom_openai">Hy-MT3 (llama-server)</option>
+                        <option value="offline">Offline (model lama)</option>
+                      </select>
+                    </label>
+                  )}
+                  {stageSel.inpaint && (
+                    <div className="flex flex-col gap-1">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">Model inpaint:</span>
+                        <select
+                          value={stageInpaintModel}
+                          disabled={stageBusy}
+                          onChange={(e) => setStageInpaintModel(e.target.value)}
+                          className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
+                        >
+                          <option value="">default job</option>
+                          <option value="lama">LaMa (cepat)</option>
+                          <option value="lama_large">LaMa Large</option>
+                          <option value="qwen_edit">Qwen Edit</option>
+                          <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
+                          <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
+                          <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
+                        </select>
+                      </label>
+                      {stageInpaintModel === '' && (
+                        <span
+                          className={
+                            /qwen|flux|diffusion/i.test(jobInpainter || '')
+                              ? 'text-[10px] font-medium text-red-600 dark:text-red-400'
+                              : 'text-[10px] text-muted-foreground'
+                          }
+                          title="Model inpaint yang tersimpan di project (snapshot saat impor), dipakai kalau pilih 'default job'. Ganti permanen: Settings → inpaint → impor ulang project, atau pilih model eksplisit di sini."
+                        >
+                          run Tahap ⇒ {jobInpainter ?? '…'}
+                          {/qwen|flux|diffusion/i.test(jobInpainter || '')
+                            ? ' — LAMBAT (±1 mnt/hal), pilih LaMa di sini!'
+                            : ''}
+                        </span>
+                      )}
+                      {fillPrompt.trim() && (
+                        <span className="text-muted-foreground">· prompt: "{fillPrompt.trim().slice(0, 40)}"</span>
+                      )}
+                    </div>
+                  )}
+                  <Button
+                    size="sm"
+                    className="w-full"
+                    onClick={() => {
+                      setStagePanel(false);
+                      void runStages();
+                    }}
+                    disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}
+                  >
+                    Jalankan
+                  </Button>
+                </div>
+              )}
+            </div>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
             <Button
               size="icon-sm"
@@ -1931,108 +2057,6 @@ export default function PageEditor({
             </Button>
           </div>
         </div>
-
-        {stagePanel && (
-          <div className="border-b border-border/60 bg-muted/20 px-3 py-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-            <span className="text-muted-foreground">Jalankan tahap saja:</span>
-            {(
-              [
-                ['detect', 'Deteksi teks', 'kotak teks dari scan asli'],
-                ['ocr', 'OCR', 'baca teks dari scan asli'],
-                ['inpaint', 'Inpaint (hapus teks)', 'auto-deteksi kalau belum ada kotak; halaman tanpa teks dilewati'],
-                ['translate', 'Terjemahkan', 'perlu OCR; halaman tanpa teks dilewati'],
-              ] as const
-            ).map(([k, lbl, hint]) => (
-              <label key={k} className="flex items-center gap-1.5 cursor-pointer" title={hint}>
-                <input
-                  type="checkbox"
-                  checked={stageSel[k]}
-                  disabled={stageBusy}
-                  onChange={(e) => toggleStage(k, e.target.checked)}
-                />
-                {lbl}
-              </label>
-            ))}
-            <span className="flex items-center gap-3 ml-auto">
-              <label className="flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="radio"
-                  name="stage-scope"
-                  checked={stageScope === 'page'}
-                  disabled={stageBusy}
-                  onChange={() => setStageScope('page')}
-                />
-                halaman ini
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="radio"
-                  name="stage-scope"
-                  checked={stageScope === 'all'}
-                  disabled={stageBusy || !pageList || pageList.length < 2}
-                  onChange={() => setStageScope('all')}
-                />
-                semua halaman ({pageList?.length || 1})
-              </label>
-            </span>
-            {stageSel.translate && (
-              <label className="flex items-center gap-1.5">
-                <span className="text-muted-foreground">Model translate:</span>
-                <select
-                  value={stageTranslator}
-                  disabled={stageBusy}
-                  onChange={(e) => setStageTranslator(e.target.value)}
-                  className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
-                >
-                  <option value="">default job</option>
-                  <option value="local_llama">Hy-MT3 (in-engine)</option>
-                  <option value="custom_openai">Hy-MT3 (llama-server)</option>
-                  <option value="offline">Offline (model lama)</option>
-                </select>
-              </label>
-            )}
-            {stageSel.inpaint && (
-              <label className="flex items-center gap-1.5">
-                <span className="text-muted-foreground">Model inpaint:</span>
-                <select
-                  value={stageInpaintModel}
-                  disabled={stageBusy}
-                  onChange={(e) => setStageInpaintModel(e.target.value)}
-                  className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
-                >
-                  <option value="">default job</option>
-                  <option value="lama">LaMa (cepat)</option>
-                  <option value="lama_large">LaMa Large</option>
-                  <option value="qwen_edit">Qwen Edit</option>
-                  <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
-                  <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
-                  <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
-                </select>
-                {stageInpaintModel === '' && (
-                  <span
-                    className={
-                      /qwen|flux|diffusion/i.test(jobInpainter || '')
-                        ? 'text-[10px] font-medium text-red-600 dark:text-red-400'
-                        : 'text-[10px] text-muted-foreground'
-                    }
-                    title="Model inpaint yang tersimpan di project (snapshot saat impor), dipakai kalau pilih 'default job'. Ganti permanen: Settings → inpaint → impor ulang project, atau pilih model eksplisit di sini."
-                  >
-                    run Tahap ⇒ {jobInpainter ?? '…'}
-                    {/qwen|flux|diffusion/i.test(jobInpainter || '')
-                      ? ' — LAMBAT (±1 mnt/hal), pilih LaMa di sini!'
-                      : ''}
-                  </span>
-                )}
-                {fillPrompt.trim() && (
-                  <span className="text-muted-foreground">· prompt: "{fillPrompt.trim().slice(0, 40)}"</span>
-                )}
-              </label>
-            )}
-            <Button size="sm" onClick={runStages} disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}>
-              {stageBusy ? stageProg || 'Memproses…' : 'Jalankan'}
-            </Button>
-          </div>
-        )}
 
         <div className="flex-1 min-h-0 flex">
         {/* page rail (thumbnails + active accent) */}
@@ -2100,30 +2124,30 @@ export default function PageEditor({
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {toast && (
-          <div className="fixed bottom-5 right-5 z-[70] w-[300px] rounded-xl border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-2xl px-4 py-3 pointer-events-none">
+          <div className="fixed bottom-5 right-5 z-[70] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none backdrop-blur">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Aktivitas</span>
-              {toast.pct !== undefined && <span className="text-[11px] font-medium text-neutral-300">{toast.pct}%</span>}
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Aktivitas</span>
+              {toast.pct !== undefined && <span className="text-[11px] font-medium text-foreground/80">{toast.pct}%</span>}
             </div>
             <div className="mt-1.5 flex items-center gap-2">
-              <span className="inline-block size-2.5 shrink-0 rounded-full bg-violet-400 animate-pulse" />
+              <span className="inline-block size-2.5 shrink-0 rounded-full bg-primary animate-pulse" />
               <span className="text-sm font-medium leading-snug">{toast.text}</span>
             </div>
             {toast.pct !== undefined && (
-              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-700">
-                <div className="h-full rounded bg-violet-400 transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
+              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-muted">
+                <div className="h-full rounded bg-primary transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
               </div>
             )}
             {(toast.barL || toast.barR) && (
-              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-neutral-400">
+              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span className="min-w-0 truncate">{toast.barL}</span>
                 <span className="shrink-0">{toast.barR}</span>
               </div>
             )}
-            {toast.sub && <div className="mt-1 text-xs text-neutral-400">{toast.sub}</div>}
+            {toast.sub && <div className="mt-1 text-xs text-muted-foreground">{toast.sub}</div>}
             {toast.pct === undefined && (
-              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-800">
-                <div className="h-full w-full rounded bg-violet-500/70 animate-pulse" />
+              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-muted">
+                <div className="h-full w-full rounded bg-primary/60 animate-pulse" />
               </div>
             )}
           </div>
