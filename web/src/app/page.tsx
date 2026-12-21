@@ -881,11 +881,15 @@ function StatusBadge({ status }: { status: string }) {
     : status === 'QUEUED' ? Clock
     : status === 'DRAFT' ? Pencil
     : Loader2;
+  // DRAFT is the project-flow state: worked stage-by-stage from the
+  // editor. "Draft" sounded unfinished / required a completion step —
+  // label it Project, matching how it is actually used.
+  const label = status === 'DRAFT' ? 'Project' : status;
   const spin = status !== 'COMPLETED' && status !== 'FAILED' && status !== 'QUEUED' && status !== 'DRAFT';
   return (
-    <span className={`text-xs px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${map[status] || 'bg-neutral-700 text-white'}`}>
+    <span className={`text-xs px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${map[status] || 'bg-neutral-700 text-white'}`} title={status === 'DRAFT' ? 'dikerjakan manual per tahap dari editor' : undefined}>
       <Icon className={`size-3 ${spin ? 'animate-spin' : ''}`} />
-      {status}
+      {label}
     </span>
   );
 }

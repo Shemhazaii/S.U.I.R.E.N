@@ -309,7 +309,7 @@ export default function JobDetailClient() {
       {/* bottom status bar */}
       <footer className="h-7 shrink-0 border-t bg-card/50 px-3 flex items-center gap-4 text-xs text-muted-foreground">
         <span className="tabular-nums">{pages.length} {t('detail.pages')}</span>
-        {status && <span>· {status.status}</span>}
+        {status && <span>· {status.status === 'DRAFT' ? 'Project' : status.status}</span>}
         <span className="ml-auto tabular-nums">{id.slice(0, 8)}</span>
       </footer>
     </div>

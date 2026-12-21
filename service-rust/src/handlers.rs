@@ -979,7 +979,7 @@ pub async fn get_batch_result(
             }),
         ));
     }
-    if job.status != "COMPLETED" {
+    if job.status != "COMPLETED" && job.status != "DRAFT" {
         return Ok(json_response(
             StatusCode::CONFLICT,
             json!({
@@ -1028,7 +1028,7 @@ pub async fn get_batch_result_cbz(
             }),
         ));
     }
-    if job.status != "COMPLETED" {
+    if job.status != "COMPLETED" && job.status != "DRAFT" {
         return Ok(json_response(
             StatusCode::CONFLICT,
             json!({
