@@ -1232,7 +1232,12 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             let (w, h) = (bg_img.width(), bg_img.height());
             let mut mdata = vec![0u8; (w as usize) * (h as usize)];
             if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
-                return Err("inpaint: no text boxes on this page".into());
+                // Pages without any text (covers, splash art) have nothing to
+                // erase: skip the stage instead of failing, or a project-wide
+                // stage run dies on page 1/34 ("no text boxes") and every
+                // later page is never processed.
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint", "skipped": true}));
+                return Ok(());
             }
             let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
             let rgb = bg_img.to_rgb8();
