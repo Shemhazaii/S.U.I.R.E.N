@@ -150,8 +150,13 @@ fn response_view(job: &JobView) -> Value {
 #[laravel::input]
 #[validate(anyone)]
 pub struct BatchForm {
-    #[validate(required, extensions("zip", "cbz"))]
+    #[validate(required, extensions("zip", "cbz", "jpg", "jpeg", "png", "webp", "bmp"))]
     pub file: UploadedFile,
+    /// Project import only: "1"/"true"/"on" starts the full pipeline run
+    /// immediately after import; anything else leaves the project DRAFT
+    /// (stages driven from the editor). The project flow has no separate
+    /// "job submit" any more — importing IS creating the project.
+    pub start: Option<String>,
     pub sourceLang: Option<String>,
     pub targetLang: Option<String>,
     pub translator: Option<String>,
@@ -579,56 +584,36 @@ pub async fn get_single_result(
 
 // ---------------------------------------------------------------- batch submit
 
-/// Import as a DRAFT project: extract the archive and seed the editor
-/// with the untouched scans, but do NOT dispatch any pipeline run. The
-/// user drives stages (detect / OCR / translate / inpaint) per page or
-/// whole project from the editor instead of the job flow.
+/// Project import — the single entry point of the project flow (no more
+/// separate "job submit"). Accepts an archive (ZIP/CBZ) or a single image
+/// and lands it in the project layout: extracted scans + seeded
+/// results/<id>/originals, ready for stage runs. `start` truthy dispatches
+/// the full pipeline run right away; otherwise the project stays DRAFT and
+/// the user drives stages (detect / OCR / translate / inpaint) per page or
+/// whole project from the editor.
 #[laravel::routing::debug_handler]
 pub async fn create_project(
+    suiren: Inject<Suiren>,
     storage: Inject<Storage>,
     registry: Inject<Registry>,
     Valid(form): Valid<BatchForm>,
 ) -> laravel::Result<Response> {
-    let client_name = form.file.client_name().to_string();
+    let leaf = Path::new(form.file.client_name())
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page-1.png".to_string());
+    let lower_leaf = leaf.to_lowercase();
+    let is_image = !lower_leaf.ends_with(".zip")
+        && !lower_leaf.ends_with(".cbz")
+        && Storage::is_supported_image(Path::new(&leaf));
     let job_id = uuid::Uuid::new_v4().to_string();
-    let upload_dir = storage.uploads(&job_id);
-    let extracted = storage.extracted(&job_id);
-    let meta = storage.meta(&job_id);
-    let output = storage.translated(&job_id);
-    for dir in [&upload_dir, &extracted, &meta, &output] {
-        std::fs::create_dir_all(dir)?;
-    }
-    let archive = upload_dir.join("input.zip");
 
-    let extract_result: Result<usize, String> = (|| {
-        std::fs::copy(form.file.path(), &archive).map_err(|e| e.to_string())?;
-        storage
-            .extract_archive(&archive, &extracted, &meta)
-            .map_err(|e| e.to_string())?;
-        let mut images: Vec<(String, u64, i64)> = Vec::new();
-        collect_images_into(&extracted, &mut images);
-        if images.is_empty() {
-            return Err("ZIP archive does not contain supported images".to_string());
-        }
-        // Seed results/<id>/originals so stage_page finds a base image
-        // and the editor can show untouched scans before any stage runs.
-        let orig_dir = storage.results(&job_id).join("originals");
-        std::fs::create_dir_all(&orig_dir).map_err(|e| e.to_string())?;
-        for (name, _, _) in &images {
-            let src = extracted.join(name);
-            if src.is_file() {
-                let _ = std::fs::copy(&src, orig_dir.join(name));
-            }
-        }
-        Ok(images.len())
-    })();
-
-    let total = match extract_result {
-        Ok(n) => n as i64,
+    let total = match import_project_files(&storage, &form.file, &job_id, is_image, &leaf) {
+        Ok(n) => n,
         Err(msg) => {
-            let _ = std::fs::remove_dir_all(&upload_dir);
-            let _ = std::fs::remove_dir_all(&storage.results(&job_id));
-            let msg = if msg.contains("ZIP") {
+            let _ = std::fs::remove_dir_all(storage.uploads(&job_id));
+            let _ = std::fs::remove_dir_all(storage.results(&job_id));
+            let msg = if msg.contains("ZIP") || msg.contains("archive") {
                 msg
             } else {
                 "Failed to create project".to_string()
@@ -642,13 +627,8 @@ pub async fn create_project(
         job_id: job_id.clone(),
         kind: "batch".into(),
         tags: None,
-        original_filename: Some(
-            Path::new(&client_name)
-                .file_name()
-                .map(|v| v.to_string_lossy().into_owned())
-                .unwrap_or(client_name),
-        ),
-        stages: None,
+        original_filename: Some(leaf),
+        stages: stages_choice(form.stages),
         source_lang: lang(form.sourceLang, "ja"),
         target_lang: lang(form.targetLang, "en"),
         translator: lang(form.translator, "offline"),
@@ -686,7 +666,7 @@ pub async fn create_project(
             .as_ref()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|v| (0.05..=0.95).contains(v)),
-        status: "DRAFT".into(),
+        status: if truthy(form.start.clone()) { "QUEUED" } else { "DRAFT" }.into(),
         created_at: created.clone(),
         updated_at: created,
         total_images: total,
@@ -705,10 +685,45 @@ pub async fn create_project(
         width: 0,
         height: 0,
     };
-    registry.insert(job);
+    let autostart = truthy(form.start);
+    registry.insert(job.clone());
+    if autostart {
+        // Import + run in one shot: dispatch the folder pipeline over the
+        // extracted scans, exactly what "Run" does later on a DRAFT.
+        let extracted = storage.extracted(&job_id);
+        let output = storage.translated(&job_id);
+        let dispatch = match (storage.engine_rel(&extracted), storage.engine_rel(&output)) {
+            (Some(folder_path), Some(output_folder)) => {
+                let mut cmd = json!({
+                    "type": "translate_manga_folder",
+                    "job_id": job_id,
+                    "folder_path": folder_path,
+                    "source_lang": job.source_lang,
+                    "target_lang": job.target_lang,
+                    "translator": job.translator,
+                    "output_folder": output_folder,
+                });
+                apply_job_options(&mut cmd, &job);
+                suiren.send(cmd)
+            }
+            _ => Err("Storage path is not mapped to the engine files root".to_string()),
+        };
+        match dispatch {
+            Ok(()) => {
+                registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+            }
+            Err(e) => {
+                registry.fail(&job_id, &e);
+            }
+        }
+    }
     Ok(ok_json(json!({
         "success": true,
         "jobId": job_id,
+        "status": registry
+            .get(&job_id)
+            .map(|j| j.status)
+            .unwrap_or_else(|| if autostart { "SUBMITTED".into() } else { "DRAFT".into() }),
         "editorUrl": format!("/jobs?id={job_id}"),
     })))
 }
@@ -730,6 +745,17 @@ pub async fn submit_batch(
         std::fs::create_dir_all(dir)?;
     }
     let archive = upload_dir.join("input.zip");
+
+    // Batch dispatch stays for legacy API clients (bridges, scripts) but
+    // only speaks archives: single images import as projects.
+    let lower_name = client_name.to_lowercase();
+    if !lower_name.ends_with(".zip") && !lower_name.ends_with(".cbz") {
+        let _ = std::fs::remove_dir_all(&upload_dir);
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "Batch submit needs a ZIP/CBZ archive — import single images as projects",
+        ));
+    }
 
     let submit_result: Result<(), String> = (|| {
         std::fs::copy(form.file.path(), &archive).map_err(|e| e.to_string())?;
@@ -872,6 +898,54 @@ fn collect_images_into(root: &Path, out: &mut Vec<(String, u64, i64)>) {
             }
         }
     }
+}
+
+/// Lay an imported file on disk in the PROJECT layout: uploads/ holds the
+/// original upload, extracted/ the scans the folder pipeline reads, and
+/// results/<id>/originals the untouched scans the editor shows before any
+/// stage runs (and stage_page resolves as a base image). A single image
+/// gets the same layout with exactly one page — the project flow has no
+/// separate "single job" layout for imports any more.
+fn import_project_files(
+    storage: &Storage,
+    file: &UploadedFile,
+    job_id: &str,
+    is_image: bool,
+    leaf: &str,
+) -> Result<i64, String> {
+    let upload_dir = storage.uploads(job_id);
+    let extracted = storage.extracted(job_id);
+    let meta = storage.meta(job_id);
+    let output = storage.translated(job_id);
+    for dir in [&upload_dir, &extracted, &meta, &output] {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let orig_dir = storage.results(job_id).join("originals");
+    std::fs::create_dir_all(&orig_dir).map_err(|e| e.to_string())?;
+    if is_image {
+        std::fs::copy(file.path(), upload_dir.join("input.img")).map_err(|e| e.to_string())?;
+        let dst = extracted.join(leaf);
+        std::fs::copy(file.path(), &dst).map_err(|e| e.to_string())?;
+        let _ = std::fs::copy(&dst, orig_dir.join(leaf));
+        return Ok(1);
+    }
+    let archive = upload_dir.join("input.zip");
+    std::fs::copy(file.path(), &archive).map_err(|e| e.to_string())?;
+    storage
+        .extract_archive(&archive, &extracted, &meta)
+        .map_err(|e| e.to_string())?;
+    let mut images: Vec<(String, u64, i64)> = Vec::new();
+    collect_images_into(&extracted, &mut images);
+    if images.is_empty() {
+        return Err("ZIP archive does not contain supported images".to_string());
+    }
+    for (name, _, _) in &images {
+        let src = extracted.join(name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, orig_dir.join(name));
+        }
+    }
+    Ok(images.len() as i64)
 }
 
 // ---------------------------------------------------------------- batch status/result
@@ -1893,10 +1967,14 @@ fn terminal_job_or_error(
         Some(job) if job.kind == want_kind => job,
         _ => return Err(error(StatusCode::NOT_FOUND, "Not Found")),
     };
-    if !job.is_terminal() {
+    // "Idle" = no engine run in flight. DRAFT projects are idle by design
+    // (import landed but nothing was dispatched), so delete / run (retry)
+    // / continue must all work on them — that is the whole point of the
+    // project flow.
+    if !(job.is_terminal() || job.status == "DRAFT") {
         return Err(error(
             StatusCode::CONFLICT,
-            "Cannot modify a job while it is running",
+            "Cannot modify a project while a run is in progress",
         ));
     }
     Ok(job)
