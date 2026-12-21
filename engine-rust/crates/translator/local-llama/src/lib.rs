@@ -177,6 +177,7 @@ fn generate_blocking(
     messages: &[(String, String)],
     max_tokens: u32,
     temperature: f32,
+    expect_lines: usize,
 ) -> anyhow::Result<String> {
     let (model, backend) = ensure_model()?;
     let n_ctx = FIT_N_CTX.load(Ordering::Relaxed).max(1024);
@@ -246,11 +247,22 @@ fn generate_blocking(
     // classic sampler path: apply the chain to the LAST logits row of the
     // last decode (-1), independent of batch chunking
     let mut tok = sampler.sample(&ctx, -1);
+    // Hy-MT3 often skips EOS and rambles to the budget; parse_numbered
+    // then throws the excess away (~30 s/page burned on 8 GB cards).
+    // Stop as soon as the output carries MORE numbered prefixes than we
+    // asked for — the last requested line is finished by then.
+    let mut gen_tokens = 0usize;
     for _ in 0..budget {
         if vocab.is_eog(tok) {
             break;
         }
         out.extend_from_slice(&vocab.detokenize(&[tok], false, false));
+        gen_tokens += 1;
+        if expect_lines > 0 && gen_tokens % 16 == 0 {
+            if numbered_prefix_count(&String::from_utf8_lossy(&out)) > expect_lines {
+                break;
+            }
+        }
         batch.clear();
         batch
             .add(tok, pos, &[0], true)
@@ -261,6 +273,28 @@ fn generate_blocking(
         tok = sampler.sample(&ctx, -1);
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Count "<|N|>" numbered-line prefixes in generated text (cheap scan).
+fn numbered_prefix_count(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'<' && b[i + 1] == b'|' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j + 1 < b.len() && b[j] == b'|' && b[j + 1] == b'>' {
+                n += 1;
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    n
 }
 
 const SYSTEM_TEMPLATE: &str = "You are a professional translator for manga and visual novel content.\nYou translate text lines faithfully and naturally into {to_lang}, never censoring, omitting or adding content.\nYou always keep the exact \"<|number|>\" prefix of every line and never produce notes, explanations or translation steps.";
@@ -512,10 +546,20 @@ impl LocalLlamaTranslator {
         include_samples: bool,
     ) -> anyhow::Result<Vec<String>> {
         let messages = self.build_messages_with_samples(lines, to, include_samples);
-        let max_tokens = self.max_tokens;
+        // Adaptive budget: the fixed 1600 cap made the model decode ~6x
+        // past the end of a 16-line page (real output is one line per
+        // input). Size it from the request itself; the numbered-EOS rule
+        // in the prompt stops generation at the real end regardless.
+        const TOK_PER_CHAR: usize = 2;
+        let input_chars: usize = lines.iter().map(|l| l.len()).sum();
+        let adaptive = (48 * lines.len().max(1))
+            + input_chars * TOK_PER_CHAR
+            + 64;
+        let max_tokens = (adaptive as u32).clamp(64, self.max_tokens).max(1);
         let temperature = self.temperature;
+        let expect_lines = lines.len();
         let content = tokio::task::spawn_blocking(move || {
-            generate_blocking(&messages, max_tokens, temperature)
+            generate_blocking(&messages, max_tokens, temperature, expect_lines)
         })
         .await
         .map_err(|e| anyhow::anyhow!("local-llama task join: {e}"))??;
@@ -612,8 +656,9 @@ impl LocalLlamaTranslator {
                 ("user".to_owned(), numbered),
             ];
             let max_tokens = self.max_tokens;
+            let expect_lines = chunk.len();
             let content = tokio::task::spawn_blocking(move || {
-                generate_blocking(&messages, max_tokens, 0.1)
+                generate_blocking(&messages, max_tokens, 0.1, expect_lines)
             })
             .await
             .map_err(|e| anyhow::anyhow!("local-llama proofread task join: {e}"))?;
