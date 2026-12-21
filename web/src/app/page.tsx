@@ -312,13 +312,9 @@ export default function Dashboard() {
       setBusy(false);
       return;
     }
-    if (!autoRun) {
-      // Draft project: land directly in the editor; stages run on demand.
-      window.location.assign(data.editorUrl ?? `/jobs?id=${data.jobId}`);
-      return;
-    }
     // Browser build records the project in the Next.js store; the desktop
     // build reads it back from the service registry, so nothing to write.
+    // Record BEFORE the draft redirect or the draft never lands in the list.
     if (!isDesktop) {
       await fetch('/api/jobs', {
       method: 'POST',
@@ -333,6 +329,11 @@ export default function Dashboard() {
         createdAt: Date.now(),
       }),
       });
+    }
+    if (!autoRun) {
+      // Draft project: land directly in the editor; stages run on demand.
+      window.location.assign(data.editorUrl ?? `/jobs?id=${data.jobId}`);
+      return;
     }
     setFile(null);
     if (fileInput.current) fileInput.current.value = '';
