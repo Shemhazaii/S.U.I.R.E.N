@@ -226,6 +226,7 @@ fn generate_blocking(
 
     // feed the prompt in n_batch chunks; logits only on the final token
     const N_BATCH: usize = 512;
+    let prefill_t = std::time::Instant::now();
     let mut batch = LlamaBatch::new(N_BATCH, 1);
     let mut fed = 0usize;
     while fed < tokens.len() {
@@ -240,6 +241,7 @@ fn generate_blocking(
             .map_err(|e| anyhow::anyhow!("local-llama prompt decode: {e}"))?;
         fed = end;
     }
+    let prefill_ms = prefill_t.elapsed().as_millis();
 
     let mut out: Vec<u8> = Vec::new();
     let mut pos = tokens.len() as i32;
@@ -252,6 +254,7 @@ fn generate_blocking(
     // Stop as soon as the output carries MORE numbered prefixes than we
     // asked for — the last requested line is finished by then.
     let mut gen_tokens = 0usize;
+    let gen_t = std::time::Instant::now();
     for _ in 0..budget {
         if vocab.is_eog(tok) {
             break;
@@ -259,7 +262,16 @@ fn generate_blocking(
         out.extend_from_slice(&vocab.detokenize(&[tok], false, false));
         gen_tokens += 1;
         if expect_lines > 0 && gen_tokens % 16 == 0 {
-            if numbered_prefix_count(&String::from_utf8_lossy(&out)) > expect_lines {
+            let s = String::from_utf8_lossy(&out);
+            let (npre, tail) = numbered_prefix_stats(&s);
+            if npre > expect_lines {
+                break;
+            }
+            // (c) tail runaway: every requested line already has its
+            // prefix, and the LAST line keeps growing way past plausible
+            // length -> degenerate ramble, stop mid-stream.
+            if npre >= expect_lines && tail > 240 {
+                warn!("local-llama: tail runaway stop ({tail} bytes past last prefix)");
                 break;
             }
         }
@@ -272,13 +284,30 @@ fn generate_blocking(
             .map_err(|e| anyhow::anyhow!("local-llama gen decode: {e}"))?;
         tok = sampler.sample(&ctx, -1);
     }
+    // throughput instrumentation (head-to-head debugging vs Koharu)
+    {
+        let dec_ms = gen_t.elapsed().as_millis().max(1);
+        let pre_ms = prefill_ms.max(1);
+        info!(
+            "local-llama chunk: lines={} prefill={}ms ({} tok, {:.0} tok/s) decode={}ms ({} tok, {:.1} tok/s)",
+            expect_lines,
+            pre_ms,
+            tokens.len(),
+            tokens.len() as f64 / (pre_ms as f64 / 1000.0),
+            dec_ms,
+            gen_tokens,
+            gen_tokens as f64 / (dec_ms as f64 / 1000.0),
+        );
+    }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Count "<|N|>" numbered-line prefixes in generated text (cheap scan).
-fn numbered_prefix_count(s: &str) -> usize {
+/// Count "<|N|>" numbered-line prefixes AND the byte distance after the
+/// last prefix (tail-runaway guard).
+fn numbered_prefix_stats(s: &str) -> (usize, usize) {
     let b = s.as_bytes();
     let mut n = 0usize;
+    let mut last_end = 0usize;
     let mut i = 0usize;
     while i + 1 < b.len() {
         if b[i] == b'<' && b[i + 1] == b'|' {
@@ -289,12 +318,18 @@ fn numbered_prefix_count(s: &str) -> usize {
             if j > i + 2 && j + 1 < b.len() && b[j] == b'|' && b[j + 1] == b'>' {
                 n += 1;
                 i = j + 2;
+                last_end = i;
                 continue;
             }
         }
         i += 1;
     }
-    n
+    (n, b.len().saturating_sub(last_end))
+}
+
+/// Count "<|N|>" numbered-line prefixes in generated text (cheap scan).
+fn numbered_prefix_count(s: &str) -> usize {
+    numbered_prefix_stats(s).0
 }
 
 const SYSTEM_TEMPLATE: &str = "You are a professional translator for manga and visual novel content.\nYou translate text lines faithfully and naturally into {to_lang}, never censoring, omitting or adding content.\nYou always keep the exact \"<|number|>\" prefix of every line and never produce notes, explanations or translation steps.";
