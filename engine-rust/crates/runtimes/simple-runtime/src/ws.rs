@@ -1071,13 +1071,22 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 .map_err(|e| format!("save blocks: {e}"))
         };
 
-        // Base image for detect/ocr: the current (inpaint-clean) background
-        // so re-runs never fight bar pixels or already-painted holes; the
-        // original scan is the fallback for pages with no background yet.
-        let base_src = if bg_path.is_file() {
-            bg_path.clone()
-        } else {
-            orig_path.clone().ok_or("no base image for page")?
+        // Base image for detect/ocr: ALWAYS the original scan. The inpainted
+        // background has no source text left to find — bg-first made
+        // "detect → inpaint → OCR" a dead end (OCR read the erased page and
+        // found nothing), and on finished pages it would OCR the rendered
+        // translated lettering instead of the source. The background stays
+        // the inpaint stage's own base/output; original is required, with bg
+        // only as fallback for legacy jobs lacking a seeded original.
+        let base_src = match orig_path.as_ref() {
+            Some(p) if p.is_file() => p.clone(),
+            _ => {
+                if bg_path.is_file() {
+                    bg_path.clone()
+                } else {
+                    orig_path.clone().ok_or("no base image for page")?
+                }
+            }
         };
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
