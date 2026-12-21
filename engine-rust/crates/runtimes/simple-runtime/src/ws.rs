@@ -1091,7 +1091,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
 
-        if has("detect") {
+        // Koharu-style: an inpaint run on a page with no boxes carries its
+        // own detection — "Inpaint" alone on a fresh project erases the
+        // source text instead of skipping (text-less pages still skip later).
+        let auto_detect = has("inpaint") && blocks.is_empty();
+        if has("detect") || auto_detect {
             let full = image::load_from_memory(
                 &tokio::fs::read(&base_src).await.map_err(|e| format!("read base: {e}"))?,
             )
@@ -1194,9 +1198,101 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "ocr", "blocks": done}));
         }
 
+        // Koharu pipeline order: detect → ocr → inpaint → translate.
+        // Erasing happens before translating; a text-less page skips the
+        // inpaint/translate stages instead of failing, so one cover page
+        // never aborts a project-wide stage run.
+        if has("inpaint") {
+            let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
+            let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
+            let (w, h) = (bg_img.width(), bg_img.height());
+            let mut mdata = vec![0u8; (w as usize) * (h as usize)];
+            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
+                // Pages without any text (covers, splash art) have nothing to
+                // erase: skip the stage and continue the run (this used to be
+                // an error that killed every later page).
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint", "skipped": true}));
+            } else {
+                let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
+                let rgb = bg_img.to_rgb8();
+                let raw = interface_image::RawImage {
+                    data: rgb.into_raw(),
+                    width: w as u16,
+                    height: h as u16,
+                    channels: 3,
+                };
+                // explicit editor model wins (fillModel + prompt from the panel);
+                // otherwise the job's stored inpainter config is used
+                let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
+                    Some(m) => crate::settings::InpainterSettings {
+                        inpainting_size: 1024,
+                        inpainter: match m {
+                            "lama_large" => crate::settings::Inpainter::LamaLarge,
+                            "lama_mpe" => crate::settings::Inpainter::LamaMpe,
+                            "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
+                            "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                            "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
+                            _ => crate::settings::Inpainter::LamaAot,
+                        },
+                        prompt: cmd["prompt"]
+                            .as_str()
+                            .map(str::to_string)
+                            .filter(|s| !s.trim().is_empty()),
+                        variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
+                        windowed_inpaint: false,
+                        tiered_cleanup: false,
+                        ..Default::default()
+                    },
+                    None => settings.inpainter,
+                };
+                // Keep-warm truce: only drop the hot TRT detector (~2.7 GB) +
+                // OCR arena when the inpainter is actually big — LaMa Large /
+                // diffusion OOM alongside them on 8 GB cards (bedcf08). Small
+                // LaMa variants coexist, so the next detect/OCR run pays zero
+                // reload (Koharu keeps everything resident for that speed).
+                // SUIREN_TRUCE=1 forces the old always-unload behaviour;
+                // SUIREN_KEEP_WARM=1 never unloads (≥12 GB cards).
+                let big = matches!(
+                    cfg.inpainter,
+                    crate::settings::Inpainter::LamaLarge
+                        | crate::settings::Inpainter::QwenEdit
+                        | crate::settings::Inpainter::Flux2Klein
+                        | crate::settings::Inpainter::Flux3Klein
+                );
+                let warm = std::env::var("SUIREN_KEEP_WARM")
+                    .map(|v| v == "1" || v == "always")
+                    .unwrap_or(false);
+                let truce = std::env::var("SUIREN_TRUCE")
+                    .map(|v| v == "1" || v == "always")
+                    .unwrap_or(false);
+                if !warm && (big || truce) {
+                    models.get_detector(settings.detector.detector).unload().await;
+                    models.get_ocr(settings.ocr.ocr).unload().await;
+                }
+                let (out, _) = models
+                    .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+                    .await
+                    .map_err(|e| format!("inpaint: {e}"))?;
+                let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+                    .ok_or("output buffer")?;
+                let mut buf = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgb8(img)
+                    .write_to(&mut buf, image::ImageFormat::Png)
+                    .map_err(|e| format!("encode: {e}"))?;
+                if let Some(dir) = bg_path.parent() {
+                    let _ = tokio::fs::create_dir_all(dir).await;
+                }
+                tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
+            }
+        }
+
         if has("translate") {
             if blocks.is_empty() {
-                return Err("translate: no blocks on this page".into());
+                // Nothing was detected/OCR'd — Koharu-style skip, not a
+                // run-breaking error.
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate", "skipped": true}));
+                return Ok(());
             }
             apply_custom_openai(models, cmd).await?;
             for b in blocks.iter_mut() {
@@ -1225,76 +1321,6 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             }
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
-        }
-
-        if has("inpaint") {
-            // VRAM truce on 8 GB cards: stage runs don't chain the
-            // full-pipeline unloads, so a detect/OCR earlier in the session
-            // keeps the TRT context (~2.7 GB) + OCR arena pinned and LaMa
-            // Large / diffusion then OOMs in ConvTranspose. Release them
-            // first — mirrors execute_translate's detector/OCR unload
-            // (execute/mod.rs); warm caches make the next reload cheap.
-            models.get_detector(settings.detector.detector).unload().await;
-            models.get_ocr(settings.ocr.ocr).unload().await;
-            let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
-            let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
-            let (w, h) = (bg_img.width(), bg_img.height());
-            let mut mdata = vec![0u8; (w as usize) * (h as usize)];
-            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
-                // Pages without any text (covers, splash art) have nothing to
-                // erase: skip the stage instead of failing, or a project-wide
-                // stage run dies on page 1/34 ("no text boxes") and every
-                // later page is never processed.
-                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint", "skipped": true}));
-                return Ok(());
-            }
-            let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
-            let rgb = bg_img.to_rgb8();
-            let raw = interface_image::RawImage {
-                data: rgb.into_raw(),
-                width: w as u16,
-                height: h as u16,
-                channels: 3,
-            };
-            // explicit editor model wins (fillModel + prompt from the panel);
-            // otherwise the job's stored inpainter config is used
-            let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
-                Some(m) => crate::settings::InpainterSettings {
-                    inpainting_size: 1024,
-                    inpainter: match m {
-                        "lama_large" => crate::settings::Inpainter::LamaLarge,
-                        "lama_mpe" => crate::settings::Inpainter::LamaMpe,
-                        "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
-                        "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
-                        "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
-                        _ => crate::settings::Inpainter::LamaAot,
-                    },
-                    prompt: cmd["prompt"]
-                        .as_str()
-                        .map(str::to_string)
-                        .filter(|s| !s.trim().is_empty()),
-                    variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
-                    windowed_inpaint: false,
-                    tiered_cleanup: false,
-                    ..Default::default()
-                },
-                None => settings.inpainter,
-            };
-            let (out, _) = models
-                .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
-                .await
-                .map_err(|e| format!("inpaint: {e}"))?;
-            let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
-                .ok_or("output buffer")?;
-            let mut buf = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(img)
-                .write_to(&mut buf, image::ImageFormat::Png)
-                .map_err(|e| format!("encode: {e}"))?;
-            if let Some(dir) = bg_path.parent() {
-                let _ = tokio::fs::create_dir_all(dir).await;
-            }
-            tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
-            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
         }
         Ok(())
     }
