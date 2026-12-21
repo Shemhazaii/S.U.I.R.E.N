@@ -201,11 +201,12 @@ fn generate_blocking(
         tokens.len()
     );
 
-    // Sampler cost dominates decode here (measured: ~21 ms/token CPU vs
-    // ~2.4 ms GPU). DRY scans the whole 151k vocab per token — LOCAL_LLAMA_SAMPLER=fast
-    // drops it (repeat-penalty + classic nucleus remain; sanitize_degenerate
-    // and the tail guard are the safety net). "full" = original chain.
-    let sampler_kind = env_or("LOCAL_LLAMA_SAMPLER", "full".to_string());
+    // Sampler cost dominates decode here (measured: ~2.4 ms/token GPU vs
+    // ~21 ms/token CPU for the whole chain; DRY adds little but never helps).
+    // Full-chapter control: fast = 41.3 tok/s decode wall, quality spot-check
+    // clean (even livelier SFX), shift-guard hits dropped 21 -> 6.
+    // "full" restores the original chain.
+    let sampler_kind = env_or("LOCAL_LLAMA_SAMPLER", "fast".to_string());
     let mut sampler = if sampler_kind == "fast" {
         LlamaSampler::chain(
             [
