@@ -1042,9 +1042,9 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect())
         .unwrap_or_default();
-    const VALID: [&str; 4] = ["detect", "ocr", "translate", "inpaint"];
+    const VALID: [&str; 5] = ["detect", "ocr", "translate", "inpaint", "render"];
     if wanted.is_empty() || wanted.iter().any(|s| !VALID.contains(&s.as_str())) {
-        bad("stages must be a subset of [detect, ocr, translate, inpaint]".into());
+        bad("stages must be a subset of [detect, ocr, translate, inpaint, render]".into());
         return;
     }
     let has = |s: &str| wanted.iter().any(|v| v == s);
