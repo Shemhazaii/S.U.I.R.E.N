@@ -40,8 +40,111 @@ pub struct TieredPlan {
     pub hard_count: usize,
 }
 
+/// Page pixels resolved to layout objects (Koharu's places): each pixel maps
+/// to the id of the balloon/panel instance containing it (-1 = none). Ring
+/// sampling then stays inside the component's own container — the balloon
+/// stroke and the neighbouring art stop poisoning the gate, exactly like
+/// Koharu's `places()` walk over Panel/Balloon/Block.
+pub struct Places {
+    pub bubble: Vec<i16>,
+    pub panel: Vec<i16>,
+}
+
+/// Which object's interior bounds a component's ring.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Global,
+    Bubble(i16),
+    Panel(i16),
+}
+
+fn rasterize(instances: &[Mask], n: usize) -> Vec<i16> {
+    let mut ids = vec![-1i16; n];
+    for (i, m) in instances.iter().enumerate() {
+        if m.data.len() != n {
+            continue;
+        }
+        for (p, v) in m.data.iter().enumerate() {
+            if *v > 127 {
+                ids[p] = i as i16;
+            }
+        }
+    }
+    ids
+}
+
+impl Places {
+    pub fn new(bubbles: &[Mask], panels: &[Mask], n: usize) -> Places {
+        Places {
+            bubble: rasterize(bubbles, n),
+            panel: rasterize(panels, n),
+        }
+    }
+
+    pub fn empty(n: usize) -> Places {
+        Places {
+            bubble: vec![-1i16; n],
+            panel: vec![-1i16; n],
+        }
+    }
+
+    /// The component votes its container from the objects its own pixels
+    /// sit in; balloons win over panels, like Koharu's place walk.
+    fn container(
+        &self,
+        labels: &[i32],
+        id: i32,
+        (x0, y0, x1, y1): (i64, i64, i64, i64),
+        w: i64,
+    ) -> Container {
+        let mut bvotes: Vec<(i16, u32)> = Vec::new();
+        let mut pvotes: Vec<(i16, u32)> = Vec::new();
+        for y in y0..=y1 {
+            let row = (y * w) as usize;
+            for x in x0..=x1 {
+                let p = row + x as usize;
+                if labels[p] != id {
+                    continue;
+                }
+                let b = self.bubble[p];
+                if b >= 0 {
+                    match bvotes.iter_mut().find(|(k, _)| *k == b) {
+                        Some(e) => e.1 += 1,
+                        None => bvotes.push((b, 1)),
+                    }
+                    continue;
+                }
+                let q = self.panel[p];
+                if q >= 0 {
+                    match pvotes.iter_mut().find(|(k, _)| *k == q) {
+                        Some(e) => e.1 += 1,
+                        None => pvotes.push((q, 1)),
+                    }
+                }
+            }
+        }
+        if let Some((b, _)) = bvotes.into_iter().max_by_key(|e| e.1) {
+            return Container::Bubble(b);
+        }
+        if let Some((q, _)) = pvotes.into_iter().max_by_key(|e| e.1) {
+            return Container::Panel(q);
+        }
+        Container::Global
+    }
+
+    fn holds(&self, c: Container, p: usize) -> bool {
+        match c {
+            Container::Global => true,
+            Container::Bubble(b) => self.bubble[p] == b,
+            Container::Panel(q) => self.panel[p] == q,
+        }
+    }
+}
+
 /// Split `mask` into components and resolve the easy ones without a model.
-pub fn plan_cleanup(img: &RawImage, mask: &Mask) -> TieredPlan {
+/// `places` (balloon/panel instances from the layout detector) clips each
+/// component's ring to its own container, Koharu-style.
+pub fn plan_cleanup(img: &RawImage, mask: &Mask, places: Option<&Places>) -> TieredPlan {
     let w = img.width as i64;
     let h = img.height as i64;
     let n = (w * h) as usize;
@@ -100,7 +203,7 @@ pub fn plan_cleanup(img: &RawImage, mask: &Mask) -> TieredPlan {
         let decided = if *size > MAX_COMPONENT_PX {
             false
         } else {
-            fill_component(img, &mut base, &mask.data, binary.as_slice(), &labels, id as i32, (*x0, *y0, *x1, *y1))
+            fill_component(img, &mut base, &mask.data, binary.as_slice(), &labels, id as i32, (*x0, *y0, *x1, *y1), places)
         };
         if decided {
             easy += 1;
@@ -139,11 +242,16 @@ fn fill_component(
     labels: &[i32],
     id: i32,
     (x0, y0, x1, y1): (i64, i64, i64, i64),
+    places: Option<&Places>,
 ) -> bool {
     let w = img.width as i64;
     let h = img.height as i64;
 
-    // Ring: unmasked pixels within RING_DILATION of the component bbox.
+    // Ring: unmasked pixels within RING_DILATION of the component bbox,
+    // clipped to the component's own balloon/panel when places are known.
+    let container = places
+        .map(|pl| pl.container(labels, id, (x0, y0, x1, y1), w))
+        .unwrap_or(Container::Global);
     let rx0 = (x0 - RING_DILATION).max(0);
     let ry0 = (y0 - RING_DILATION).max(0);
     let rx1 = (x1 + RING_DILATION).min(w - 1);
@@ -165,7 +273,7 @@ fn fill_component(
                 continue;
             }
             let p = (y * w + x) as usize;
-            if mask_data[p] <= 127 {
+            if mask_data[p] <= 127 && places.map(|pl| pl.holds(container, p)).unwrap_or(true) {
                 ring.push((x, y));
             }
         }
@@ -413,7 +521,7 @@ mod tests {
     fn flat_region_is_filled_without_model() {
         let img = flat_img();
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 0, "flat ring should not need the model");
         assert_eq!(plan.easy, 1);
         assert!(!plan.hard.data.iter().any(|&v| v > 0));
@@ -442,7 +550,7 @@ mod tests {
             channels: 3,
         };
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 1, "checkerboard ring needs the model");
         assert_eq!(plan.easy, 0);
         assert!(plan.hard.data.iter().any(|&v| v > 0));
@@ -468,7 +576,7 @@ mod tests {
             channels: 3,
         };
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 0, "smooth gradient ring should not need the model");
         // Interior should be close to the gradient value at that pixel.
         let (px, py) = (60usize, 50usize);
@@ -506,9 +614,51 @@ mod tests {
             channels: 3,
         };
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 0, "speckled flat ring must not need the model");
         let o = (50 * 128 + 60) * 3;
+        assert!(plan.base.data[o] > 200);
+    }
+
+    #[test]
+    fn balloon_ring_clips_to_bubble_and_fills() {
+        // Western layout: lettering close to the balloon edge, dark busy art
+        // outside it. A global ring crosses the edge, mixes balloon white with
+        // art, and hands the region to the model — with places the ring is
+        // clipped to the balloon interior and the region fills flat.
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![40u8; (w as usize) * (h as usize) * 3];
+        for y in 30..70 {
+            // balloon interior
+            for x in 30..70 {
+                let o = (y * w as usize + x) * 3;
+                for c in 0..3 {
+                    data[o + c] = 240;
+                }
+            }
+        }
+        for y in 45..76 {
+            for x in 50..66 {
+                let o = (y * w as usize + x) * 3;
+                for c in 0..3 {
+                    data[o + c] = 15;
+                }
+            }
+        }
+        let img = RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        };
+        let mask = mask_rect(128, 128, 50, 45, 66, 76);
+        let plan = plan_cleanup(&img, &mask, None);
+        assert_eq!(plan.hard_count, 1, "unguided ring samples the art: model tier");
+        let bubble = mask_rect(128, 128, 30, 30, 70, 70);
+        let places = Places::new(&[bubble], &[], (w as usize) * (h as usize));
+        let plan = plan_cleanup(&img, &mask, Some(&places));
+        assert_eq!(plan.hard_count, 0, "ring clipped to the balloon: flat fill");
+        let o = (60 * 128 + 58) * 3;
         assert!(plan.base.data[o] > 200);
     }
 }

@@ -61,6 +61,9 @@ const TH_ONO: f32 = 0.30;
 /// body-shaped "bubble" is worse than no outline (the renderer falls back to
 /// the light-region heuristic for that block).
 const TH_BUBBLE: f32 = 0.40;
+/// Acceptance for the `panel` class; instance masks feed the place-aware
+/// cleanup cascade (rings clip inside a panel, windows never cross one).
+const TH_PANEL: f32 = 0.40;
 
 pub struct RfDetrDetector {
     providers: Arc<Vec<Providers>>,
@@ -226,6 +229,7 @@ impl Detector for RfDetrDetector {
         // Per-query bubble masks kept separately: touching/overlapping
         // balloons must stay separate objects downstream.
         let mut bubble_insts: Vec<Array2<u8>> = Vec::new();
+        let mut panel_insts: Vec<Array2<u8>> = Vec::new();
         let mut ono_acc = Array2::<u8>::zeros((mh, mw));
         for i in 0..dets.shape()[0] {
             let l = labels.slice(s![i, ..]);
@@ -247,6 +251,18 @@ impl Detector for RfDetrDetector {
                     }
                 }
                 bubble_insts.push(inst);
+            }
+            if sigmoid(l[3]) > TH_PANEL {
+                let pm = masks.index_axis(ndarray::Axis(0), i);
+                let mut inst = Array2::<u8>::zeros((mh, mw));
+                for (y, row) in pm.rows().into_iter().enumerate() {
+                    for (x, v) in row.iter().enumerate() {
+                        if sigmoid(*v) > 0.5 {
+                            inst[(y, x)] = 255;
+                        }
+                    }
+                }
+                panel_insts.push(inst);
             }
             // The `onomatopoeia` setting gates only textline CLASSIFICATION
             // (which threshold the query is judged by). The SFX mask — the
@@ -307,9 +323,10 @@ impl Detector for RfDetrDetector {
             }
         }
         info!(
-            "rfdetr: {} text/onomatopoeia regions detected, {} bubble instances",
+            "rfdetr: {} text/onomatopoeia regions detected, {} bubble instances, {} panel instances",
             quads.len(),
-            bubble_insts.len()
+            bubble_insts.len(),
+            panel_insts.len()
         );
 
         let mask = img_processor.resize_mask(
@@ -339,12 +356,22 @@ impl Detector for RfDetrDetector {
                 Interpolation::Nearest,
             )?);
         }
+        let mut panel_instances = Vec::with_capacity(panel_insts.len());
+        for inst in panel_insts {
+            panel_instances.push(img_processor.resize_mask(
+                Mask::from(inst).view(),
+                im_w as usize,
+                im_h as usize,
+                Interpolation::Nearest,
+            )?);
+        }
         Ok(Detection {
             textlines: quads,
             mask,
             bubbles: Some(bubbles),
             onomatopoeia: Some(onomatopoeia),
             bubble_instances,
+            panel_instances,
             block_level_regions: true,
         })
     }

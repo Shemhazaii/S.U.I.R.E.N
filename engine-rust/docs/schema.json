@@ -51,6 +51,7 @@
       "description": "Settings for the inpainter module",
       "$ref": "#/$defs/InpainterSettings",
       "default": {
+        "edit_windows": false,
         "inpaint_color": [
           255,
           255,
@@ -346,6 +347,11 @@
     "InpainterSettings": {
       "type": "object",
       "properties": {
+        "edit_windows": {
+          "description": "Koharu's generative-fill shape: with an edit model (Qwen-Edit / FLUX),\nrun the windowed path instead of one page pass, and keep each redrawn\nwindow whole rather than only its masked pixels. Off by default — the\ndiffusion sidecars cost minutes per window. Requires layout instances\n(windows are clamped to panel objects before the model touches them).",
+          "type": "boolean",
+          "default": false
+        },
         "inpaint_color": {
           "description": "If no ai is used for inpainting than use this color",
           "type": "array",

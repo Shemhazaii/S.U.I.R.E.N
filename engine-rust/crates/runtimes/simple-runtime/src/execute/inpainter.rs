@@ -31,6 +31,8 @@ impl Models {
         mask: Mask,
         config: &InpainterSettings,
         ip: &ImageProcessor,
+        bubble_instances: &[Mask],
+        panel_instances: &[Mask],
     ) -> anyhow::Result<(RawImage, Mask)> {
         info!("Run Inpainter: {:?}", config.inpainter);
         let mask_ = spawn_blocking!(|| match config.mask {
@@ -44,8 +46,21 @@ impl Models {
                 }
             }),
         })?;
+        // Layout objects of this page (rfdetr instance masks): the cleanup
+        // ring clips to its own balloon/panel and windows never cross a
+        // panel border — Koharu's place-aware cascade. Editor fills pass
+        // empty slices and keep the old unguided behaviour.
+        let places = if bubble_instances.is_empty() && panel_instances.is_empty() {
+            None
+        } else {
+            let b = bubble_instances.to_vec();
+            let p = panel_instances.to_vec();
+            let n = (img.width as usize) * (img.height as usize);
+            Some(spawn_blocking!(move || crate::execute::tiered_fill::Places::new(&b, &p, n))?)
+        };
         let plan = if config.tiered_cleanup {
-            let p = spawn_blocking!(|| crate::execute::tiered_fill::plan_cleanup(img, &mask))?;
+            let pl = places.as_ref();
+            let p = spawn_blocking!(|| crate::execute::tiered_fill::plan_cleanup(img, &mask, pl))?;
             info!(
                 "Tiered cleanup: {} region(s) filled without the model, {} left to it",
                 p.easy, p.hard_count
@@ -81,12 +96,22 @@ impl Models {
         };
 
         let mut windowed = false;
-        // Diffusion sidecars cost minutes per call; always one pass on the
-        // mask crop instead of per-window calls.
-        if config.windowed_inpaint && !matches!(config.inpainter, settings::Inpainter::QwenEdit) {
+        // Diffusion sidecars cost minutes per call; by default stick to one
+        // pass on the mask crop instead of per-window calls. `edit_windows`
+        // opts into Koharu's generative-fill shape: the edit model redraws
+        // each window whole, and the places clamp is what bounds the redraw.
+        let diffusion = matches!(
+            config.inpainter,
+            settings::Inpainter::QwenEdit
+                | settings::Inpainter::Flux2Klein
+                | settings::Inpainter::Flux3Klein
+        );
+        if config.windowed_inpaint && (!diffusion || (config.edit_windows && places.is_some())) {
+            let pl = places.as_ref();
             let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
                 &model_mask,
-                config.inpainting_size
+                config.inpainting_size,
+                pl
             ))?;
             // A page-sized pass is first shrunk to inpainting_size, so compare
             // the window area against that shrunk page, not the raw page pixels.
@@ -100,7 +125,7 @@ impl Models {
             // win even at several times the shrunk-page pixel cost; the caps
             // below only bound runaway fan-out (huge windows, tiny speckles).
             if !windows.is_empty()
-                && windows.len() <= 40
+                && windows.len() <= if diffusion { 8 } else { 40 }
                 && (sum_area as f64) <= page_cost * 12.0
             {
                 windowed = true;
@@ -142,14 +167,28 @@ impl Models {
                             &ip,
                         )
                         .await?;
-                    // Keep only the model's pixels under the mask, as LaMa's
-                    // result must never reach past the lettering.
-                    for (i, mp) in cmask.iter().enumerate() {
-                        if *mp > 127 {
-                            let dx = (i as u32 % cw as u32) as usize;
-                            let dy_row = (wnd.y0 + (i as u32 / cw as u32)) as usize;
-                            let dy = (dy_row * img.width as usize + wnd.x0 as usize + dx) * 3;
-                            base.data[dy..dy + 3].copy_from_slice(&res.data[i * 3..i * 3 + 3]);
+                    if diffusion && res.width == cw && res.height == ch {
+                        // Generative fill: the edit model redraws the whole
+                        // window and the window border is a layout object,
+                        // so keep what it drew — Koharu's redraw semantics.
+                        for y in 0..ch as u32 {
+                            let drow = ((wnd.y0 + y) as usize * img.width as usize
+                                + wnd.x0 as usize)
+                                * 3;
+                            let srow = (y as usize * cw as usize) * 3;
+                            base.data[drow..drow + (cw as usize) * 3]
+                                .copy_from_slice(&res.data[srow..srow + (cw as usize) * 3]);
+                        }
+                    } else {
+                        // Keep only the model's pixels under the mask, as LaMa's
+                        // result must never reach past the lettering.
+                        for (i, mp) in cmask.iter().enumerate() {
+                            if *mp > 127 {
+                                let dx = (i as u32 % cw as u32) as usize;
+                                let dy_row = (wnd.y0 + (i as u32 / cw as u32)) as usize;
+                                let dy = (dy_row * img.width as usize + wnd.x0 as usize + dx) * 3;
+                                base.data[dy..dy + 3].copy_from_slice(&res.data[i * 3..i * 3 + 3]);
+                            }
                         }
                     }
                 }

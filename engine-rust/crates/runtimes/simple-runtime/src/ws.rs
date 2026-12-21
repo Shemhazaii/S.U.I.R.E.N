@@ -851,7 +851,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
         let (out, _) = models
-            .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+            .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
             .await
             .map_err(|e| format!("inpaint: {e}"))?;
         let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
@@ -1316,7 +1316,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     models.get_ocr(settings.ocr.ocr).unload().await;
                 }
                 let (out, _) = models
-                    .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+                    .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
                     .await
                     .map_err(|e| format!("inpaint: {e}"))?;
                 let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
