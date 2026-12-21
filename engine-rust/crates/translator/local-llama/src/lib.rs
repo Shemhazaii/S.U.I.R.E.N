@@ -591,6 +591,26 @@ impl LocalLlamaTranslator {
         for (base, chunk) in query.chunks(self.lines_per_request).enumerate() {
             match self.translate_batch(chunk, to).await {
                 Ok(mut translated) => {
+                    // Batch-shift guard: on repetitive SFX / short lines the
+                    // GGUF sometimes repeats the PREVIOUS line's answer (or
+                    // echoes the previous input) instead of translating, and
+                    // zip-alignment then silently shifts the batch
+                    // (observed: たぷぷっ♡ちゅぷ...♡ got たゅぷ...♡, and
+                    // にゅぷっ♡ got the previous output). Blank such lines —
+                    // the missing-line path below re-runs them solo.
+                    for i in 1..chunk.len() {
+                        let cur = translated.get(i).map(|s| s.trim().to_owned()).unwrap_or_default();
+                        if cur.is_empty() {
+                            continue;
+                        }
+                        let prev_tr = translated.get(i - 1).map(|s| s.trim().to_owned()).unwrap_or_default();
+                        if (!prev_tr.is_empty() && cur == prev_tr) || cur == chunk[i - 1].trim() {
+                            warn!("batch shift at line {}: repeated previous output/input; retrying solo", base * self.lines_per_request + i + 1);
+                            if let Some(slot) = translated.get_mut(i) {
+                                *slot = String::new();
+                            }
+                        }
+                    }
                     for (i, orig) in chunk.iter().enumerate() {
                         if translated.get(i).map_or(true, |t| t.trim().is_empty()) {
                             warn!(
