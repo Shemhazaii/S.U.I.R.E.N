@@ -888,9 +888,11 @@ export default function PageEditor({
     const stageIv = setInterval(() => {
       void liveStage().then((s) => {
         const dl = s?.stage === 'model_download';
+        const el = Math.round((Date.now() - t0) / 1000);
         setToast({
           text: dl ? 'Menyiapkan model…' : toastText,
-          sub: stageSub(s, Math.round((Date.now() - t0) / 1000), toastFallback),
+          sub: s?.stage ? undefined : toastFallback,
+          ...liveBar(s, el),
         });
       });
     }, 2500);
@@ -1061,7 +1063,7 @@ export default function PageEditor({
   // Corner toast with live stage feedback for long editor actions (page
   // retranslate, generative fill, engine render) — a silent busy spinner
   // used to be the only signal during multi-minute GPU runs.
-  const [toast, setToast] = useState<null | { text: string; sub?: string }>(null);
+  const [toast, setToast] = useState<null | { text: string; sub?: string; pct?: number; barL?: string; barR?: string }>(null);
   // x-blocks-version of the last blocks load; echoed on every write so the
   // service can reject (409) a save that would clobber newer engine blocks.
   const blocksVersion = useRef('');
@@ -1122,6 +1124,42 @@ export default function PageEditor({
       return `unduh bobot model${file}${pct} · ${el}`;
     }
     return `${stageLabel(s.stage)} · ${el}`;
+  }
+  // Koharu-style Activity card data from a liveStage() snapshot: percentage
+  // + left/right sub-lines. Model downloads get byte % and a live MB/s rate
+  // (measured between polls); pipeline stages get the current stage and,
+  // when the mirror carries counters, a step/page fraction.
+  const dlSpeed = useRef<{ t: number; c: number; r?: string } | null>(null);
+  function liveBar(
+    s: Awaited<ReturnType<typeof liveStage>>,
+    elapsed: number,
+  ): { pct?: number; barL?: string; barR?: string } {
+    const right = `berjalan ${elapsed}s`;
+    if (!s?.stage) return { barR: right };
+    if (s.stage === 'model_download') {
+      if (s.cur === undefined || !s.tot) return { barR: right };
+      const now = Date.now();
+      const p = dlSpeed.current;
+      let rate = p?.r;
+      if (p && now > p.t && s.cur >= p.c) {
+        const bps = ((s.cur - p.c) * 1000) / (now - p.t);
+        if (bps > 0) rate = `${fmtBytes(Math.round(bps))}/s`;
+      }
+      dlSpeed.current = { t: now, c: s.cur, r: rate };
+      return {
+        pct: Math.min(99, Math.max(1, Math.round((s.cur / s.tot) * 100))),
+        barL: `${fmtBytes(s.cur)} dari ${fmtBytes(s.tot)}${s.detail ? ` · ${s.detail}` : ''}`,
+        barR: rate ? `${rate} · ${elapsed}s` : right,
+      };
+    }
+    const lbl = `tahap: ${stageLabel(s.stage)}`;
+    if (s.cur && s.tot)
+      return {
+        pct: Math.min(99, Math.max(1, Math.round((s.cur / s.tot) * 100))),
+        barL: `${lbl} · ${s.cur}/${s.tot}`,
+        barR: right,
+      };
+    return { barL: lbl, barR: right };
   }
   // Resolve the CURRENT result image name for this page instead of trusting
   // the static prop. Single jobs rewrite the flat root <stem>.png on retry and
@@ -1215,7 +1253,12 @@ export default function PageEditor({
         }
         // Live stage from the engine status events mirrored in the job view;
         // if the job record is gone (registry eviction), fall back to elapsed.
-        setToast({ text: 'Menerjemahkan ulang halaman…', sub: stageSub(await liveStage(), elapsed()) });
+        const ls = await liveStage();
+        setToast({
+          text: 'Menerjemahkan ulang halaman…',
+          sub: ls?.stage ? undefined : stageSub(ls, elapsed()),
+          ...liveBar(ls, elapsed()),
+        });
       }
       setError('Retry tidak selesai — pastikan engine & translator hidup.');
     } finally {
@@ -1239,10 +1282,18 @@ export default function PageEditor({
     setError('');
     let failed = '';
     let stagePoll: ReturnType<typeof setInterval> | null = null;
+    const t0 = Date.now();
+    const pagePct = (i: number) =>
+      targets.length > 1 ? { pct: Math.min(99, Math.round((i / targets.length) * 100)) } : {};
     try {
       for (let i = 0; i < targets.length; i++) {
         const base = `${stages.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`;
         setStageProg(base);
+        setToast({
+          text: `${stages.map(stageLabel).join(' → ')}`,
+          barL: `halaman ${i + 1}/${targets.length}`,
+          ...pagePct(i),
+        });
         if (stagePoll) clearInterval(stagePoll);
         // live stage mirror: the engine's model_download bytes + current
         // stage land on the job view (same chain the fill toast uses)
@@ -1251,12 +1302,26 @@ export default function PageEditor({
             .then((r) => r.json())
             .then((j) => {
               const st: string = j?.currentStage || '';
+              const el = Math.round((Date.now() - t0) / 1000);
               if (st === 'model_download') {
                 const mb = (n: unknown) => Math.round((Number(n) || 0) / 1048576);
                 const frac = j.currentTotalSteps ? ` ${mb(j.currentStep)}/${mb(j.currentTotalSteps)} MB` : '';
                 setStageProg(`${base} · unduh model${frac}${j.progressDetail ? ` (${String(j.progressDetail).slice(0, 42)})` : ''}`);
+                setToast({
+                  text: 'Menyiapkan model…',
+                  ...liveBar(
+                    { stage: st, detail: j.progressDetail, cur: j.currentStep, tot: j.currentTotalSteps },
+                    el,
+                  ),
+                });
               } else if (st) {
                 setStageProg(`${base} · ${st}`);
+                setToast({
+                  text: `${stages.map(stageLabel).join(' → ')}`,
+                  barL: `${stageLabel(st)} · halaman ${i + 1}/${targets.length}`,
+                  barR: `berjalan ${el}s`,
+                  ...pagePct(i),
+                });
               }
             })
             .catch(() => {});
@@ -2002,15 +2067,32 @@ export default function PageEditor({
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {toast && (
-          <div className="fixed bottom-5 right-5 z-[70] max-w-[340px] rounded-lg border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-2xl px-4 py-3 text-sm pointer-events-none">
-            <div className="flex items-center gap-2">
+          <div className="fixed bottom-5 right-5 z-[70] w-[300px] rounded-xl border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-2xl px-4 py-3 pointer-events-none">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Aktivitas</span>
+              {toast.pct !== undefined && <span className="text-[11px] font-medium text-neutral-300">{toast.pct}%</span>}
+            </div>
+            <div className="mt-1.5 flex items-center gap-2">
               <span className="inline-block size-2.5 shrink-0 rounded-full bg-violet-400 animate-pulse" />
-              <span className="font-medium">{toast.text}</span>
+              <span className="text-sm font-medium leading-snug">{toast.text}</span>
             </div>
+            {toast.pct !== undefined && (
+              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-700">
+                <div className="h-full rounded bg-violet-400 transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
+              </div>
+            )}
+            {(toast.barL || toast.barR) && (
+              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-neutral-400">
+                <span className="min-w-0 truncate">{toast.barL}</span>
+                <span className="shrink-0">{toast.barR}</span>
+              </div>
+            )}
             {toast.sub && <div className="mt-1 text-xs text-neutral-400">{toast.sub}</div>}
-            <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-800">
-              <div className="h-full w-full rounded bg-violet-500/70 animate-pulse" />
-            </div>
+            {toast.pct === undefined && (
+              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-neutral-800">
+                <div className="h-full w-full rounded bg-violet-500/70 animate-pulse" />
+              </div>
+            )}
           </div>
         )}
         {dirty && !busy && (
