@@ -991,7 +991,7 @@ pub async fn get_batch_result(
     }
     // Re-pack at download time so jobs packaged before a packaging-rule change
     // (e.g. originals/ exclusion) never serve a stale archive.
-    let archive = match storage.package_batch(&job_id) {
+    let archive = match storage.package_batch_with_tags(&job_id, job.tags.as_ref()) {
         Ok(a) => a,
         Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
         Err(_) => {
@@ -1040,7 +1040,7 @@ pub async fn get_batch_result_cbz(
     }
     // Re-pack at download time so jobs packaged before a packaging-rule change
     // (e.g. originals/ exclusion) never serve a stale archive.
-    let archive = match storage.package_batch(&job_id) {
+    let archive = match storage.package_batch_with_tags(&job_id, job.tags.as_ref()) {
         Ok(a) => a,
         Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
         Err(_) => {

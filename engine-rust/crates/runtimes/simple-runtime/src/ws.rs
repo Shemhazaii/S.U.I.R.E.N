@@ -338,10 +338,21 @@ async fn run_render_page(cmd: &Value) {
     // upload creates translated/blocks/ without ever writing
     // translated/backgrounds/, and a directory probe then strands follow-up
     // inpaint/export requests on a background path that never exists
-    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
+    let in_translated = out_dir.join("backgrounds").join(format!("{page}.png")).is_file();
+    if !in_translated {
         out_dir = results_root.clone();
     }
-    let dest = out_dir.join(format!("{page}.png"));
+    let dest = {
+        let d = out_dir.join(format!("{page}.png"));
+        // project-flow stage jobs keep blocks/backgrounds directly under
+        // results/<jobId>/, but the ZIP/CBZ packager reads translated/ —
+        // render there so exports see the page.
+        if !in_translated && results_root.join("translated").is_dir() {
+            results_root.join("translated").join(format!("{page}.png"))
+        } else {
+            d
+        }
+    };
     let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
     let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
 
@@ -1382,7 +1393,34 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 crate::execute::sfx::romanize_untranslated_sfx(&mut blocks, mode);
             }
             save_blocks(&blocks)?;
+            // Draw the page now: stage runs only saved blocks before, so
+            // project-flow ZIP/CBZ exports contained no images at all.
+            run_render_page(
+                &json!({
+                    "job_id": job_id,
+                    "page": page,
+                    "options": cmd.get("options").cloned().unwrap_or(Value::Null),
+                }),
+            )
+            .await;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
+        }
+        if has("render") {
+            // Standalone re-render (font/lettering changes, or pages
+            // translated before stage-render existed). Needs translated
+            // blocks; silently skips pages that have none.
+            let blocks_here = blocks_path.clone();
+            if std::fs::File::open(&blocks_here).is_ok() {
+                run_render_page(
+                    &json!({
+                        "job_id": job_id,
+                        "page": page,
+                        "options": cmd.get("options").cloned().unwrap_or(Value::Null),
+                    }),
+                )
+                .await;
+            }
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "render"}));
         }
         Ok(())
     }

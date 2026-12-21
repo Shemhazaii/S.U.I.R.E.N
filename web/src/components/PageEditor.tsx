@@ -279,12 +279,12 @@ export default function PageEditor({
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, [stagePanel]);
-  const [stageSel, setStageSel] = useState({ detect: false, ocr: false, translate: false, inpaint: false });
+  const [stageSel, setStageSel] = useState({ detect: false, ocr: false, translate: false, inpaint: false, render: false });
   // Koharu-style: free stage selection with NO forced chain — the engine
   // always runs in pipeline order (detect → OCR → inpaint → translate),
   // inpaint brings its own detection when the page has no boxes, and pages
   // without text just skip inpaint/translate instead of failing the run.
-  const STAGES = ['detect', 'ocr', 'inpaint', 'translate'] as const;
+  const STAGES = ['detect', 'ocr', 'inpaint', 'translate', 'render'] as const;
   function toggleStage(k: (typeof STAGES)[number], on: boolean) {
     setStageSel((s) => ({ ...s, [k]: on }));
   }
@@ -1298,7 +1298,7 @@ export default function PageEditor({
     // (each swap alone costs ~15-20 s on 8 GB cards). Engine order is
     // detect → ocr → inpaint → translate; detect+ocr share TRT sessions.
     const passes: (typeof STAGES)[number][][] = [];
-    for (const group of [['detect', 'ocr'] as const, ['inpaint'] as const, ['translate'] as const]) {
+    for (const group of [['detect', 'ocr'] as const, ['inpaint'] as const, ['translate'] as const, ['render'] as const]) {
       const sel = group.filter((s) => stageSel[s]);
       if (sel.length) passes.push([...sel]);
     }
@@ -1917,6 +1917,7 @@ export default function PageEditor({
                       ['ocr', 'OCR', 'baca teks dari scan asli'],
                       ['inpaint', 'Inpaint (hapus teks)', 'auto-deteksi kalau belum ada kotak; halaman tanpa teks dilewati'],
                       ['translate', 'Terjemahkan', 'perlu OCR; halaman tanpa teks dilewati'],
+                      ['render', 'Render hasil (gambar)', 'cetak balon ke gambar hasil — wajib untuk ZIP/CBZ; perlu terjemahan'],
                     ] as const
                   ).map(([k, lbl, hint]) => (
                     <label key={k} className="flex items-center gap-2 cursor-pointer py-0.5" title={hint}>
