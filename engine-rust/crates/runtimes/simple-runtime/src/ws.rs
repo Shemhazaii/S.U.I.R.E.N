@@ -1091,10 +1091,25 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
 
+        // Symmetric to the translate stage's eviction: a resident GGUF
+        // translator (up to ~5.5 GB on 8 GB cards) leaves no room for the
+        // TRT detector/OCR sessions to reload — detect/ocr then OOM or
+        // crawl. Evict llama only when this run actually (re)loads those
+        // sessions; the translate stage reloads llama with full offload
+        // when it runs.
+        let keep_warm_global = std::env::var("SUIREN_KEEP_WARM")
+            .map(|v| v == "1" || v == "always")
+            .unwrap_or(false);
         // Koharu-style: an inpaint run on a page with no boxes carries its
         // own detection — "Inpaint" alone on a fresh project erases the
         // source text instead of skipping (text-less pages still skip later).
         let auto_detect = has("inpaint") && blocks.is_empty();
+        if (has("detect") || has("ocr") || auto_detect)
+            && local_llama::is_loaded()
+            && !keep_warm_global
+        {
+            local_llama::release();
+        }
         if has("detect") || auto_detect {
             let full = image::load_from_memory(
                 &tokio::fs::read(&base_src).await.map_err(|e| format!("read base: {e}"))?,
