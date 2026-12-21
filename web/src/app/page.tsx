@@ -37,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isDone, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isIdle, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
 import { TagsEditDialog } from '@/components/TagsEditDialog';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
@@ -85,9 +85,11 @@ export default function Dashboard() {
   // pipeline model picks + options live in the Settings dialog (Koharu-style)
   const [pipe, setPipe] = useState<Pipeline>(() => loadPipeline());
   const [busy, setBusy] = useState(false);
-  // Project (Koharu-style) import: extract only, land in the editor and
-  // drive stages per page / whole project instead of queueing a run.
-  const [projectMode, setProjectMode] = useState(false);
+  // Everything is a project now (Koharu-style): import always creates a
+  // project, there is no separate job queue submission. autoRun = kick the
+  // full pipeline right after import; off = the project lands as DRAFT and
+  // stages are driven from the editor.
+  const [autoRun, setAutoRun] = useState(true);
   const { models: catalog, reload: reloadCatalog } = useModels();
 
   useEffect(() => {
@@ -126,9 +128,9 @@ export default function Dashboard() {
     );
   }, []);
 
-  // job-level actions: continue = resume failed/missing pages (batch),
-  // retry = re-run everything, delete = drop the job + its stored files.
-  async function actOnJob(j: JobRecord, action: 'retry' | 'continue' | 'delete') {
+  // project-level actions: run = start a DRAFT pipeline, continue = resume
+  // failed/missing pages, retry = re-run everything, delete = remove it all.
+  async function actOnJob(j: JobRecord, action: 'run' | 'retry' | 'continue' | 'delete') {
     if (action === 'delete' && !window.confirm(t('jobs.deleteConfirm'))) return;
     setError('');
     const r = await jobAction(j, action);
@@ -200,7 +202,7 @@ export default function Dashboard() {
     tick();
     const anyRunning = jobs.some((j) => {
       const st = statuses[j.jobId];
-      return st ? !isDone(st.status) : true;
+      return st ? !isIdle(st.status) : true;
     });
     const timer = setInterval(tick, anyRunning ? 2500 : 15000);
     return () => {
@@ -258,7 +260,6 @@ export default function Dashboard() {
     }
     setBusy(true);
     setError('');
-    const isZip = /\.(zip|cbz)$/.test(file.name.toLowerCase());
     const form = new FormData();
     form.append('file', file);
     form.append('sourceLang', src);
@@ -291,10 +292,9 @@ export default function Dashboard() {
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
     if (pipe.inpainter.startsWith('diffusion') || pipe.inpainter === 'lama_large' || pipe.inpainter === 'lama_mpe') form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
-    // "edit only" jobs: omit translate and/or the inpaint+render tail —
+    // "edit only" runs: omit translate and/or the inpaint+render tail —
     // detection + OCR always run, everything else is opt-out (see Settings).
-    // Batch only: single-image jobs stay full-pipeline.
-    if (isZip && (!pipe.stageTranslate || !pipe.stageFinish)) {
+    if (!pipe.stageTranslate || !pipe.stageFinish) {
       const st: string[] = [];
       if (pipe.stageTranslate) st.push('translate');
       if (pipe.stageFinish) st.push('finish');
@@ -302,30 +302,30 @@ export default function Dashboard() {
       // explicit prep-only sentinel.
       form.append('stages', st.length ? st.join(',') : 'none');
     }
-    const url = projectMode && isZip
-      ? apiUrl('/translations/projects')
-      : isZip ? apiUrl('/translations/batch') : apiUrl('/translations');
-    const res = await fetch(url, { method: 'POST', body: form });
+    // Every import — image or archive — creates a PROJECT. start=1 runs
+    // the pipeline right away; start=0 lands a DRAFT driven from the editor.
+    form.append('start', autoRun ? '1' : '0');
+    const res = await fetch(apiUrl('/translations/projects'), { method: 'POST', body: form });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.jobId) {
       setError(data?.error || `${t('form.err.submit')} (HTTP ${res.status})`);
       setBusy(false);
       return;
     }
-    if (projectMode && isZip) {
-      // Land directly in the editor; stages run on demand from there.
+    if (!autoRun) {
+      // Draft project: land directly in the editor; stages run on demand.
       window.location.assign(data.editorUrl ?? `/jobs?id=${data.jobId}`);
       return;
     }
-    // Browser build records the job in the Next.js store; the desktop build
-    // reads it back from the service registry, so there is nothing to write.
+    // Browser build records the project in the Next.js store; the desktop
+    // build reads it back from the service registry, so nothing to write.
     if (!isDesktop) {
       await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         jobId: data.jobId,
-        kind: isZip ? 'batch' : 'single',
+        kind: 'batch',
         name: file.name,
         sourceLang: src,
         targetLang: tgt,
@@ -342,13 +342,15 @@ export default function Dashboard() {
 
   const runningCount = jobs.filter((j) => {
     const st = statuses[j.jobId];
-    return st ? !isDone(st.status) : true;
+    return st ? !isIdle(st.status) : true;
   }).length;
   const visibleJobs = jobs.filter((j) => {
     if (filter === 'all') return true;
     const st = statuses[j.jobId];
-    const done = st ? isDone(st.status) : false;
-    return filter === 'done' ? done : !done;
+    if (filter === 'running') return st ? !isIdle(st.status) : true;
+    // "done" = run finished (COMPLETED/FAILED). DRAFT projects are idle
+    // but not done — they only appear under "all" until they run.
+    return st ? isIdle(st.status) && st.status !== 'DRAFT' : false;
   });
 
   // first-run setup: engine ONNX files or a translator GGUF still missing
@@ -593,10 +595,10 @@ export default function Dashboard() {
                 <label className="flex items-center gap-1.5 text-xs cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={projectMode}
-                    onChange={(e) => setProjectMode(e.target.checked)}
+                    checked={autoRun}
+                    onChange={(e) => setAutoRun(e.target.checked)}
                   />
-                  {t('form.projectMode')}
+                  {t('form.autoRun')}
                 </label>
               </div>
               {error && <p className="text-sm text-red-500 text-right">{error}</p>}
@@ -642,11 +644,12 @@ export default function Dashboard() {
               st && st.totalImages > 0
                 ? Math.round(((st.completedImages + st.failedImages) / st.totalImages) * 100)
                 : 0;
-            const isFinished = st ? isDone(st.status) : false;
+            const idle = st ? isIdle(st.status) : false;
+            const draft = st?.status === 'DRAFT';
             // Lazy weight downloads surface as stage 'model_download' with
             // currentStep/total as BYTES (see service suiren.rs); show a
             // byte bar + filename instead of a frozen 0% page counter.
-            const downloading = !isFinished && st?.currentStage === 'model_download';
+            const downloading = !idle && st?.currentStage === 'model_download';
             const dlPct = downloading && st?.currentTotalSteps
               ? Math.min(99, Math.max(1, Math.round(((st.currentStep ?? 0) / st.currentTotalSteps) * 100)))
               : 0;
@@ -660,9 +663,19 @@ export default function Dashboard() {
                     {j.name}
                   </Link>
                   <div className="flex items-center gap-2 shrink-0">
-                    {isFinished && (
+                    {idle && (
                       <div className="flex items-center gap-0.5">
-                        {j.kind === 'batch' &&
+                        {draft && (
+                          <button
+                            type="button"
+                            onClick={() => actOnJob(j, 'run')}
+                            title={t('jobs.run')}
+                            className="p-1.5 rounded-md text-muted-foreground hover:text-sky-400 hover:bg-accent transition-colors"
+                          >
+                            <Play className="size-4" />
+                          </button>
+                        )}
+                        {!draft &&
                           (st?.status === 'FAILED' ||
                             (st?.status === 'COMPLETED' && (st.failedImages ?? 0) > 0)) && (
                             <button
@@ -674,14 +687,16 @@ export default function Dashboard() {
                               <Play className="size-4" />
                             </button>
                           )}
-                        <button
-                          type="button"
-                          onClick={() => actOnJob(j, 'retry')}
-                          title={t('jobs.retry')}
-                          className="p-1.5 rounded-md text-muted-foreground hover:text-amber-500 hover:bg-accent transition-colors"
-                        >
-                          <RotateCcw className="size-4" />
-                        </button>
+                        {!draft && (
+                          <button
+                            type="button"
+                            onClick={() => actOnJob(j, 'retry')}
+                            title={t('jobs.retry')}
+                            className="p-1.5 rounded-md text-muted-foreground hover:text-amber-500 hover:bg-accent transition-colors"
+                          >
+                            <RotateCcw className="size-4" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => actOnJob(j, 'delete')}
@@ -732,7 +747,7 @@ export default function Dashboard() {
                     <StatusBadge status={st?.status || 'QUEUED'} />
                   </div>
                 </div>
-                {!isFinished && <Progress value={downloading ? dlPct : donePct} />}
+                {!idle && <Progress value={downloading ? dlPct : donePct} />}
                 {downloading && (
                   <p className="text-xs text-muted-foreground">
                     {t('jobs.downloadingModel') ?? 'Unduh bobot model'}
@@ -857,13 +872,15 @@ function StatusBadge({ status }: { status: string }) {
     TRANSLATING: 'bg-sky-700 text-white',
     QUEUED: 'bg-neutral-500 text-white',
     PREPROCESS: 'bg-amber-700 text-white',
+    DRAFT: 'bg-violet-700 text-white',
   };
   const Icon =
     status === 'COMPLETED' ? CheckCircle2
     : status === 'FAILED' ? XCircle
     : status === 'QUEUED' ? Clock
+    : status === 'DRAFT' ? Pencil
     : Loader2;
-  const spin = status !== 'COMPLETED' && status !== 'FAILED' && status !== 'QUEUED';
+  const spin = status !== 'COMPLETED' && status !== 'FAILED' && status !== 'QUEUED' && status !== 'DRAFT';
   return (
     <span className={`text-xs px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${map[status] || 'bg-neutral-700 text-white'}`}>
       <Icon className={`size-3 ${spin ? 'animate-spin' : ''}`} />

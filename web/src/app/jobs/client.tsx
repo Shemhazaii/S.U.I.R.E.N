@@ -301,7 +301,7 @@ export default function JobDetailClient() {
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
         <div className="h-full grid place-items-center">
           <p className="text-sm text-muted-foreground">
-            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'job gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
+            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'proyek gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
           </p>
         </div>
       </div>

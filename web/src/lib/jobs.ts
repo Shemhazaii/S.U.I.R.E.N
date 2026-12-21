@@ -198,16 +198,18 @@ export async function externalTags(
 // resume only the missing/failed pages, or delete the job + its files.
 export async function jobAction(
   job: JobRecord,
-  action: 'retry' | 'continue' | 'delete'
+  action: 'retry' | 'continue' | 'delete' | 'run'
 ): Promise<{ ok: boolean; error?: string }> {
   const base = job.kind === 'batch'
     ? apiUrl(`/translations/batch/${job.jobId}`)
     : apiUrl(`/translations/${job.jobId}`);
-  const url = action === 'delete' ? base : `${base}/${action}`;
+  // "run" = start a DRAFT project's full pipeline (same endpoint as retry:
+  // it wipes any previous output and dispatches the folder pass).
+  const url = action === 'delete' ? base : action === 'run' ? `${base}/retry` : `${base}/${action}`;
   try {
     const res = await fetch(url, {
       method: action === 'delete' ? 'DELETE' : 'POST',
-      ...(action === 'retry'
+      ...(action === 'retry' || action === 'run'
         ? { headers: { 'content-type': 'application/json' }, body: retryOverrideBody() }
         : {}),
     });
@@ -247,6 +249,13 @@ export const TRANSLATORS = [
 
 export function isDone(s: string) {
   return s === 'COMPLETED' || s === 'FAILED';
+}
+
+// DRAFT projects are idle by design (nothing dispatched, stages run on
+// demand): they are never "running", and they carry full action buttons
+// (run / delete / tags) like finished projects do.
+export function isIdle(s: string) {
+  return isDone(s) || s === 'DRAFT';
 }
 
 export function fmtAge(ts: number, locale = 'id-ID'): string {
