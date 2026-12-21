@@ -338,10 +338,21 @@ async fn run_render_page(cmd: &Value) {
     // upload creates translated/blocks/ without ever writing
     // translated/backgrounds/, and a directory probe then strands follow-up
     // inpaint/export requests on a background path that never exists
-    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
+    let in_translated = out_dir.join("backgrounds").join(format!("{page}.png")).is_file();
+    if !in_translated {
         out_dir = results_root.clone();
     }
-    let dest = out_dir.join(format!("{page}.png"));
+    let dest = {
+        let d = out_dir.join(format!("{page}.png"));
+        // project-flow stage jobs keep blocks/backgrounds directly under
+        // results/<jobId>/, but the ZIP/CBZ packager reads translated/ —
+        // render there so exports see the page.
+        if !in_translated && results_root.join("translated").is_dir() {
+            results_root.join("translated").join(format!("{page}.png"))
+        } else {
+            d
+        }
+    };
     let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
     let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
 
@@ -356,8 +367,19 @@ async fn run_render_page(cmd: &Value) {
                 .map_err(|e| format!("no saved blocks: {e}"))?;
             serde_json::from_slice(&raw).map_err(|e| format!("blocks parse: {e}"))?
         };
-        let bg = image::open(&bg_path)
-            .map_err(|e| format!("open background (page never processed?): {e}"))?;
+        let bg = match image::open(&bg_path) {
+            Ok(img) => img,
+            Err(e) => {
+                // textless pages (covers, splash art) skip inpaint and never
+                // get a background — render straight on the original instead
+                let orig = ["png", "webp", "jpg"]
+                    .iter()
+                    .map(|ext| results_root.join("originals").join(format!("{page}.{ext}")))
+                    .find(|p| p.is_file())
+                    .ok_or_else(|| format!("open background (page never processed?): {e}"))?;
+                image::open(&orig).map_err(|e| format!("open original for render: {e}"))?
+            }
+        };
         let (w, h) = (bg.width(), bg.height());
         let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
         let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
@@ -1020,14 +1042,20 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         bad("bad job_id or page name".into());
         return;
     }
+    // User stop pending? Consume it and skip this page entirely (the web
+    // loop breaks on the first error, so one-shot is enough).
+    if local_llama::take_abort() {
+        bad("aborted by user".into());
+        return;
+    }
     let wanted: Vec<String> = cmd
         .get("stages")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect())
         .unwrap_or_default();
-    const VALID: [&str; 4] = ["detect", "ocr", "translate", "inpaint"];
+    const VALID: [&str; 5] = ["detect", "ocr", "translate", "inpaint", "render"];
     if wanted.is_empty() || wanted.iter().any(|s| !VALID.contains(&s.as_str())) {
-        bad("stages must be a subset of [detect, ocr, translate, inpaint]".into());
+        bad("stages must be a subset of [detect, ocr, translate, inpaint, render]".into());
         return;
     }
     let has = |s: &str| wanted.iter().any(|v| v == s);
@@ -1044,10 +1072,17 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
         let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
         let orig_path = [
-            results_root.join("translated").join("originals").join(format!("{page}.png")),
-            results_root.join("originals").join(format!("{page}.png")),
+            results_root.join("translated").join("originals"),
+            results_root.join("originals"),
+            root().join("files").join("uploads").join(&job_id).join("extracted"),
         ]
         .into_iter()
+        .flat_map(|dir| {
+            let page = page.clone();
+            [".png", ".webp", ".jpg", ".jpeg", ".bmp"]
+                .into_iter()
+                .map(move |ext| dir.join(format!("{page}{ext}")))
+        })
         .find(|p| p.is_file());
         if !blocks_path.is_file() && !bg_path.is_file() && orig_path.is_none() {
             return Err(format!("no page artifacts found for page {page} (job {job_id})"));
@@ -1064,18 +1099,46 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 .map_err(|e| format!("save blocks: {e}"))
         };
 
-        // Base image for detect/ocr: the current (inpaint-clean) background
-        // so re-runs never fight bar pixels or already-painted holes; the
-        // original scan is the fallback for pages with no background yet.
-        let base_src = if bg_path.is_file() {
-            bg_path.clone()
-        } else {
-            orig_path.clone().ok_or("no base image for page")?
+        // Base image for detect/ocr: ALWAYS the original scan. The inpainted
+        // background has no source text left to find — bg-first made
+        // "detect → inpaint → OCR" a dead end (OCR read the erased page and
+        // found nothing), and on finished pages it would OCR the rendered
+        // translated lettering instead of the source. The background stays
+        // the inpaint stage's own base/output; original is required, with bg
+        // only as fallback for legacy jobs lacking a seeded original.
+        let base_src = match orig_path.as_ref() {
+            Some(p) if p.is_file() => p.clone(),
+            _ => {
+                if bg_path.is_file() {
+                    bg_path.clone()
+                } else {
+                    orig_path.clone().ok_or("no base image for page")?
+                }
+            }
         };
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
 
-        if has("detect") {
+        // Symmetric to the translate stage's eviction: a resident GGUF
+        // translator (up to ~5.5 GB on 8 GB cards) leaves no room for the
+        // TRT detector/OCR sessions to reload — detect/ocr then OOM or
+        // crawl. Evict llama only when this run actually (re)loads those
+        // sessions; the translate stage reloads llama with full offload
+        // when it runs.
+        let keep_warm_global = std::env::var("SUIREN_KEEP_WARM")
+            .map(|v| v == "1" || v == "always")
+            .unwrap_or(false);
+        // Koharu-style: an inpaint run on a page with no boxes carries its
+        // own detection — "Inpaint" alone on a fresh project erases the
+        // source text instead of skipping (text-less pages still skip later).
+        let auto_detect = has("inpaint") && blocks.is_empty();
+        if (has("detect") || has("ocr") || auto_detect)
+            && local_llama::is_loaded()
+            && !keep_warm_global
+        {
+            local_llama::release();
+        }
+        if has("detect") || auto_detect {
             let full = image::load_from_memory(
                 &tokio::fs::read(&base_src).await.map_err(|e| format!("read base: {e}"))?,
             )
@@ -1120,6 +1183,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 }
             }
             blocks = fresh;
+            // Fresh detection owns the bubble outlines: assign from the
+            // detector's bubble segmentation (RF-DETR bubble class) rather
+            // than carrying stale polygons over from a previous run.
+            crate::execute::bubbles::assign_detected_bubbles(
+                &mut blocks,
+                det.bubbles.as_ref(),
+                &det.bubble_instances,
+            );
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "detect", "blocks": blocks.len()}));
         }
@@ -1159,21 +1230,153 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     b.text = src.clone();
                 }
                 b.source_text = Some(src);
+                // Stage-panel detect creates boxes as review stubs
+                // (skip_translate=true); freshly OCR'd text IS machine
+                // translatable, so clear the flag or the translate stage's
+                // !skip_translate filter silently drops every block.
+                b.skip_translate = false;
                 done += 1;
             }
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "ocr", "blocks": done}));
         }
 
+        // Koharu pipeline order: detect → ocr → inpaint → translate.
+        // Erasing happens before translating; a text-less page skips the
+        // inpaint/translate stages instead of failing, so one cover page
+        // never aborts a project-wide stage run.
+        if has("inpaint") {
+            if local_llama::aborted() {
+                return Err("aborted by user".into());
+            }
+            let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
+            let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
+            let (w, h) = (bg_img.width(), bg_img.height());
+            let mut mdata = vec![0u8; (w as usize) * (h as usize)];
+            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
+                // Pages without any text (covers, splash art) have nothing to
+                // erase: skip the stage and continue the run (this used to be
+                // an error that killed every later page).
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint", "skipped": true}));
+            } else {
+                let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
+                let rgb = bg_img.to_rgb8();
+                let raw = interface_image::RawImage {
+                    data: rgb.into_raw(),
+                    width: w as u16,
+                    height: h as u16,
+                    channels: 3,
+                };
+                // explicit editor model wins (fillModel + prompt from the panel);
+                // otherwise the job's stored inpainter config is used
+                let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
+                    Some(m) => crate::settings::InpainterSettings {
+                        inpainting_size: 1024,
+                        inpainter: match m {
+                            "lama_large" => crate::settings::Inpainter::LamaLarge,
+                            "lama_mpe" => crate::settings::Inpainter::LamaMpe,
+                            "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
+                            "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
+                            "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
+                            _ => crate::settings::Inpainter::LamaAot,
+                        },
+                        prompt: cmd["prompt"]
+                            .as_str()
+                            .map(str::to_string)
+                            .filter(|s| !s.trim().is_empty()),
+                        variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
+                        windowed_inpaint: false,
+                        tiered_cleanup: false,
+                        ..Default::default()
+                    },
+                    None => settings.inpainter,
+                };
+                // Keep-warm truce: only drop the hot TRT detector (~2.7 GB) +
+                // OCR arena when the inpainter is actually big — LaMa Large /
+                // diffusion OOM alongside them on 8 GB cards (bedcf08). Small
+                // LaMa variants coexist, so the next detect/OCR run pays zero
+                // reload (Koharu keeps everything resident for that speed).
+                // SUIREN_TRUCE=1 forces the old always-unload behaviour;
+                // SUIREN_KEEP_WARM=1 never unloads (≥12 GB cards).
+                let big = matches!(
+                    cfg.inpainter,
+                    crate::settings::Inpainter::LamaLarge
+                        | crate::settings::Inpainter::QwenEdit
+                        | crate::settings::Inpainter::Flux2Klein
+                        | crate::settings::Inpainter::Flux3Klein
+                );
+                let warm = std::env::var("SUIREN_KEEP_WARM")
+                    .map(|v| v == "1" || v == "always")
+                    .unwrap_or(false);
+                let truce = std::env::var("SUIREN_TRUCE")
+                    .map(|v| v == "1" || v == "always")
+                    .unwrap_or(false);
+                if !warm && (big || truce) {
+                    models.get_detector(settings.detector.detector).unload().await;
+                    models.get_ocr(settings.ocr.ocr).unload().await;
+                }
+                let (out, _) = models
+                    .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
+                    .await
+                    .map_err(|e| format!("inpaint: {e}"))?;
+                let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+                    .ok_or("output buffer")?;
+                let mut buf = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgb8(img)
+                    .write_to(&mut buf, image::ImageFormat::Png)
+                    .map_err(|e| format!("encode: {e}"))?;
+                if let Some(dir) = bg_path.parent() {
+                    let _ = tokio::fs::create_dir_all(dir).await;
+                }
+                tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
+            }
+        }
+
         if has("translate") {
+            if local_llama::aborted() {
+                return Err("aborted by user".into());
+            }
             if blocks.is_empty() {
-                return Err("translate: no blocks on this page".into());
+                // Nothing was detected/OCR'd — Koharu-style skip, not a
+                // run-breaking error.
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate", "skipped": true}));
+                return Ok(());
             }
             apply_custom_openai(models, cmd).await?;
+            // Stage runs must mirror execute_page: the in-process GGUF
+            // translator sizes its GPU offload from FREE VRAM, and ORT TRT
+            // sessions (detector ~2.7 GB + Hayate OCR ~1.5-2 GB) never hand
+            // their arenas back. With them resident the 7B decodes mostly
+            // on CPU (~30 s/page — measured in profiling). Evict them before
+            // the load; the next detect/ocr stage reloads transparently
+            // (TRT engine cache ~2 s). Skipped when the translator is
+            // already resident (fitted, stay warm) or SUIREN_KEEP_WARM=1.
+            let warm = std::env::var("SUIREN_KEEP_WARM")
+                .map(|v| v == "1" || v == "always")
+                .unwrap_or(false);
+            let uses_local_llama = match &settings.translator.target {
+                crate::settings::Target::Single(list) => list
+                    .as_slice()
+                    .iter()
+                    .any(|t| matches!(t.translator, crate::settings::Translator::LocalLlama)),
+                _ => false,
+            };
+            if uses_local_llama && !warm && !local_llama::is_loaded() {
+                models.get_detector(settings.detector.detector).unload().await;
+                models.get_ocr(settings.ocr.ocr).unload().await;
+                if let Some(up) = settings.upscaler.upscaler {
+                    models.get_upscaler(up).unload().await;
+                }
+            }
             for b in blocks.iter_mut() {
                 if b.source_text.is_none() {
                     b.source_text = Some(b.text.clone());
                 }
+                // Re-runs must not trip run_translator_list's empty-
+                // translations assert; the stage panel replaces the previous
+                // machine translation by design.
+                b.translations.clear();
             }
             blocks = models
                 .run_translators(blocks, &settings.translator)
@@ -1190,65 +1393,45 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     }
                 }
             }
+            // Koharu behavior: SFX left in Japanese script by the translator
+            // are romanized, not kept in kana. Per-run policy from the
+            // Tahap panel: auto|keep|off.
+            {
+                let mode = cmd
+                    .get("sfx_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto");
+                crate::execute::sfx::romanize_untranslated_sfx(&mut blocks, mode);
+            }
             save_blocks(&blocks)?;
+            // Draw the page now: stage runs only saved blocks before, so
+            // project-flow ZIP/CBZ exports contained no images at all.
+            run_render_page(
+                &json!({
+                    "job_id": job_id,
+                    "page": page,
+                    "options": cmd.get("options").cloned().unwrap_or(Value::Null),
+                }),
+            )
+            .await;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate"}));
         }
-
-        if has("inpaint") {
-            let base = if bg_path.is_file() { bg_path.clone() } else { orig_path.clone().ok_or("inpaint: no base image")? };
-            let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
-            let (w, h) = (bg_img.width(), bg_img.height());
-            let mut mdata = vec![0u8; (w as usize) * (h as usize)];
-            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
-                return Err("inpaint: no text boxes on this page".into());
+        if has("render") {
+            // Standalone re-render (font/lettering changes, or pages
+            // translated before stage-render existed). Needs translated
+            // blocks; silently skips pages that have none.
+            let blocks_here = blocks_path.clone();
+            if std::fs::File::open(&blocks_here).is_ok() {
+                run_render_page(
+                    &json!({
+                        "job_id": job_id,
+                        "page": page,
+                        "options": cmd.get("options").cloned().unwrap_or(Value::Null),
+                    }),
+                )
+                .await;
             }
-            let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
-            let rgb = bg_img.to_rgb8();
-            let raw = interface_image::RawImage {
-                data: rgb.into_raw(),
-                width: w as u16,
-                height: h as u16,
-                channels: 3,
-            };
-            // explicit editor model wins (fillModel + prompt from the panel);
-            // otherwise the job's stored inpainter config is used
-            let cfg = match cmd.get("inpaint_model").and_then(|v| v.as_str()) {
-                Some(m) => crate::settings::InpainterSettings {
-                    inpainting_size: 1024,
-                    inpainter: match m {
-                        "lama_large" => crate::settings::Inpainter::LamaLarge,
-                        "lama_mpe" => crate::settings::Inpainter::LamaMpe,
-                        "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
-                        "flux2_klein" => crate::settings::Inpainter::Flux2Klein,
-                        "flux3_klein" => crate::settings::Inpainter::Flux3Klein,
-                        _ => crate::settings::Inpainter::LamaAot,
-                    },
-                    prompt: cmd["prompt"]
-                        .as_str()
-                        .map(str::to_string)
-                        .filter(|s| !s.trim().is_empty()),
-                    variant: (m == "qwen_edit_uncensored").then(|| "uncensored".to_string()),
-                    windowed_inpaint: false,
-                    tiered_cleanup: false,
-                    ..Default::default()
-                },
-                None => settings.inpainter,
-            };
-            let (out, _) = models
-                .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip)
-                .await
-                .map_err(|e| format!("inpaint: {e}"))?;
-            let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
-                .ok_or("output buffer")?;
-            let mut buf = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(img)
-                .write_to(&mut buf, image::ImageFormat::Png)
-                .map_err(|e| format!("encode: {e}"))?;
-            if let Some(dir) = bg_path.parent() {
-                let _ = tokio::fs::create_dir_all(dir).await;
-            }
-            tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
-            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
+            emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "render"}));
         }
         Ok(())
     }
@@ -2217,6 +2400,12 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         }
         "stage_page" => {
             let _ = job_tx.send(Job::Stage(msg.clone()));
+        }
+        "abort" => {
+            // Koharu-style Stop button: cuts the in-flight translator decode
+            // and makes the next stage_page dispatch a no-op error.
+            local_llama::request_abort();
+            info!("stage abort requested via ws");
         }
         "preload_inpainter" => {
             // Background weight fetch for the diffusion inpainter so the

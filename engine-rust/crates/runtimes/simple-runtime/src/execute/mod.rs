@@ -1,4 +1,4 @@
-mod bubbles;
+pub(crate) mod bubbles;
 mod decensor;
 mod detector;
 mod dict;
@@ -8,6 +8,7 @@ mod ocr;
 mod seg_bars;
 mod seg_mosaic;
 mod seg_white_bars;
+pub(crate) mod sfx;
 mod sfx_style;
 pub(crate) mod textline_merge;
 mod tiered_fill;
@@ -303,6 +304,11 @@ impl Models {
         // flag them so the renderer letters their translation in a face
         // matching the original sound-effect style (YuzuMarker style read).
         bubbles::mark_onomatopoeia(&mut textblocks, ono_mask.as_ref());
+
+        // Koharu behavior: SFX the translator left in Japanese script are
+        // romanized (never raw kana in the output); flagged by the layout
+        // class or the short-kana heuristic.
+        sfx::romanize_untranslated_sfx(&mut textblocks, "auto");
 
         // Flagged SFX blocks: read the original lettering style from the scan
         // and letter the translation in the matching bundled face.

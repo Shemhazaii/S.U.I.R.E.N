@@ -150,8 +150,13 @@ fn response_view(job: &JobView) -> Value {
 #[laravel::input]
 #[validate(anyone)]
 pub struct BatchForm {
-    #[validate(required, extensions("zip", "cbz"))]
+    #[validate(required, extensions("zip", "cbz", "jpg", "jpeg", "png", "webp", "bmp"))]
     pub file: UploadedFile,
+    /// Project import only: "1"/"true"/"on" starts the full pipeline run
+    /// immediately after import; anything else leaves the project DRAFT
+    /// (stages driven from the editor). The project flow has no separate
+    /// "job submit" any more — importing IS creating the project.
+    pub start: Option<String>,
     pub sourceLang: Option<String>,
     pub targetLang: Option<String>,
     pub translator: Option<String>,
@@ -579,6 +584,150 @@ pub async fn get_single_result(
 
 // ---------------------------------------------------------------- batch submit
 
+/// Project import — the single entry point of the project flow (no more
+/// separate "job submit"). Accepts an archive (ZIP/CBZ) or a single image
+/// and lands it in the project layout: extracted scans + seeded
+/// results/<id>/originals, ready for stage runs. `start` truthy dispatches
+/// the full pipeline run right away; otherwise the project stays DRAFT and
+/// the user drives stages (detect / OCR / translate / inpaint) per page or
+/// whole project from the editor.
+#[laravel::routing::debug_handler]
+pub async fn create_project(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    registry: Inject<Registry>,
+    Valid(form): Valid<BatchForm>,
+) -> laravel::Result<Response> {
+    let leaf = Path::new(form.file.client_name())
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page-1.png".to_string());
+    let lower_leaf = leaf.to_lowercase();
+    let is_image = !lower_leaf.ends_with(".zip")
+        && !lower_leaf.ends_with(".cbz")
+        && Storage::is_supported_image(Path::new(&leaf));
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let total = match import_project_files(&storage, &form.file, &job_id, is_image, &leaf) {
+        Ok(n) => n,
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(storage.uploads(&job_id));
+            let _ = std::fs::remove_dir_all(storage.results(&job_id));
+            let msg = if msg.contains("ZIP") || msg.contains("archive") {
+                msg
+            } else {
+                "Failed to create project".to_string()
+            };
+            return Ok(error(StatusCode::BAD_REQUEST, msg));
+        }
+    };
+
+    let created = now_iso();
+    let job = JobView {
+        job_id: job_id.clone(),
+        kind: "batch".into(),
+        tags: None,
+        original_filename: Some(leaf),
+        stages: stages_choice(form.stages),
+        source_lang: lang(form.sourceLang, "ja"),
+        target_lang: lang(form.targetLang, "en"),
+        translator: lang(form.translator, "offline"),
+        font_family: form
+            .fontFamily
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        custom_openai: byok(form.customOpenAi),
+        proofread: truthy(form.proofread),
+        ocr: ocr_choice(form.ocr),
+        detector: detector_choice(form.detector),
+        inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
+        inpainter: form.inpainter.filter(|s| {
+            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+        }),
+        inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
+        review_below: review_gate_choice(form.reviewBelow),
+        onomatopoeia: onomatopoeia_choice(form.onomatopoeia),
+        onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
+        sfx_style: onomatopoeia_choice(form.sfxStyle),
+        decensor: onomatopoeia_choice(form.decensor),
+        decensor_backend: decensor_backend_choice(form.decensorBackend),
+        decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
+        decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
+        decensor_seg: onomatopoeia_choice(form.decensorSeg),
+        decensor_seg_mosaic: onomatopoeia_choice(form.decensorMosaic),
+        decensor_white_prompt: form.decensorWhitePrompt.filter(|s| !s.trim().is_empty()),
+        decensor_bar_group: form
+            .decensorBarGroup
+            .as_ref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| *v <= 256),
+        decensor_seg_threshold: form
+            .decensorSegThreshold
+            .as_ref()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| (0.05..=0.95).contains(v)),
+        status: if truthy(form.start.clone()) { "QUEUED" } else { "DRAFT" }.into(),
+        created_at: created.clone(),
+        updated_at: created,
+        total_images: total,
+        completed_images: 0,
+        failed_images: 0,
+        current_image_index: 0,
+        current_image_path: None,
+        current_stage: None,
+        current_step: 0,
+        current_total_steps: 0,
+        progress_detail: None,
+        error_message: None,
+        status_url: format!("/api/v1/translations/batch/{job_id}"),
+        result_url: format!("/api/v1/translations/batch/{job_id}/result"),
+        output_path: None,
+        width: 0,
+        height: 0,
+    };
+    let autostart = truthy(form.start);
+    registry.insert(job.clone());
+    if autostart {
+        // Import + run in one shot: dispatch the folder pipeline over the
+        // extracted scans, exactly what "Run" does later on a DRAFT.
+        let extracted = storage.extracted(&job_id);
+        let output = storage.translated(&job_id);
+        let dispatch = match (storage.engine_rel(&extracted), storage.engine_rel(&output)) {
+            (Some(folder_path), Some(output_folder)) => {
+                let mut cmd = json!({
+                    "type": "translate_manga_folder",
+                    "job_id": job_id,
+                    "folder_path": folder_path,
+                    "source_lang": job.source_lang,
+                    "target_lang": job.target_lang,
+                    "translator": job.translator,
+                    "output_folder": output_folder,
+                });
+                apply_job_options(&mut cmd, &job);
+                suiren.send(cmd)
+            }
+            _ => Err("Storage path is not mapped to the engine files root".to_string()),
+        };
+        match dispatch {
+            Ok(()) => {
+                registry.update(&job_id, |j| j.status = "SUBMITTED".into());
+            }
+            Err(e) => {
+                registry.fail(&job_id, &e);
+            }
+        }
+    }
+    Ok(ok_json(json!({
+        "success": true,
+        "jobId": job_id,
+        "status": registry
+            .get(&job_id)
+            .map(|j| j.status)
+            .unwrap_or_else(|| if autostart { "SUBMITTED".into() } else { "DRAFT".into() }),
+        "editorUrl": format!("/jobs?id={job_id}"),
+    })))
+}
+
 pub async fn submit_batch(
     suiren: Inject<Suiren>,
     storage: Inject<Storage>,
@@ -596,6 +745,17 @@ pub async fn submit_batch(
         std::fs::create_dir_all(dir)?;
     }
     let archive = upload_dir.join("input.zip");
+
+    // Batch dispatch stays for legacy API clients (bridges, scripts) but
+    // only speaks archives: single images import as projects.
+    let lower_name = client_name.to_lowercase();
+    if !lower_name.ends_with(".zip") && !lower_name.ends_with(".cbz") {
+        let _ = std::fs::remove_dir_all(&upload_dir);
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "Batch submit needs a ZIP/CBZ archive — import single images as projects",
+        ));
+    }
 
     let submit_result: Result<(), String> = (|| {
         std::fs::copy(form.file.path(), &archive).map_err(|e| e.to_string())?;
@@ -740,6 +900,54 @@ fn collect_images_into(root: &Path, out: &mut Vec<(String, u64, i64)>) {
     }
 }
 
+/// Lay an imported file on disk in the PROJECT layout: uploads/ holds the
+/// original upload, extracted/ the scans the folder pipeline reads, and
+/// results/<id>/originals the untouched scans the editor shows before any
+/// stage runs (and stage_page resolves as a base image). A single image
+/// gets the same layout with exactly one page — the project flow has no
+/// separate "single job" layout for imports any more.
+fn import_project_files(
+    storage: &Storage,
+    file: &UploadedFile,
+    job_id: &str,
+    is_image: bool,
+    leaf: &str,
+) -> Result<i64, String> {
+    let upload_dir = storage.uploads(job_id);
+    let extracted = storage.extracted(job_id);
+    let meta = storage.meta(job_id);
+    let output = storage.translated(job_id);
+    for dir in [&upload_dir, &extracted, &meta, &output] {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let orig_dir = storage.results(job_id).join("originals");
+    std::fs::create_dir_all(&orig_dir).map_err(|e| e.to_string())?;
+    if is_image {
+        std::fs::copy(file.path(), upload_dir.join("input.img")).map_err(|e| e.to_string())?;
+        let dst = extracted.join(leaf);
+        std::fs::copy(file.path(), &dst).map_err(|e| e.to_string())?;
+        let _ = std::fs::copy(&dst, orig_dir.join(leaf));
+        return Ok(1);
+    }
+    let archive = upload_dir.join("input.zip");
+    std::fs::copy(file.path(), &archive).map_err(|e| e.to_string())?;
+    storage
+        .extract_archive(&archive, &extracted, &meta)
+        .map_err(|e| e.to_string())?;
+    let mut images: Vec<(String, u64, i64)> = Vec::new();
+    collect_images_into(&extracted, &mut images);
+    if images.is_empty() {
+        return Err("ZIP archive does not contain supported images".to_string());
+    }
+    for (name, _, _) in &images {
+        let src = extracted.join(name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, orig_dir.join(name));
+        }
+    }
+    Ok(images.len() as i64)
+}
+
 // ---------------------------------------------------------------- batch status/result
 
 pub async fn get_batch_status(
@@ -771,7 +979,7 @@ pub async fn get_batch_result(
             }),
         ));
     }
-    if job.status != "COMPLETED" {
+    if job.status != "COMPLETED" && job.status != "DRAFT" {
         return Ok(json_response(
             StatusCode::CONFLICT,
             json!({
@@ -783,7 +991,7 @@ pub async fn get_batch_result(
     }
     // Re-pack at download time so jobs packaged before a packaging-rule change
     // (e.g. originals/ exclusion) never serve a stale archive.
-    let archive = match storage.package_batch(&job_id) {
+    let archive = match storage.package_batch_with_tags(&job_id, job.tags.as_ref()) {
         Ok(a) => a,
         Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
         Err(_) => {
@@ -820,7 +1028,7 @@ pub async fn get_batch_result_cbz(
             }),
         ));
     }
-    if job.status != "COMPLETED" {
+    if job.status != "COMPLETED" && job.status != "DRAFT" {
         return Ok(json_response(
             StatusCode::CONFLICT,
             json!({
@@ -832,7 +1040,7 @@ pub async fn get_batch_result_cbz(
     }
     // Re-pack at download time so jobs packaged before a packaging-rule change
     // (e.g. originals/ exclusion) never serve a stale archive.
-    let archive = match storage.package_batch(&job_id) {
+    let archive = match storage.package_batch_with_tags(&job_id, job.tags.as_ref()) {
         Ok(a) => a,
         Err(_) if storage_archive(&job_id).is_file() => storage_archive(&job_id),
         Err(_) => {
@@ -1330,7 +1538,7 @@ pub async fn stage_page(
         Some(job) if job.kind == "batch" || job.kind == "single" => job,
         _ => return Ok(error(StatusCode::NOT_FOUND, "Not Found")),
     };
-    if job.status != "COMPLETED" && job.status != "FAILED" {
+    if !matches!(job.status.as_str(), "COMPLETED" | "FAILED" | "DRAFT") {
         return Ok(error(
             StatusCode::CONFLICT,
             "Cannot run stages while the job is running",
@@ -1343,7 +1551,7 @@ pub async fn stage_page(
         .map(|a| {
             a.iter()
                 .filter_map(|s| s.as_str().map(|x| x.trim().to_lowercase()))
-                .filter(|s| matches!(s.as_str(), "detect" | "ocr" | "translate" | "inpaint"))
+                .filter(|s| matches!(s.as_str(), "detect" | "ocr" | "translate" | "inpaint" | "render"))
                 .collect()
         })
         .unwrap_or_default();
@@ -1378,10 +1586,37 @@ pub async fn stage_page(
         }
     }
     apply_job_options(&mut cmd, &job);
+    // Per-request proofread override from the Tahap panel: the job snapshot
+    // above carries the submit-time value, the panel may turn the (expensive)
+    // LLM proofread pass off for a batch run without re-creating the job.
+    if let Some(v) = form.get("proofread").and_then(Value::as_bool) {
+        cmd["proofread"] = json!(v);
+    }
     // After apply_job_options: that helper carries the JOB's folder-stage
     // subset ("stages" = translate/finish opt-outs); the per-page stage
     // command reuses the field name with its own [detect|ocr|...] list.
     cmd["stages"] = json!(stages);
+    // Per-stage translator pick from the editor Tahap panel: overrides the
+    // job's submit-time snapshot (empty/"auto" keeps it). The web sends the
+    // composer codes; byok rides on the custom_openai backend + the job's
+    // saved BYOK config that apply_job_options already attached.
+    if let Some(tr) = form.get("translator").and_then(Value::as_str) {
+        let tr = tr.trim().to_lowercase();
+        let tr = if tr == "byok" { "custom_openai".to_string() } else { tr };
+        if !tr.is_empty()
+            && matches!(tr.as_str(), "offline" | "google" | "custom_openai" | "local_llama")
+        {
+            cmd["translator"] = json!(tr);
+        }
+    }
+    // SFX policy for this run: auto = romanize untranslated SFX (Koharu
+    // behavior, engine default), keep = never rewrite kana, off = passive.
+    if let Some(m) = form.get("sfxMode").and_then(Value::as_str) {
+        let m = m.trim().to_lowercase();
+        if matches!(m.as_str(), "auto" | "keep" | "off") {
+            cmd["sfx_mode"] = json!(m);
+        }
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_render(&job_id, &page);
         warn!("stage dispatch failed: {e}");
@@ -1419,6 +1654,26 @@ pub async fn stage_page(
             ))
         }
     }
+}
+
+/// Koharu-style Stop: flags the engine to cut the in-flight stage run.
+/// The current page is truncated/kept as-is; queued pages then error with
+/// "aborted by user" and the web loop stops. Re-runnable afterwards —
+/// the flag is one-shot.
+pub async fn abort_stage(
+    suiren: Inject<Suiren>,
+    Params(job_id): Params<String>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id"));
+    }
+    if let Err(e) = suiren.send(json!({ "type": "abort", "job_id": job_id })) {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch abort: {e}"),
+        ));
+    }
+    Ok(ok_json(json!({ "ok": true, "jobId": job_id })))
 }
 
 /// Re-apply live Settings onto a retry: options are snapshotted at submit
@@ -1746,10 +2001,14 @@ fn terminal_job_or_error(
         Some(job) if job.kind == want_kind => job,
         _ => return Err(error(StatusCode::NOT_FOUND, "Not Found")),
     };
-    if !job.is_terminal() {
+    // "Idle" = no engine run in flight. DRAFT projects are idle by design
+    // (import landed but nothing was dispatched), so delete / run (retry)
+    // / continue must all work on them — that is the whole point of the
+    // project flow.
+    if !(job.is_terminal() || job.status == "DRAFT") {
         return Err(error(
             StatusCode::CONFLICT,
-            "Cannot modify a job while it is running",
+            "Cannot modify a project while a run is in progress",
         ));
     }
     Ok(job)
@@ -2778,7 +3037,7 @@ pub async fn autotag(
 
     let mut doc = match tags_from_archive_meta(&storage.meta(&job_id)) {
         Some(parsed) => parsed,
-        None => match run_taggerd(&storage, &target).await {
+        None => match run_taggerd(&storage, &registry, &job_id, &target).await {
             Ok(doc) => doc,
             Err(e) => {
                 warn!("auto-tag failed for job {job_id}: {e}");
@@ -2970,7 +3229,7 @@ fn find_meta_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// Spawn the WD tagger sidecar (engine-rust taggerd) and map its
 /// entry-level aggregate to the stored camelCase shape.
-async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> {
+async fn run_taggerd(storage: &Storage, registry: &Registry, job_id: &str, target: &Path) -> Result<Value, String> {
     let bin = resolve_taggerd(storage).ok_or("taggerd binary not found (set TAGGERD_PATH)")?;
     // base_util root_path() falls back to CWD: run from the engine root so
     // the tagger finds/installs models under <engine>/models/tagger/.
@@ -2985,20 +3244,80 @@ async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> 
             cmd.env("ORT_DYLIB_PATH", dylib);
         }
     }
-    let out = timeout(Duration::from_secs(1_140), cmd.output())
-        .await
-        .map_err(|_| "taggerd timed out".to_string())?
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("spawn taggerd: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail = err
-            .lines()
+    let mut so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
+    let (stdout, status, err_tail) = match timeout(
+        Duration::from_secs(1_140),
+        async {
+            let mut lines = BufReader::new(se).lines();
+            let mut err_tail: Vec<String> = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("MODELDL\t") {
+                    // <label>\t<done>\t<total> bytes — drive the library's
+                    // model_download byte bar so a cold tagger model is visible.
+                    let mut it = rest.split('\t');
+                    it.next();
+                    if let (Some(d), Some(t)) = (it.next(), it.next()) {
+                        if let (Ok(d), Ok(t)) = (d.parse::<i64>(), t.parse::<i64>()) {
+                            registry.update(job_id, |j| {
+                                j.current_stage = Some("model_download".into());
+                                j.current_step = d;
+                                j.current_total_steps = t;
+                            });
+                        }
+                    }
+                } else if !line.trim().is_empty() {
+                    if err_tail.len() >= 6 {
+                        err_tail.remove(0);
+                    }
+                    err_tail.push(line);
+                }
+            }
+            let mut buf = Vec::new();
+            so.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            let st = child.wait().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((buf, st, err_tail))
+        },
+    )
+    .await
+    {
+        Ok(res) => res.map_err(|e| format!("taggerd io: {e}"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            registry.update(job_id, |j| {
+                if j.current_stage.as_deref() == Some("model_download") {
+                    j.current_stage = None;
+                    j.current_step = 0;
+                    j.current_total_steps = 0;
+                }
+            });
+            return Err("taggerd timed out".to_string());
+        }
+    };
+    registry.update(job_id, |j| {
+        if j.current_stage.as_deref() == Some("model_download") {
+            j.current_stage = None;
+            j.current_step = 0;
+            j.current_total_steps = 0;
+        }
+    });
+    if !status.success() {
+        let tail = err_tail
+            .iter()
             .rev()
-            .find(|l| !l.trim().is_empty() && !l.contains("[ORT]"))
-            .unwrap_or("no stderr");
-        return Err(format!("taggerd exited {}: {}", out.status, tail));
+            .find(|l| !l.contains("[ORT]"))
+            .cloned()
+            .unwrap_or_else(|| "no stderr".into());
+        return Err(format!("taggerd exited {status}: {tail}"));
     }
-    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&stdout))
         .map_err(|e| format!("taggerd JSON: {e}"))?;
     let entry = parsed
         .get("entry")

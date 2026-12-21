@@ -63,7 +63,12 @@ pub fn lama_add_border(
 ) -> (RawImage, Mask, u16, u16) {
     let w = image.width;
     let h = image.height;
-    let pad_size = 8;
+    // NOT 8: the LaMa ONNX FFC blocks downsample (maxpool k3 s2) and upsample
+    // (convT s2) asymmetrically, so a dim divisible by 8 but not 16 (W/8 odd)
+    // hits "right operand cannot broadcast" inside /model.5/conv1/ffc/convg2g
+    // (seen live: {1,192,128,91} + {1,192,128,90}). Multiples of 16 are exact
+    // at both depths.
+    let pad_size = 16;
     let new_h = if h % pad_size != 0 {
         (pad_size - (h % pad_size)) + h
     } else {

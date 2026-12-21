@@ -449,7 +449,9 @@ impl Suiren {
 
         let now = chrono::Utc::now();
         for job in self.registry.all() {
-            if job.is_terminal() {
+            if job.is_terminal() || job.status == "DRAFT" {
+                // DRAFT projects wait for the user to run stages in the
+                // editor; never fail them for not being engine-active.
                 continue;
             }
             if let Some(stage) = active.get(&job.job_id) {

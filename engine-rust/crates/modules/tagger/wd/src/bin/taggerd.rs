@@ -67,6 +67,17 @@ struct Out {
 
 fn main() -> Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
+    // Surface cold model downloads to the parent (service) as machine-readable
+    // stderr lines so the web library can show its model_download byte bar —
+    // otherwise a first tagging run looks frozen for minutes (no toast).
+    interface_model::db::set_download_progress_hook(std::sync::Arc::new(|label, done, total| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+        let last = LAST.swap(done, Ordering::Relaxed);
+        if done == 0 || (total > 0 && done >= total) || done.saturating_sub(last) >= 1_000_000 {
+            eprintln!("MODELDL\t{label}\t{done}\t{total}");
+        }
+    }));
     let args = Args::parse();
 
     // ModelDb layout: models/tagger/<model>/{model.onnx,selected_tags.csv}

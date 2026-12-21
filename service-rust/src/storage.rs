@@ -5,9 +5,10 @@
 //! root (ENGINE_ROOT), so storage root must live at <engine>/files.
 
 use std::fs::File;
-use std::io::copy;
+use std::io::{copy, Write};
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -189,6 +190,17 @@ impl Storage {
     /// blocks/ and backgrounds/ are excluded) plus the side-car meta files,
     /// atomically replacing results/<jobId>/translated.zip.
     pub fn package_batch(&self, job_id: &str) -> Result<PathBuf, StorageError> {
+        self.package_batch_with_tags(job_id, None)
+    }
+
+    /// As above, but embeds the generated WD tags: injected into
+    /// ComicInfo.xml (<Genre>/<Tags>) and written verbatim as tags.json at
+    /// the archive root — readers keep searchable metadata after export.
+    pub fn package_batch_with_tags(
+        &self,
+        job_id: &str,
+        wd_tags: Option<&serde_json::Value>,
+    ) -> Result<PathBuf, StorageError> {
         let source = self.translated(job_id);
         let archive = self.archive(job_id);
         if !source.is_dir() {
@@ -229,6 +241,17 @@ impl Storage {
             }
 
             let meta_dir = self.meta(job_id);
+            let tag_names: Vec<String> = wd_tags
+                .and_then(|t| t.get("tags").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("tag").and_then(Value::as_str))
+                        .take(30)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut saw_comicinfo = false;
             if meta_dir.is_dir() {
                 let mut metas: Vec<PathBuf> = Vec::new();
                 collect_files(&meta_dir, &mut metas)?;
@@ -239,9 +262,32 @@ impl Storage {
                         .unwrap()
                         .to_string_lossy()
                         .replace('\\', "/");
+                    if entry == "ComicInfo.xml" && !tag_names.is_empty() {
+                        saw_comicinfo = true;
+                        let raw = std::fs::read_to_string(path).unwrap_or_default();
+                        let patched = inject_comicinfo_tags(&raw, &tag_names);
+                        zip.start_file(&entry, options)?;
+                        zip.write_all(patched.as_bytes())?;
+                        continue;
+                    }
                     zip.start_file(&entry, options)?;
                     let mut input = std::io::BufReader::new(File::open(path)?);
                     copy(&mut input, &mut zip)?;
+                }
+            }
+            if !tag_names.is_empty() {
+                if !saw_comicinfo {
+                    let xml = format!(
+                        "<?xml version=\"1.0\"?>\n<ComicInfo>\n  <Genre>{}</Genre>\n  <Tags>{}</Tags>\n</ComicInfo>\n",
+                        xml_escape(&tag_names.join(", ")),
+                        xml_escape(&tag_names.join(", "))
+                    );
+                    zip.start_file("ComicInfo.xml", options)?;
+                    zip.write_all(xml.as_bytes())?;
+                }
+                if let Some(t) = wd_tags {
+                    zip.start_file("tags.json", options)?;
+                    zip.write_all(serde_json::to_vec_pretty(t).unwrap_or_default().as_slice())?;
                 }
             }
             zip.finish()?;
@@ -261,7 +307,7 @@ impl Storage {
     }
 }
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Error> {
     for entry in std::fs::read_dir(dir)? {
@@ -273,4 +319,30 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), std::io::Erro
         }
     }
     Ok(())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Add <Genre>/<Tags> to an existing ComicInfo.xml (readers like Komga/Tachiyomi
+/// surface these), keeping any values the source archive already had.
+fn inject_comicinfo_tags(xml: &str, names: &[String]) -> String {
+    let Some(pos) = xml.rfind("</ComicInfo>") else {
+        return xml.to_string();
+    };
+    let joined = xml_escape(&names.join(", "));
+    let mut out = String::with_capacity(xml.len() + 1024);
+    out.push_str(&xml[..pos]);
+    if !xml.contains("<Genre>") {
+        out.push_str(&format!("\n  <Genre>{joined}</Genre>"));
+    }
+    if !xml.contains("<Tags>") {
+        out.push_str(&format!("\n  <Tags>{joined}</Tags>"));
+    }
+    out.push_str(&xml[pos..]);
+    out
 }

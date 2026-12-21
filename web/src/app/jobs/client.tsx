@@ -164,16 +164,21 @@ export default function JobDetailClient() {
     return () => clearInterval(timer);
   }, [load]);
 
-  const running = status && !['COMPLETED', 'FAILED'].includes(status.status);
+  // DRAFT projects are idle by design (stages run on demand), not running.
+  const running = status && !['COMPLETED', 'FAILED', 'DRAFT'].includes(status.status);
 
   // batch flow has no page grid anymore: when the job is done, this route
   // renders the editor directly (all per-page actions — edit, retry, compare
   // original — live inside it).
   useEffect(() => {
     if (editing || running) return;
-    const first = pages.find((p) => p.result);
+    // DRAFT projects have no translated results yet: open on the first
+    // untouched scan so the user can drive stages from the editor.
+    const first = status?.status === 'DRAFT'
+      ? pages.find((p) => p.original)
+      : pages.find((p) => p.result);
     if (first) setEditing(first);
-  }, [pages, editing, running]);
+  }, [pages, editing, running, status?.status]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -193,16 +198,16 @@ export default function JobDetailClient() {
   // the editor is a full page now, not an overlay: as soon as the job has a
   // result this route renders the editor directly (no job-detail wrapper
   // behind it, no popup transition)
-  if (editing?.result) {
+  if (editing?.result || (status?.status === 'DRAFT' && editing?.original)) {
     return (
       <PageEditor
         jobId={id}
         page={editing.key}
-        resultPath={editing.result.name}
+        resultPath={editing.result?.name ?? `originals/${editing.original!.name}`}
         initialFont={status?.fontFamily ?? undefined}
         pageList={pages
-          .filter((p) => p.result)
-          .map((p) => ({ key: p.key, name: p.result!.name }))}
+          .filter((p) => p.result || (status?.status === 'DRAFT' && p.original))
+          .map((p) => ({ key: p.key, name: p.result?.name ?? `originals/${p.original!.name}` }))}
         onSwitch={(item) => {
           const pg = pages.find((p) => p.key === item.key);
           if (pg) setEditing(pg);
@@ -296,7 +301,7 @@ export default function JobDetailClient() {
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
         <div className="h-full grid place-items-center">
           <p className="text-sm text-muted-foreground">
-            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'job gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
+            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'proyek gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
           </p>
         </div>
       </div>
@@ -304,7 +309,7 @@ export default function JobDetailClient() {
       {/* bottom status bar */}
       <footer className="h-7 shrink-0 border-t bg-card/50 px-3 flex items-center gap-4 text-xs text-muted-foreground">
         <span className="tabular-nums">{pages.length} {t('detail.pages')}</span>
-        {status && <span>· {status.status}</span>}
+        {status && <span>· {status.status === 'DRAFT' ? 'Project' : status.status}</span>}
         <span className="ml-auto tabular-nums">{id.slice(0, 8)}</span>
       </footer>
     </div>

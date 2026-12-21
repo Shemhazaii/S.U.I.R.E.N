@@ -33,6 +33,11 @@ pub fn routes(route: &mut Router) {
         // background diffusion-weight prefetch (engine-side, fire-and-forget)
         route.post("/v1/models/prefetch-diffusion", handlers::prefetch_diffusion);
 
+        // project import (extract only, no pipeline dispatch)
+        route
+            .post("/v1/translations/projects", handlers::create_project)
+            .middleware(LimitUploads::megabytes(50));
+
         // single-image translation
         route
             .post("/v1/translations", handlers::submit_single)
@@ -130,6 +135,7 @@ pub fn routes(route: &mut Router) {
             )
             .middleware(LimitBody::megabytes(4))
             .middleware(Timeout::after(route_secs(1_900)));
+        route.post("/v1/translations/batch/{jobId}/abort", handlers::abort_stage);
         route
             .post(
                 "/v1/translations/batch/{jobId}/retry/{page}",

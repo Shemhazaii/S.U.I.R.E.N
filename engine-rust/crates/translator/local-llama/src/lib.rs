@@ -31,7 +31,7 @@ use std::{
     num::NonZeroU32,
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
 };
@@ -70,6 +70,20 @@ static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 static MODEL: Mutex<Option<Arc<LlamaModel>>> = Mutex::new(None);
 /// Context size chosen by fit_params at load time (0 = not loaded yet).
 static FIT_N_CTX: AtomicU32 = AtomicU32::new(0);
+/// Koharu-style Stop: set by the engine when the user aborts a stage run.
+/// translate_all skips remaining chunks; generate stops mid-decode.
+static TRANSLATE_ABORT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_abort() {
+    TRANSLATE_ABORT.store(true, Ordering::Relaxed);
+}
+/// True + clears (one-shot so a later run starts clean).
+pub fn take_abort() -> bool {
+    TRANSLATE_ABORT.swap(false, Ordering::Relaxed)
+}
+pub fn aborted() -> bool {
+    TRANSLATE_ABORT.load(Ordering::Relaxed)
+}
 
 /// Unload the model (frees its VRAM). Called by the runtime at job start/end.
 pub fn release() {
@@ -79,6 +93,12 @@ pub fn release() {
             info!("local-llama: model unloaded, VRAM released");
         }
     }
+}
+
+/// Whether the GGUF already sits in-process — its GPU offload was fitted
+/// when it loaded, so callers should NOT evict other sessions "for it" again.
+pub fn is_loaded() -> bool {
+    MODEL.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
 /// (source, translation) pairs from pages translated earlier in this job;
@@ -171,6 +191,7 @@ fn generate_blocking(
     messages: &[(String, String)],
     max_tokens: u32,
     temperature: f32,
+    expect_lines: usize,
 ) -> anyhow::Result<String> {
     let (model, backend) = ensure_model()?;
     let n_ctx = FIT_N_CTX.load(Ordering::Relaxed).max(1024);
@@ -194,17 +215,40 @@ fn generate_blocking(
         tokens.len()
     );
 
-    let mut sampler = LlamaSampler::chain(
-        [
-            LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
-            LlamaSampler::dry(&model, 1.5, 1.0, 2, 64, ["\n"]),
-            LlamaSampler::top_k(40),
-            LlamaSampler::top_p(0.9, 1),
-            LlamaSampler::temp(temperature),
-            LlamaSampler::dist(42), // fixed seed: stable reruns
-        ],
-        false,
-    );
+    // Sampler cost dominates decode here (measured: ~2.4 ms/token GPU vs
+    // ~21 ms/token CPU for the whole chain; DRY adds little but never helps).
+    // Full-chapter control: fast = 41.3 tok/s decode wall, quality spot-check
+    // clean (even livelier SFX), shift-guard hits dropped 21 -> 6.
+    // "full" restores the original chain.
+    let sampler_kind = env_or("LOCAL_LLAMA_SAMPLER", "fast".to_string());
+    let mut sampler = if sampler_kind == "greedy" {
+        // argmax only — skips every logits transform (the ~21 ms/token CPU
+        // chain). Deterministic; pair with the degenerate-run safeguards.
+        LlamaSampler::chain([LlamaSampler::greedy()], false)
+    } else if sampler_kind == "fast" {
+        LlamaSampler::chain(
+            [
+                LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.9, 1),
+                LlamaSampler::temp(temperature),
+                LlamaSampler::dist(42), // fixed seed: stable reruns
+            ],
+            false,
+        )
+    } else {
+        LlamaSampler::chain(
+            [
+                LlamaSampler::penalties(n_vocab, 64, 1.15, 0.0, 0.0),
+                LlamaSampler::dry(&model, 1.5, 1.0, 2, 64, ["\n"]),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.9, 1),
+                LlamaSampler::temp(temperature),
+                LlamaSampler::dist(42), // fixed seed: stable reruns
+            ],
+            false,
+        )
+    };
     let mut cparams = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(n_ctx))
         .with_n_batch(512);
@@ -219,6 +263,7 @@ fn generate_blocking(
 
     // feed the prompt in n_batch chunks; logits only on the final token
     const N_BATCH: usize = 512;
+    let prefill_t = std::time::Instant::now();
     let mut batch = LlamaBatch::new(N_BATCH, 1);
     let mut fed = 0usize;
     while fed < tokens.len() {
@@ -233,6 +278,7 @@ fn generate_blocking(
             .map_err(|e| anyhow::anyhow!("local-llama prompt decode: {e}"))?;
         fed = end;
     }
+    let prefill_ms = prefill_t.elapsed().as_millis();
 
     let mut out: Vec<u8> = Vec::new();
     let mut pos = tokens.len() as i32;
@@ -240,21 +286,99 @@ fn generate_blocking(
     // classic sampler path: apply the chain to the LAST logits row of the
     // last decode (-1), independent of batch chunking
     let mut tok = sampler.sample(&ctx, -1);
+    // Hy-MT3 often skips EOS and rambles to the budget; parse_numbered
+    // then throws the excess away (~30 s/page burned on 8 GB cards).
+    // Stop as soon as the output carries MORE numbered prefixes than we
+    // asked for — the last requested line is finished by then.
+    let mut gen_tokens = 0usize;
+    let gen_t = std::time::Instant::now();
+    let mut gpu_us = 0u128;
+    let mut samp_us = 0u128;
     for _ in 0..budget {
         if vocab.is_eog(tok) {
             break;
         }
         out.extend_from_slice(&vocab.detokenize(&[tok], false, false));
+        gen_tokens += 1;
+        if expect_lines > 0 && gen_tokens % 16 == 0 {
+            if aborted() {
+                warn!("local-llama: decode aborted mid-chunk by user stop");
+                break;
+            }
+            let s = String::from_utf8_lossy(&out);
+            let (npre, tail) = numbered_prefix_stats(&s);
+            if npre > expect_lines {
+                break;
+            }
+            // (c) tail runaway: every requested line already has its
+            // prefix, and the LAST line keeps growing way past plausible
+            // length -> degenerate ramble, stop mid-stream.
+            if npre >= expect_lines && tail > 240 {
+                warn!("local-llama: tail runaway stop ({tail} bytes past last prefix)");
+                break;
+            }
+        }
         batch.clear();
         batch
             .add(tok, pos, &[0], true)
             .map_err(|e| anyhow::anyhow!("local-llama gen add: {e}"))?;
         pos += 1;
+        let t_dec = std::time::Instant::now();
         ctx.decode(&mut batch)
             .map_err(|e| anyhow::anyhow!("local-llama gen decode: {e}"))?;
+        gpu_us += t_dec.elapsed().as_micros();
+        let t_smp = std::time::Instant::now();
         tok = sampler.sample(&ctx, -1);
+        samp_us += t_smp.elapsed().as_micros();
+    }
+    // throughput instrumentation (head-to-head debugging vs Koharu)
+    {
+        let dec_ms = gen_t.elapsed().as_millis().max(1);
+        let pre_ms = prefill_ms.max(1);
+        info!(
+            "local-llama chunk: lines={} prefill={}ms ({} tok, {:.0} tok/s) decode={}ms ({} tok, {:.1} tok/s) gpu={}ms sampler={}ms",
+            expect_lines,
+            pre_ms,
+            tokens.len(),
+            tokens.len() as f64 / (pre_ms as f64 / 1000.0),
+            dec_ms,
+            gen_tokens,
+            gen_tokens as f64 / (dec_ms as f64 / 1000.0),
+            gpu_us / 1000,
+            samp_us / 1000,
+        );
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Count "<|N|>" numbered-line prefixes AND the byte distance after the
+/// last prefix (tail-runaway guard).
+fn numbered_prefix_stats(s: &str) -> (usize, usize) {
+    let b = s.as_bytes();
+    let mut n = 0usize;
+    let mut last_end = 0usize;
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'<' && b[i + 1] == b'|' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j + 1 < b.len() && b[j] == b'|' && b[j + 1] == b'>' {
+                n += 1;
+                i = j + 2;
+                last_end = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (n, b.len().saturating_sub(last_end))
+}
+
+/// Count "<|N|>" numbered-line prefixes in generated text (cheap scan).
+fn numbered_prefix_count(s: &str) -> usize {
+    numbered_prefix_stats(s).0
 }
 
 const SYSTEM_TEMPLATE: &str = "You are a professional translator for manga and visual novel content.\nYou translate text lines faithfully and naturally into {to_lang}, never censoring, omitting or adding content.\nYou always keep the exact \"<|number|>\" prefix of every line and never produce notes, explanations or translation steps.";
@@ -506,10 +630,20 @@ impl LocalLlamaTranslator {
         include_samples: bool,
     ) -> anyhow::Result<Vec<String>> {
         let messages = self.build_messages_with_samples(lines, to, include_samples);
-        let max_tokens = self.max_tokens;
+        // Adaptive budget: the fixed 1600 cap made the model decode ~6x
+        // past the end of a 16-line page (real output is one line per
+        // input). Size it from the request itself; the numbered-EOS rule
+        // in the prompt stops generation at the real end regardless.
+        const TOK_PER_CHAR: usize = 2;
+        let input_chars: usize = lines.iter().map(|l| l.len()).sum();
+        let adaptive = (48 * lines.len().max(1))
+            + input_chars * TOK_PER_CHAR
+            + 64;
+        let max_tokens = (adaptive as u32).clamp(64, self.max_tokens).max(1);
         let temperature = self.temperature;
+        let expect_lines = lines.len();
         let content = tokio::task::spawn_blocking(move || {
-            generate_blocking(&messages, max_tokens, temperature)
+            generate_blocking(&messages, max_tokens, temperature, expect_lines)
         })
         .await
         .map_err(|e| anyhow::anyhow!("local-llama task join: {e}"))??;
@@ -539,8 +673,32 @@ impl LocalLlamaTranslator {
         let mut out = Vec::with_capacity(query.len());
         let target_name = Self::lang_name(to);
         for (base, chunk) in query.chunks(self.lines_per_request).enumerate() {
+            if aborted() {
+                warn!("translate_all aborted at chunk base={base}");
+                break;
+            }
             match self.translate_batch(chunk, to).await {
                 Ok(mut translated) => {
+                    // Batch-shift guard: on repetitive SFX / short lines the
+                    // GGUF sometimes repeats the PREVIOUS line's answer (or
+                    // echoes the previous input) instead of translating, and
+                    // zip-alignment then silently shifts the batch
+                    // (observed: たぷぷっ♡ちゅぷ...♡ got たゅぷ...♡, and
+                    // にゅぷっ♡ got the previous output). Blank such lines —
+                    // the missing-line path below re-runs them solo.
+                    for i in 1..chunk.len() {
+                        let cur = translated.get(i).map(|s| s.trim().to_owned()).unwrap_or_default();
+                        if cur.is_empty() {
+                            continue;
+                        }
+                        let prev_tr = translated.get(i - 1).map(|s| s.trim().to_owned()).unwrap_or_default();
+                        if (!prev_tr.is_empty() && cur == prev_tr) || cur == chunk[i - 1].trim() {
+                            warn!("batch shift at line {}: repeated previous output/input; retrying solo", base * self.lines_per_request + i + 1);
+                            if let Some(slot) = translated.get_mut(i) {
+                                *slot = String::new();
+                            }
+                        }
+                    }
                     for (i, orig) in chunk.iter().enumerate() {
                         if translated.get(i).map_or(true, |t| t.trim().is_empty()) {
                             warn!(
@@ -606,8 +764,9 @@ impl LocalLlamaTranslator {
                 ("user".to_owned(), numbered),
             ];
             let max_tokens = self.max_tokens;
+            let expect_lines = chunk.len();
             let content = tokio::task::spawn_blocking(move || {
-                generate_blocking(&messages, max_tokens, 0.1)
+                generate_blocking(&messages, max_tokens, 0.1, expect_lines)
             })
             .await
             .map_err(|e| anyhow::anyhow!("local-llama proofread task join: {e}"))?;
