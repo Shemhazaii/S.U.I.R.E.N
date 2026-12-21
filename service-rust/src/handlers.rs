@@ -3037,7 +3037,7 @@ pub async fn autotag(
 
     let mut doc = match tags_from_archive_meta(&storage.meta(&job_id)) {
         Some(parsed) => parsed,
-        None => match run_taggerd(&storage, &target).await {
+        None => match run_taggerd(&storage, &registry, &job_id, &target).await {
             Ok(doc) => doc,
             Err(e) => {
                 warn!("auto-tag failed for job {job_id}: {e}");
@@ -3229,7 +3229,7 @@ fn find_meta_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// Spawn the WD tagger sidecar (engine-rust taggerd) and map its
 /// entry-level aggregate to the stored camelCase shape.
-async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> {
+async fn run_taggerd(storage: &Storage, registry: &Registry, job_id: &str, target: &Path) -> Result<Value, String> {
     let bin = resolve_taggerd(storage).ok_or("taggerd binary not found (set TAGGERD_PATH)")?;
     // base_util root_path() falls back to CWD: run from the engine root so
     // the tagger finds/installs models under <engine>/models/tagger/.
@@ -3244,20 +3244,80 @@ async fn run_taggerd(storage: &Storage, target: &Path) -> Result<Value, String> 
             cmd.env("ORT_DYLIB_PATH", dylib);
         }
     }
-    let out = timeout(Duration::from_secs(1_140), cmd.output())
-        .await
-        .map_err(|_| "taggerd timed out".to_string())?
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("spawn taggerd: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail = err
-            .lines()
+    let mut so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
+    let (stdout, status, err_tail) = match timeout(
+        Duration::from_secs(1_140),
+        async {
+            let mut lines = BufReader::new(se).lines();
+            let mut err_tail: Vec<String> = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("MODELDL\t") {
+                    // <label>\t<done>\t<total> bytes — drive the library's
+                    // model_download byte bar so a cold tagger model is visible.
+                    let mut it = rest.split('\t');
+                    it.next();
+                    if let (Some(d), Some(t)) = (it.next(), it.next()) {
+                        if let (Ok(d), Ok(t)) = (d.parse::<i64>(), t.parse::<i64>()) {
+                            registry.update(job_id, |j| {
+                                j.current_stage = Some("model_download".into());
+                                j.current_step = d;
+                                j.current_total_steps = t;
+                            });
+                        }
+                    }
+                } else if !line.trim().is_empty() {
+                    if err_tail.len() >= 6 {
+                        err_tail.remove(0);
+                    }
+                    err_tail.push(line);
+                }
+            }
+            let mut buf = Vec::new();
+            so.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+            let st = child.wait().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((buf, st, err_tail))
+        },
+    )
+    .await
+    {
+        Ok(res) => res.map_err(|e| format!("taggerd io: {e}"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            registry.update(job_id, |j| {
+                if j.current_stage.as_deref() == Some("model_download") {
+                    j.current_stage = None;
+                    j.current_step = 0;
+                    j.current_total_steps = 0;
+                }
+            });
+            return Err("taggerd timed out".to_string());
+        }
+    };
+    registry.update(job_id, |j| {
+        if j.current_stage.as_deref() == Some("model_download") {
+            j.current_stage = None;
+            j.current_step = 0;
+            j.current_total_steps = 0;
+        }
+    });
+    if !status.success() {
+        let tail = err_tail
+            .iter()
             .rev()
-            .find(|l| !l.trim().is_empty() && !l.contains("[ORT]"))
-            .unwrap_or("no stderr");
-        return Err(format!("taggerd exited {}: {}", out.status, tail));
+            .find(|l| !l.contains("[ORT]"))
+            .cloned()
+            .unwrap_or_else(|| "no stderr".into());
+        return Err(format!("taggerd exited {status}: {tail}"));
     }
-    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+    let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&stdout))
         .map_err(|e| format!("taggerd JSON: {e}"))?;
     let entry = parsed
         .get("entry")
