@@ -15,7 +15,7 @@ config = { workspace = true, features = [
     "yaml",
 ] }
 serde = { workspace = true, features = ["derive"] }
-opencv = { workspace = true, features = ["imgproc"] }
+opencv = { workspace = true, features = ["imgproc", "photo"] }
 interface-detector.workspace = true
 interface-upscaler.workspace = true
 interface-inpainter.workspace = true

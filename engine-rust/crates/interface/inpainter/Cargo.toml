@@ -8,3 +8,4 @@ interface-image.workspace = true
 anyhow.workspace = true
 interface-model.workspace = true
 async-trait.workspace = true
+opencv = { workspace = true, features = ["imgproc", "photo"] }

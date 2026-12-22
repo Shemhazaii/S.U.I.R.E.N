@@ -61,6 +61,11 @@ pub struct Detection {
     /// the unioned `bubbles` mask, so touching/overlapping balloons stay
     /// separate objects.
     pub bubble_instances: Vec<Mask>,
+    /// Per-panel instance masks (class-aware detectors only). The tiered
+    /// cleanup clips its ring sampling to the containing balloon/panel and
+    /// windows never cross a panel boundary (Koharu's place-aware cascade),
+    /// which requires knowing the panel objects, not just their union.
+    pub panel_instances: Vec<Mask>,
     /// True when the detector's `textlines` are whole lettering BLOCKS the
     /// model reads as one unit (RF-DETR's text class), not individual text
     /// lines (DBNet & friends). Block-level outputs must not be re-joined by
@@ -79,6 +84,7 @@ impl Detection {
             bubbles: None,
             onomatopoeia: None,
             bubble_instances: Vec::new(),
+            panel_instances: Vec::new(),
             block_level_regions: false,
         }
     }
@@ -123,6 +129,7 @@ pub trait Detector: Model {
         let mut bubbles = det.bubbles;
         let mut onomatopoeia = det.onomatopoeia;
         let mut bubble_instances = det.bubble_instances;
+        let mut panel_instances = det.panel_instances;
         let block_level_regions = det.block_level_regions;
 
         if pp_opt.auto_rotate {
@@ -155,6 +162,10 @@ pub trait Detector: Model {
                 .into_iter()
                 .map(|b| img_processor.remove_border_mask(b, w, h))
                 .collect();
+            panel_instances = panel_instances
+                .into_iter()
+                .map(|b| img_processor.remove_border_mask(b, w, h))
+                .collect();
         }
 
         if pp_opt.rotate {
@@ -163,6 +174,10 @@ pub trait Detector: Model {
             bubbles = bubbles.map(|b| img_processor.rotate_left_mask(b));
             onomatopoeia = onomatopoeia.map(|b| img_processor.rotate_left_mask(b));
             bubble_instances = bubble_instances
+                .into_iter()
+                .map(|b| img_processor.rotate_left_mask(b))
+                .collect();
+            panel_instances = panel_instances
                 .into_iter()
                 .map(|b| img_processor.rotate_left_mask(b))
                 .collect();
@@ -190,6 +205,7 @@ pub trait Detector: Model {
             bubbles,
             onomatopoeia,
             bubble_instances,
+            panel_instances,
             block_level_regions,
         })
     }

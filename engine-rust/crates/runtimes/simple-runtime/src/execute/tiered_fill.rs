@@ -6,21 +6,26 @@
 // ring fills the component directly, and only what remains goes to the model.
 
 use interface_image::{Mask, RawImage};
+use opencv::core::{MatExprTraitConst, MatTrait, MatTraitConst};
 
 /// How far past the mask the sampled ring reaches.
 const RING_DILATION: i64 = 5;
 /// Flat tier: every ring sample within this many levels of the ring median.
 const FLAT_MAX_DEV: i64 = 16;
 /// Flat tier (lenient arm): mean ring deviation at most this...
-const FLAT_MEAN_DEV: f64 = 4.0;
+/// (Koharu's cleanup gate: mean 10, hard cap 64 — tighter gates push
+/// Western books' spotty flat fills to the model for no gain.)
+const FLAT_MEAN_DEV: f64 = 10.0;
 /// ...with no ring sample further than this from the median.
-const FLAT_HARD_MAX: i64 = 32;
-/// Gradient tier: residual RMS after a plane fit to the ring.
-const PLANE_RMS: f64 = 8.0;
-/// Gradient tier: no ring sample may deviate more than this from the plane.
-const PLANE_MAX: i64 = 32;
-/// Components larger than this are left to the model outright.
-const MAX_COMPONENT_PX: usize = 250_000;
+const FLAT_HARD_MAX: i64 = 64;
+/// Gradient tier: mean ring deviation from a plane fitted to the ring...
+const PLANE_MEAN_DEV: f64 = 10.0;
+/// ...with no ring sample further than this from the plane.
+const PLANE_HARD_MAX: i64 = 64;
+/// Components larger than this are left to the model outright. Koharu
+/// budgets one model window at a megapixel, so model-free fill goes the
+/// same width; bigger masks are page-wide art, not lettering.
+const MAX_COMPONENT_PX: usize = 1_000_000;
 /// Cap ring samples so huge boxes stay cheap.
 const MAX_RING_SAMPLES: usize = 20_000;
 
@@ -35,8 +40,111 @@ pub struct TieredPlan {
     pub hard_count: usize,
 }
 
+/// Page pixels resolved to layout objects (Koharu's places): each pixel maps
+/// to the id of the balloon/panel instance containing it (-1 = none). Ring
+/// sampling then stays inside the component's own container — the balloon
+/// stroke and the neighbouring art stop poisoning the gate, exactly like
+/// Koharu's `places()` walk over Panel/Balloon/Block.
+pub struct Places {
+    pub bubble: Vec<i16>,
+    pub panel: Vec<i16>,
+}
+
+/// Which object's interior bounds a component's ring.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Global,
+    Bubble(i16),
+    Panel(i16),
+}
+
+fn rasterize(instances: &[Mask], n: usize) -> Vec<i16> {
+    let mut ids = vec![-1i16; n];
+    for (i, m) in instances.iter().enumerate() {
+        if m.data.len() != n {
+            continue;
+        }
+        for (p, v) in m.data.iter().enumerate() {
+            if *v > 127 {
+                ids[p] = i as i16;
+            }
+        }
+    }
+    ids
+}
+
+impl Places {
+    pub fn new(bubbles: &[Mask], panels: &[Mask], n: usize) -> Places {
+        Places {
+            bubble: rasterize(bubbles, n),
+            panel: rasterize(panels, n),
+        }
+    }
+
+    pub fn empty(n: usize) -> Places {
+        Places {
+            bubble: vec![-1i16; n],
+            panel: vec![-1i16; n],
+        }
+    }
+
+    /// The component votes its container from the objects its own pixels
+    /// sit in; balloons win over panels, like Koharu's place walk.
+    fn container(
+        &self,
+        labels: &[i32],
+        id: i32,
+        (x0, y0, x1, y1): (i64, i64, i64, i64),
+        w: i64,
+    ) -> Container {
+        let mut bvotes: Vec<(i16, u32)> = Vec::new();
+        let mut pvotes: Vec<(i16, u32)> = Vec::new();
+        for y in y0..=y1 {
+            let row = (y * w) as usize;
+            for x in x0..=x1 {
+                let p = row + x as usize;
+                if labels[p] != id {
+                    continue;
+                }
+                let b = self.bubble[p];
+                if b >= 0 {
+                    match bvotes.iter_mut().find(|(k, _)| *k == b) {
+                        Some(e) => e.1 += 1,
+                        None => bvotes.push((b, 1)),
+                    }
+                    continue;
+                }
+                let q = self.panel[p];
+                if q >= 0 {
+                    match pvotes.iter_mut().find(|(k, _)| *k == q) {
+                        Some(e) => e.1 += 1,
+                        None => pvotes.push((q, 1)),
+                    }
+                }
+            }
+        }
+        if let Some((b, _)) = bvotes.into_iter().max_by_key(|e| e.1) {
+            return Container::Bubble(b);
+        }
+        if let Some((q, _)) = pvotes.into_iter().max_by_key(|e| e.1) {
+            return Container::Panel(q);
+        }
+        Container::Global
+    }
+
+    fn holds(&self, c: Container, p: usize) -> bool {
+        match c {
+            Container::Global => true,
+            Container::Bubble(b) => self.bubble[p] == b,
+            Container::Panel(q) => self.panel[p] == q,
+        }
+    }
+}
+
 /// Split `mask` into components and resolve the easy ones without a model.
-pub fn plan_cleanup(img: &RawImage, mask: &Mask) -> TieredPlan {
+/// `places` (balloon/panel instances from the layout detector) clips each
+/// component's ring to its own container, Koharu-style.
+pub fn plan_cleanup(img: &RawImage, mask: &Mask, places: Option<&Places>) -> TieredPlan {
     let w = img.width as i64;
     let h = img.height as i64;
     let n = (w * h) as usize;
@@ -95,7 +203,7 @@ pub fn plan_cleanup(img: &RawImage, mask: &Mask) -> TieredPlan {
         let decided = if *size > MAX_COMPONENT_PX {
             false
         } else {
-            fill_component(img, &mut base, &mask.data, binary.as_slice(), &labels, id as i32, (*x0, *y0, *x1, *y1))
+            fill_component(img, &mut base, &mask.data, binary.as_slice(), &labels, id as i32, (*x0, *y0, *x1, *y1), places)
         };
         if decided {
             easy += 1;
@@ -134,11 +242,16 @@ fn fill_component(
     labels: &[i32],
     id: i32,
     (x0, y0, x1, y1): (i64, i64, i64, i64),
+    places: Option<&Places>,
 ) -> bool {
     let w = img.width as i64;
     let h = img.height as i64;
 
-    // Ring: unmasked pixels within RING_DILATION of the component bbox.
+    // Ring: unmasked pixels within RING_DILATION of the component bbox,
+    // clipped to the component's own balloon/panel when places are known.
+    let container = places
+        .map(|pl| pl.container(labels, id, (x0, y0, x1, y1), w))
+        .unwrap_or(Container::Global);
     let rx0 = (x0 - RING_DILATION).max(0);
     let ry0 = (y0 - RING_DILATION).max(0);
     let rx1 = (x1 + RING_DILATION).min(w - 1);
@@ -160,7 +273,7 @@ fn fill_component(
                 continue;
             }
             let p = (y * w + x) as usize;
-            if mask_data[p] <= 127 {
+            if mask_data[p] <= 127 && places.map(|pl| pl.holds(container, p)).unwrap_or(true) {
                 ring.push((x, y));
             }
         }
@@ -198,7 +311,8 @@ fn fill_component(
     }
 
     // Tier 2: smooth gradient. Least-squares plane per channel fitted to the
-    // ring; fill by iterating neighbours (harmonic continuation of the ring).
+    // ring decides; the fill itself is Telea fast marching (Koharu's smooth
+    // tier), so curved gradients carry their own shape instead of banding.
     let mut coeffs = [[0f64; 4]; 3];
     let mut plane_ok = true;
     for c in 0..3 {
@@ -219,21 +333,26 @@ fn fill_component(
             plane_ok = false;
             break;
         };
-        let (mut sum2, mut max_abs) = (0f64, 0i64);
+        let (mut sum_abs, mut max_abs) = (0f64, 0i64);
         for &(x, y) in ring.iter() {
             let v = img.data[(y * w + x) as usize * 3 + c] as f64;
             let pred = sol[0] * x as f64 + sol[1] * y as f64 + sol[2];
             let d = v - pred;
-            sum2 += d * d;
+            sum_abs += d.abs();
             max_abs = max_abs.max(d.abs() as i64);
         }
-        if (sum2 / ring.len() as f64).sqrt() > PLANE_RMS || max_abs > PLANE_MAX {
+        if sum_abs / ring.len() as f64 > PLANE_MEAN_DEV || max_abs > PLANE_HARD_MAX {
             plane_ok = false;
             break;
         }
         coeffs[c] = [sol[0], sol[1], sol[2], 0.0];
     }
     if plane_ok {
+        if telea_fill(base, labels, id, (x0, y0, x1, y1)) {
+            return true;
+        }
+        // OpenCV refused (odd geometry or a binding failure): a plane fill
+        // still honors the gate the ring just passed.
         paint_component(base, labels, id, (x0, y0, x1, y1), |x, y, c| {
             coeffs[c][0] * x as f64 + coeffs[c][1] * y as f64 + coeffs[c][2]
         });
@@ -241,6 +360,69 @@ fn fill_component(
     }
 
     false
+}
+
+/// Fill one component with Telea fast marching over a crop of its bbox, as
+/// Koharu's smooth tier does; plane values only decide the gate. Returns
+/// false only when the OpenCV binding refuses, so the caller can fall back.
+fn telea_fill(
+    base: &mut RawImage,
+    labels: &[i32],
+    id: i32,
+    (x0, y0, x1, y1): (i64, i64, i64, i64),
+) -> bool {
+    let w = base.width as i64;
+    let cw = (x1 - x0 + 1) as usize;
+    let chh = (y1 - y0 + 1) as usize;
+    let mut crop = vec![0u8; cw * chh * 3];
+    let mut mvec = vec![0u8; cw * chh];
+    for y in 0..chh {
+        let src = ((y0 + y as i64) * w + x0) as usize;
+        crop[y * cw * 3..(y + 1) * cw * 3].copy_from_slice(&base.data[src * 3..src * 3 + cw * 3]);
+        for x in 0..cw {
+            if labels[src + x] == id {
+                mvec[y * cw + x] = 255;
+            }
+        }
+    }
+    let mut src = match opencv::core::Mat::zeros(chh as i32, cw as i32, opencv::core::CV_8UC3)
+        .and_then(|e| e.to_mat())
+    {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let mut msk = match opencv::core::Mat::zeros(chh as i32, cw as i32, opencv::core::CV_8UC1)
+        .and_then(|e| e.to_mat())
+    {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    // Freshly allocated single-block Mats are contiguous.
+    unsafe {
+        std::ptr::copy_nonoverlapping(crop.as_ptr(), src.data_mut(), crop.len());
+        std::ptr::copy_nonoverlapping(mvec.as_ptr(), msk.data_mut(), mvec.len());
+    }
+    let mut dst = opencv::core::Mat::default();
+    if opencv::photo::inpaint(&src, &msk, &mut dst, 5.0, opencv::photo::INPAINT_TELEA).is_err() {
+        return false;
+    }
+    if dst.rows() != chh as i32 || dst.cols() != cw as i32 || dst.channels() != 3 {
+        return false;
+    }
+    let out = base_util::opencv_utils::as_slice::<u8>(&mut dst);
+    for y in 0..chh {
+        for x in 0..cw {
+            let p = ((y0 + y as i64) * w + x0 + x as i64) as usize;
+            if labels[p] != id {
+                continue;
+            }
+            let d = (y * cw + x) * 3;
+            for c in 0..3 {
+                base.data[p * 3 + c] = out[d + c];
+            }
+        }
+    }
+    true
 }
 
 fn paint_component(
@@ -339,7 +521,7 @@ mod tests {
     fn flat_region_is_filled_without_model() {
         let img = flat_img();
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 0, "flat ring should not need the model");
         assert_eq!(plan.easy, 1);
         assert!(!plan.hard.data.iter().any(|&v| v > 0));
@@ -368,7 +550,7 @@ mod tests {
             channels: 3,
         };
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 1, "checkerboard ring needs the model");
         assert_eq!(plan.easy, 0);
         assert!(plan.hard.data.iter().any(|&v| v > 0));
@@ -394,13 +576,90 @@ mod tests {
             channels: 3,
         };
         let mask = mask_rect(128, 128, 40, 40, 90, 60);
-        let plan = plan_cleanup(&img, &mask);
+        let plan = plan_cleanup(&img, &mask, None);
         assert_eq!(plan.hard_count, 0, "smooth gradient ring should not need the model");
         // Interior should be close to the gradient value at that pixel.
         let (px, py) = (60usize, 50usize);
         let o = (py * 128 + px) * 3;
         let want = (px + py).min(250) as i32;
         assert!((plan.base.data[o] as i32 - want).abs() <= 12);
+    }
+
+    #[test]
+    fn spotty_flat_ring_fills_without_model() {
+        // Koharu's lenient flat arm: a few ring outliers up to 64 levels off
+        // the median, mean under 10, must fill without the model. Tighter
+        // gates sent Western balloons' speckled paper to LaMa for no gain.
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![240u8; (w as usize) * (h as usize) * 3];
+        for (x, y) in [
+            (36usize, 36usize),
+            (37, 36),
+            (36, 37),
+            (93, 63),
+            (92, 63),
+            (93, 62),
+            (64, 36),
+            (65, 36),
+        ] {
+            let o = (y * w as usize + x) * 3;
+            for c in 0..3 {
+                data[o + c] = 180;
+            }
+        }
+        let img = RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        };
+        let mask = mask_rect(128, 128, 40, 40, 90, 60);
+        let plan = plan_cleanup(&img, &mask, None);
+        assert_eq!(plan.hard_count, 0, "speckled flat ring must not need the model");
+        let o = (50 * 128 + 60) * 3;
+        assert!(plan.base.data[o] > 200);
+    }
+
+    #[test]
+    fn balloon_ring_clips_to_bubble_and_fills() {
+        // Western layout: lettering close to the balloon edge, dark busy art
+        // outside it. A global ring crosses the edge, mixes balloon white with
+        // art, and hands the region to the model — with places the ring is
+        // clipped to the balloon interior and the region fills flat.
+        let (w, h) = (128u16, 128u16);
+        let mut data = vec![40u8; (w as usize) * (h as usize) * 3];
+        for y in 30..70 {
+            // balloon interior
+            for x in 30..70 {
+                let o = (y * w as usize + x) * 3;
+                for c in 0..3 {
+                    data[o + c] = 240;
+                }
+            }
+        }
+        for y in 45..76 {
+            for x in 50..66 {
+                let o = (y * w as usize + x) * 3;
+                for c in 0..3 {
+                    data[o + c] = 15;
+                }
+            }
+        }
+        let img = RawImage {
+            data,
+            width: w,
+            height: h,
+            channels: 3,
+        };
+        let mask = mask_rect(128, 128, 50, 45, 66, 76);
+        let plan = plan_cleanup(&img, &mask, None);
+        assert_eq!(plan.hard_count, 1, "unguided ring samples the art: model tier");
+        let bubble = mask_rect(128, 128, 30, 30, 70, 70);
+        let places = Places::new(&[bubble], &[], (w as usize) * (h as usize));
+        let plan = plan_cleanup(&img, &mask, Some(&places));
+        assert_eq!(plan.hard_count, 0, "ring clipped to the balloon: flat fill");
+        let o = (60 * 128 + 58) * 3;
+        assert!(plan.base.data[o] > 200);
     }
 }
 

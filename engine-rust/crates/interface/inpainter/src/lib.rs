@@ -60,7 +60,46 @@ pub trait Inpainter: Model {
 }
 
 pub fn remove_mask_area(image: RawImage, mask: &Mask) -> RawImage {
+    // The reference LaMa servers (manga-image-translator, Koharu) never hand
+    // the model a black hole: they pre-erase with cv2 INPAINT_TELEA. A black
+    // fill poisons FFC's global features on small holes over mid-gray art —
+    // Large then saturates its output to flat white (255 const) around white
+    // swooshes/gutters. TELEA smears the surrounding colors into the hole, so
+    // LaMa refines gray→gray instead of pasting white.
+    // SUIREN_LAMA_FILL=black restores the old flat-black pre-fill for A/B.
+    let black = std::env::var("SUIREN_LAMA_FILL").map(|v| v == "black").unwrap_or(false);
+    if !black {
+        if let Some(data) = telea_erase(&image, mask) {
+            return RawImage { data, width: image.width, height: image.height, channels: 3 };
+        }
+    }
     colorize_mask_area(image, mask, [0, 0, 0])
+}
+
+fn telea_erase(image: &RawImage, mask: &Mask) -> Option<Vec<u8>> {
+    use opencv::{core, prelude::*};
+    let (w, h) = (image.width as usize, image.height as usize);
+    if mask.width as usize != w || mask.height as usize != h || mask.data.len() != w * h {
+        return None;
+    }
+    let mut src = core::Mat::zeros(h as i32, w as i32, core::CV_8UC3).ok()?.to_mat().ok()?;
+    let mut msk = core::Mat::zeros(h as i32, w as i32, core::CV_8UC1).ok()?.to_mat().ok()?;
+    // Freshly allocated single-block Mats are contiguous (tiered_fill pattern).
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.data.as_ptr(), src.data_mut(), image.data.len());
+        std::ptr::copy_nonoverlapping(mask.data.as_ptr(), msk.data_mut(), mask.data.len());
+    }
+    let mut dst = core::Mat::default();
+    // Same radius the reference servers use (cv2.inpaint(..., 3, TELEA)).
+    opencv::photo::inpaint(&src, &msk, &mut dst, 3.0, opencv::photo::INPAINT_TELEA).ok()?;
+    if dst.rows() != h as i32 || dst.cols() != w as i32 || dst.channels() != 3 {
+        return None;
+    }
+    let p = dst.data();
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(p as *const u8, w * h * 3) }.to_vec())
 }
 
 pub fn colorize_mask_area(mut image: RawImage, mask: &Mask, color: [u8; 3]) -> RawImage {

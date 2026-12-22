@@ -52,6 +52,13 @@ pub struct InpainterSettings {
     /// is used anyway.
     #[serde(default = "windowed_inpaint_default")]
     pub windowed_inpaint: bool,
+    /// Koharu's generative-fill shape: with an edit model (Qwen-Edit / FLUX),
+    /// run the windowed path instead of one page pass, and keep each redrawn
+    /// window whole rather than only its masked pixels. Off by default — the
+    /// diffusion sidecars cost minutes per window. Requires layout instances
+    /// (windows are clamped to panel objects before the model touches them).
+    #[serde(default = "edit_windows_default")]
+    pub edit_windows: bool,
 }
 
 fn tiered_cleanup_default() -> bool {
@@ -60,6 +67,10 @@ fn tiered_cleanup_default() -> bool {
 
 fn windowed_inpaint_default() -> bool {
     true
+}
+
+fn edit_windows_default() -> bool {
+    false
 }
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 pub enum Mask {
@@ -83,6 +94,7 @@ impl Default for InpainterSettings {
             variant: None,
             tiered_cleanup: true,
             windowed_inpaint: true,
+            edit_windows: false,
         }
     }
 }

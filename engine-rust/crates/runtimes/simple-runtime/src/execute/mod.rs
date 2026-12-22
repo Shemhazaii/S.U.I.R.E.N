@@ -47,6 +47,7 @@ pub struct PageState {
     pub textblocks: Vec<TextBlock>,
     pub bubble_mask: Option<Mask>,
     pub bubble_instances: Vec<Mask>,
+    pub panel_instances: Vec<Mask>,
     pub ono_mask: Option<Mask>,
 }
 
@@ -112,6 +113,7 @@ impl Models {
         let mask = det.mask;
         let bubble_mask = det.bubbles;
         let bubble_instances = det.bubble_instances;
+        let panel_instances = det.panel_instances;
         let balloon_edges =
             ::textline_merge::BalloonEdges::from_instances(&bubble_instances, img.width, img.height);
         let ono_mask = det.onomatopoeia;
@@ -228,6 +230,7 @@ impl Models {
             textblocks,
             bubble_mask,
             bubble_instances,
+            panel_instances,
             ono_mask,
         }))
     }
@@ -278,6 +281,7 @@ impl Models {
             textblocks,
             bubble_mask,
             bubble_instances,
+            panel_instances,
             ono_mask,
         } = page;
 
@@ -864,7 +868,7 @@ impl Models {
         let upscaled_img = Arc::new(upscaled_img);
 
         let (inpainted, mask) = self
-            .run_inpainter(&upscaled_img, mask, mask_refined, &config.inpainter, &ip)
+            .run_inpainter(&upscaled_img, mask, mask_refined, &config.inpainter, &ip, &bubble_instances, &panel_instances)
             .await?;
 
         let inpainted = inpainted.add_a(mask.data);
