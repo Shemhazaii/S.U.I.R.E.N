@@ -15,10 +15,33 @@ impl Models {
         ip: &ImageProcessor,
     ) -> anyhow::Result<Detection> {
         info!("Run Detector: {:?}", config.detector);
-        let det = self
+        let det = match self
             .get_detector(config.detector)
             .detect(img, config.preprocessor, config.options, ip)
-            .await?;
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                // RfDetr is the stack default but its ONLY usable asset is
+                // the 1920px TRT export (the CPU ONNX export was never
+                // published — the "model" slot holds upstream safetensors).
+                // If a GPU hiccup takes TRT out, fail the page or keep the
+                // pipeline moving on DBNet. Default: keep moving; set
+                // SUIREN_DETECTOR_FALLBACK=0 to surface the hard error.
+                let keep_going = matches!(config.detector, crate::settings::Detector::RfDetr)
+                    && std::env::var("SUIREN_DETECTOR_FALLBACK")
+                        .map_or(true, |v| !v.eq_ignore_ascii_case("0"));
+                if !keep_going {
+                    return Err(e);
+                }
+                log::warn!(
+                    "RfDetr unavailable ({e:#}); falling back to DBNet for this run"
+                );
+                self.get_detector(crate::settings::Detector::DBNet)
+                    .detect(img, config.preprocessor, config.options, ip)
+                    .await?
+            }
+        };
         info!("Detector found {} text areas", det.textlines.len());
         Ok(det)
     }

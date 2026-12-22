@@ -139,7 +139,12 @@ impl ModelLoad for RfDetrDetector {
         // a 15.8 GB activation buffer at 1920 (measured 2026-12-13, 8 GB
         // card) — CUDA is not an option for either ONNX resolution here.
         // 1920 accuracy requires TRT's fused attention (see module docs).
-        let s = AsyncSessionPool::commit_from_file(new_session(&[])?, &p, 2)?;
+        let s = AsyncSessionPool::commit_from_file(new_session(&[])?, &p, 2)
+            .map_err(|e| anyhow::anyhow!(
+                "rfdetr: GPU (TensorRT) session unavailable AND the CPU fallback model is unusable ({e:#}). \
+                 RF-DETR on this machine requires the TensorRT runtime pack; check the TRT log lines above. \
+                 Alternatively pick DBNet as the detector in Settings."
+            ))?;
         self.res.store(RES_CPU, Ordering::Relaxed);
         *self.model.write().await = Some(s);
         Ok(self.get_model().await.expect("set before"))
