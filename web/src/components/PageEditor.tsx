@@ -1798,8 +1798,8 @@ export default function PageEditor({
               <Wand2 className="size-3.5" />
             </Button>
             <div className="relative" ref={stageMenuRef}>
-              // run button lives OUTSIDE the popover: the checkbox/model
-              // selections persist, so repeat runs never reopen the submenu
+              {/* run button lives OUTSIDE the popover: the checkbox/model
+                  selections persist, so repeat runs never reopen the submenu */}
               <Button
                 size="icon-sm"
                 variant="outline"
