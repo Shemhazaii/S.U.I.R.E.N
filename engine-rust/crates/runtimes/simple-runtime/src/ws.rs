@@ -1372,6 +1372,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     b.text = o.text.clone();
                     b.source_text = o.source_text.clone();
                     b.translations = o.translations.clone();
+                    // Review-stub default is skip_translate=true; a box the
+                    // user (or a previous OCR pass) already cleared for
+                    // translation must stay translated-in-eligible, or a
+                    // translate-only rerun silently drops every carried box.
+                    b.skip_translate = o.skip_translate;
                     b.font_size = o.font_size;
                     b.fixed_size = o.fixed_size;
                     b.angle = o.angle;
@@ -1652,6 +1657,16 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 // translations assert; the stage panel replaces the previous
                 // machine translation by design.
                 b.translations.clear();
+                // skip_translate=true only ever comes from engine review
+                // stubs (detect placeholders, sub-threshold review gates) —
+                // the editor has no toggle for it. A stub that has since
+                // grown real text (carried over, OCR'd, or typed) must join
+                // the translation run; only genuinely text-less placeholders
+                // stay skipped, else a translate-only rerun silently
+                // translates "some" blocks and strands the rest.
+                if b.skip_translate && !b.text.trim().is_empty() {
+                    b.skip_translate = false;
+                }
             }
             blocks = models
                 .run_translators(blocks, &settings.translator)
