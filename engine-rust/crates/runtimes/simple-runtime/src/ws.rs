@@ -1836,13 +1836,12 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
     // Per-job OCR backend: an explicit "ocr" on the WS cmd (sent by the
     // upload form's OCR selector) always wins; otherwise pick by source
     // language — MangaOcr only works on CJK lettering and hallucinates
-    // kana over Western/English text, so non-CJK sources get Tesseract.
+    // kana over Western/English text. Since 2026-12 the stack default for
+    // EVERY source language is HayaiOCR (best on both scripts here).
     let ocr: Value = match cmd.get("ocr").and_then(|v| v.as_str()).unwrap_or("") {
-        s if s.is_empty() && cjk => json!("MangaOcr"),
-        s if s.is_empty() => {
-            info!("source_lang={src} — non-CJK source, defaulting OCR to Tesseract");
-            json!("Tesseract")
-        }
+        // Stack default (2026-12, user request): HayaiOCR for every source
+        // language — cleanest on both CJK lettering and Western hand-lettering.
+        s if s.is_empty() => json!("Hayai"),
         "tesseract" => json!("Tesseract"),
         "master" => json!("Master"),
         "mangaocr" | "manga_ocr" | "mocr" => json!("MangaOcr"),
@@ -1852,23 +1851,23 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         "ctc48px" => json!("Ctc48px"),
         "native" => json!("Native"),
         other => {
-            warn!("unknown ocr={other:?} — falling back to source-language default");
-            if cjk { json!("MangaOcr") } else { json!("Tesseract") }
+            warn!("unknown ocr={other:?} — falling back to Hayai");
+            json!("Hayai")
         }
     };
 
-    // Per-job detector: "rfdetr" switches to the RF-DETR comic-layout model
-    // (whole text blocks + bubbles, strong on Western lettering); default
-    // stays DBNet textline detection.
+    // Per-job detector: "dbnet" opts back into legacy textline detection;
+    // the stack default (2026-12, user request) is RF-DETR comic-layout
+    // (whole text blocks + bubbles, strong on Western lettering).
     let detector: Value = match cmd.get("detector").and_then(|v| v.as_str()).unwrap_or("") {
-        s if s.is_empty() => json!("DBNet"),
+        s if s.is_empty() || s == "auto" => json!("RfDetr"),
         "rfdetr" => json!("RfDetr"),
         "dbnet" => json!("DBNet"),
         "paddle" => json!("Paddle"),
         "ctd" => json!("Ctd"),
         other => {
-            warn!("unknown detector={other:?} — falling back to DBNet");
-            json!("DBNet")
+            warn!("unknown detector={other:?} — falling back to RfDetr");
+            json!("RfDetr")
         }
     };
 
