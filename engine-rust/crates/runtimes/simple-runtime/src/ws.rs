@@ -1032,6 +1032,112 @@ fn fill_one_block_mask(
 /// Used to detect blocks the detector mask does not cover at all (detector
 /// miss, or a box the user added/moved in the editor) so those — and only
 /// those — fall back to quad rasterization.
+/// Drop small mask components that sit far from EVERY detected text quad.
+/// The detector's prob map occasionally fires on non-text structure (observed:
+/// the protrusion where one balloon's edge pokes into the gap between two
+/// balloons); after the 3px grow such a blob straddles thin balloon outlines
+/// and LaMa paints the lines out instead of continuing them. Glyph components
+/// always overlap or nearly overlap the quad OCR built from them, so
+/// requiring bbox proximity to some line quad (default margin 8px) plus a
+/// small size cap (a missed REAL text region is bigger than the cap) filters
+/// the strays without erasing genuinely missed lettering.
+/// SUIREN_MASK_FP=0 disables; SUIREN_FP_MARGIN=N overrides the margin.
+fn filter_stray_mask_components(
+    mdata: &mut [u8],
+    w: u32,
+    h: u32,
+    blocks: &[textline_merge::TextBlock],
+) -> (usize, usize) {
+    if std::env::var("SUIREN_MASK_FP").map(|v| v == "0").unwrap_or(false) {
+        return (0, 0);
+    }
+    let margin: f64 = std::env::var("SUIREN_FP_MARGIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8.0);
+    // axis-aligned rects of every OCR/detect line quad, inflated by margin
+    let mut rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for b in blocks {
+        for quad in &b.lines {
+            let q = quad_pts_f(quad);
+            let x0 = q.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) - margin;
+            let y0 = q.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) - margin;
+            let x1 = q.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) + margin;
+            let y1 = q.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) + margin;
+            rects.push((x0.max(0.0), y0.max(0.0), x1.min(w as f64 - 1.0), y1.min(h as f64 - 1.0)));
+        }
+    }
+    let wi = w as usize;
+    let mut seen = vec![false; wi * h as usize];
+    let mut stack: Vec<u32> = Vec::new();
+    let (mut dropped_n, mut dropped_px) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y as usize * wi + x as usize;
+            if mdata[idx] == 0 || seen[idx] {
+                continue;
+            }
+            // flood-fill this component (4-connected), collecting bbox+area
+            seen[idx] = true;
+            stack.clear();
+            stack.push(idx as u32);
+            let (mut x0, mut y0, mut x1, mut y1) = (x, y, x, y);
+            let mut area = 0usize;
+            let mut comp: Vec<u32> = Vec::new();
+            while let Some(i) = stack.pop() {
+                comp.push(i);
+                area += 1;
+                let cy = i / wi as u32;
+                let cx = i % wi as u32;
+                x0 = x0.min(cx);
+                y0 = y0.min(cy);
+                x1 = x1.max(cx);
+                y1 = y1.max(cy);
+                if cx > 0 {
+                    let n = i - 1;
+                    if mdata[n as usize] != 0 && !seen[n as usize] {
+                        seen[n as usize] = true;
+                        stack.push(n);
+                    }
+                }
+                if cx + 1 < w {
+                    let n = i + 1;
+                    if mdata[n as usize] != 0 && !seen[n as usize] {
+                        seen[n as usize] = true;
+                        stack.push(n);
+                    }
+                }
+                if cy > 0 {
+                    let n = i - wi as u32;
+                    if mdata[n as usize] != 0 && !seen[n as usize] {
+                        seen[n as usize] = true;
+                        stack.push(n);
+                    }
+                }
+                if cy + 1 < h {
+                    let n = i + wi as u32;
+                    if mdata[n as usize] != 0 && !seen[n as usize] {
+                        seen[n as usize] = true;
+                        stack.push(n);
+                    }
+                }
+            }
+            let near = rects.iter().any(|(rx0, ry0, rx1, ry1)| {
+                x0 as f64 <= *rx1 && x1 as f64 >= *rx0 && y0 as f64 <= *ry1 && y1 as f64 >= *ry0
+            });
+            let small = area <= 4000 && x1 - x0 <= 150 && y1 - y0 <= 150;
+            if !near && small {
+                dropped_n += 1;
+                dropped_px += area;
+                for i in comp {
+                    mdata[i as usize] = 0;
+                }
+            }
+        }
+    }
+    (dropped_n, dropped_px)
+}
+
 fn block_quad_coverage(mdata: &[u8], w: u32, h: u32, b: &textline_merge::TextBlock) -> usize {
     let mut n = 0usize;
     for quad in &b.lines {
@@ -1363,6 +1469,10 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             let mask_png = out_dir.join("masks").join(format!("{page}.png"));
             let mask_src = match load_page_mask(&mask_png, w, h) {
                 Some(mut m) => {
+                    let (dn, dpx) = filter_stray_mask_components(&mut m, w, h, blocks.as_slice());
+                    if dn > 0 {
+                        info!("stage inpaint: dropped {dn} stray mask component(s) ({dpx} px) far from any text quad");
+                    }
                     grow_mask(&mut m, w, h, 3);
                     let mut missed = 0usize;
                     for b in blocks.iter() {
