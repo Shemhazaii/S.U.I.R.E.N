@@ -322,6 +322,54 @@ impl Detector for RfDetrDetector {
                 }
             }
         }
+        // Same-block fragment suppression: RF-DETR queries frequently emit
+        // duplicates of one lettering region (observed on job 939ea672 p8: a
+        // single 2-column SFX cluster produced 3 quads — right column, the
+        // union, left column — each OCR'd differently, yielding 3 text
+        // blocks). Drop any quad whose area is >=NESTED contained inside a
+        // higher-scoring quad; same semantics as textline-merge's
+        // FRAGMENT_NESTED. SUIREN_RFDETR_NESTED=0 disables.
+        let nested: f64 = std::env::var("SUIREN_RFDETR_NESTED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.8);
+        if nested > 0.0 && quads.len() > 1 {
+            let rects: Vec<(i64, i64, i64, i64, f64)> = quads
+                .iter()
+                .map(|q| {
+                    let (x1, y1, x2, y2) = q.xyxy();
+                    (x1, y1, x2, y2, q.score())
+                })
+                .collect();
+            let mut keep = vec![true; rects.len()];
+            for j in 0..rects.len() {
+                let aj = ((rects[j].2 - rects[j].0) * (rects[j].3 - rects[j].1)) as f64;
+                if aj <= 0.0 {
+                    keep[j] = false;
+                    continue;
+                }
+                for i in 0..rects.len() {
+                    if i == j || !(rects[i].4 > rects[j].4) {
+                        continue;
+                    }
+                    let ix = (rects[j].2.min(rects[i].2) - rects[j].0.max(rects[i].0)).max(0);
+                    let iy = (rects[j].3.min(rects[i].3) - rects[j].1.max(rects[i].1)).max(0);
+                    if (ix * iy) as f64 / aj >= nested {
+                        keep[j] = false;
+                        break;
+                    }
+                }
+            }
+            let dropped = keep.iter().filter(|k| !**k).count();
+            if dropped > 0 {
+                info!("rfdetr: suppressed {dropped} nested duplicate region(s)");
+                quads = quads
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(q, k)| k.then_some(q))
+                    .collect();
+            }
+        }
         info!(
             "rfdetr: {} text/onomatopoeia regions detected, {} bubble instances, {} panel instances",
             quads.len(),
