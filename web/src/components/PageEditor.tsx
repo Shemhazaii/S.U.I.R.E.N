@@ -14,7 +14,7 @@ const EXTRA_FONTS = FONTS.filter(
 );
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  ListChecks, MousePointer2, Paintbrush, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
+  ListChecks, MousePointer2, Paintbrush, Play, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -299,6 +299,10 @@ export default function PageEditor({
   const [stageProofread, setStageProofread] = useState(false);
   // SFX policy per Tahap run (engine default = auto/romanize).
   const [stageSfxMode, setStageSfxMode] = useState('auto');
+  // Target language override per Tahap run ('' = the job's submit-time
+  // language). Render also picks translations by this code, so it rides
+  // along on every pass once chosen.
+  const [stageLang, setStageLang] = useState('');
   // Snapshot inpaint model stored on the project at import time — Tahap's
   // "default job" silently uses THIS, not the Fill panel's model. Show it
   // so a QwenEdit/FLUX snapshot can't masquerade as the fast LaMa path.
@@ -1367,6 +1371,7 @@ export default function PageEditor({
           if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
           if (pass.includes('translate')) body.proofread = stageProofread;
           if (pass.includes('translate')) body.sfxMode = stageSfxMode;
+          if (stageLang) body.targetLang = stageLang;
           if (pass.includes('inpaint')) {
             // explicit Tahap picker wins; empty = the job's stored inpainter.
             // The fill panel's model must NOT hijack stage runs (a Tahap
@@ -1884,14 +1889,27 @@ export default function PageEditor({
               <Wand2 className="size-3.5" />
             </Button>
             <div className="relative" ref={stageMenuRef}>
+              // run button lives OUTSIDE the popover: the checkbox/model
+              // selections persist, so repeat runs never reopen the submenu
               <Button
                 size="icon-sm"
-                variant={stagePanel ? 'default' : 'outline'}
+                variant="outline"
+                className="ml-1"
+                onClick={() => void runStages()}
+                disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}
+                title={"Jalankan tahap terpilih: " + (STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ') || 'centang tahap di menu Tahap')}
+              >
+                <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
+              </Button>
+              <Button
+                size="icon-sm"
+                variant="outline"
+                className="ml-1"
                 onClick={() => setStagePanel((v) => !v)}
                 disabled={busy || retrying || stageBusy}
-                title="jalankan sebagian tahap pipeline saja (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
+                title="pengaturan tahap (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
               >
-                <ListChecks className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
+                <ListChecks className="size-3.5" />
               </Button>
               {stageBusy && (
                 <Button
@@ -1969,6 +1987,22 @@ export default function PageEditor({
                     </label>
                   )}
                   {stageSel.translate && (
+                    <label className="flex flex-col gap-1">
+                      <span className="text-muted-foreground">Bahasa target:</span>
+                      <select
+                        value={stageLang}
+                        disabled={stageBusy}
+                        onChange={(e) => setStageLang(e.target.value)}
+                        className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
+                      >
+                        <option value="">default job</option>
+                        <option value="id">Indonesia</option>
+                        <option value="en">Inggris</option>
+                        <option value="ja">Jepang</option>
+                      </select>
+                    </label>
+                  )}
+                  {stageSel.translate && (
                     <label className="flex items-center gap-2 text-muted-foreground">
                       <input
                         type="checkbox"
@@ -2033,17 +2067,9 @@ export default function PageEditor({
                       )}
                     </div>
                   )}
-                  <Button
-                    size="sm"
-                    className="w-full"
-                    onClick={() => {
-                      setStagePanel(false);
-                      void runStages();
-                    }}
-                    disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}
-                  >
-                    Jalankan
-                  </Button>
+                  <div className="text-[10px] text-muted-foreground border-t border-border pt-2">
+                    Tekan tombol ▶ di toolbar (di luar menu ini) untuk menjalankan pilihan di atas.
+                  </div>
                 </div>
               )}
             </div>

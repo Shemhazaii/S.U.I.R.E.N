@@ -7,14 +7,14 @@ use strum_macros::EnumIter;
     Serialize, Deserialize, Default, EnumIter, Hash, PartialEq, Eq, Copy, Clone, JsonSchema, Debug,
 )]
 pub enum Detector {
-    #[default]
-    DBNet,
     // DBNetConvNext,
     Paddle,
     Ctd,
     /// RF-DETR comic-layout model: whole-object text/onomatopoeia/bubble/
     /// panel detection (Apache-2.0 koharu-layout-highres ONNX).
+    #[default]
     RfDetr,
+    DBNet,
 }
 
 #[derive(Serialize, Deserialize, Default, JsonSchema)]

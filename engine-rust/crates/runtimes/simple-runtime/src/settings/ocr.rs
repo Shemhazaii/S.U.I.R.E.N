@@ -12,8 +12,9 @@ pub enum OCR {
     Master,
     Ctc48px,
     Baberu,
-    Hayai,
+    /// HayaiOCR — best lettering reader on this stack (2026-12 user default).
     #[default]
+    Hayai,
     Ocr48px,
 }
 

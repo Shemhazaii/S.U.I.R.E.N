@@ -1617,6 +1617,15 @@ pub async fn stage_page(
             cmd["sfx_mode"] = json!(m);
         }
     }
+    // Per-run target language from the Tahap panel: empty keeps the job's
+    // submit-time language. Two-letter ISO codes only (the engine's
+    // LanguageWrapper rejects longer names).
+    if let Some(l) = form.get("targetLang").and_then(Value::as_str) {
+        let l = l.trim().to_lowercase();
+        if l.len() == 2 {
+            cmd["target_lang"] = json!(l);
+        }
+    }
     if let Err(e) = suiren.send(cmd) {
         suiren.abandon_render(&job_id, &page);
         warn!("stage dispatch failed: {e}");
