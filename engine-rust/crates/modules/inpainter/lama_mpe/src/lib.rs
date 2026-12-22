@@ -36,7 +36,8 @@ impl ModelLoad for LamaLargeInpainter {
     impl_model_load_helpers!(model, AsyncSessionPool);
     async fn reload(&self) -> anyhow::Result<ModelRead<'_, Self::T>> {
         let p = self.download_model("model", "model.onnx").await?;
-        let m = AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &p, 10)?;
+        let (builder, model_path) = base_util::onnx::fft_ops_session(&self.providers, &p)?;
+        let m = AsyncSessionPool::commit_from_file(builder, &model_path, 10)?;
         *self.model.write().await = Some(m);
         Ok(self.get_model().await.expect("set before"))
     }

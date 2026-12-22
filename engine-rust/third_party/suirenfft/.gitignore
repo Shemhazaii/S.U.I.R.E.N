@@ -1,0 +1,11 @@
+models/
+*.o
+bench_fft
+probe_cufft
+libsuirenfft.so
+micro*.onnx
+libonnxruntime*
+libcublas*
+libcudart*
+libcurand*
+libcufft*

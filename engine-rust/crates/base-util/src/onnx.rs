@@ -61,6 +61,47 @@ pub fn new_session(providers: &[Providers]) -> anyhow::Result<SessionBuilder> {
     Ok(new_session_(Session::builder()?, providers)?)
 }
 
+/// cuFFT custom-op fast path for the FFC LaMa graphs (`lama_large`,
+/// `lama_mpe`). The stock ONNX carries 144 `DFT` nodes the CUDA EP cannot
+/// execute (CPU island + ~288 Memcpy stitches => ~19 s per ~1 MP window).
+/// `<dir>/model.fft.onnx` is that graph with the DFTs rewritten to
+/// `ai.onnx.suiren.Dft`, backed by `libsuirenfft.so` (cuFFT on the ORT CUDA
+/// stream; bit-exact output, up to ~114x faster). Falls back to the stock
+/// file whenever the patched graph or the .so is missing, or with
+/// `SUIREN_FFT_OPS=0`. Returns the builder plus the model file to commit.
+pub fn fft_ops_session(
+    providers: &[Providers],
+    stock_model: &std::path::Path,
+) -> anyhow::Result<(SessionBuilder, std::path::PathBuf)> {
+    let fft_model = stock_model.with_file_name("model.fft.onnx");
+    let fft_lib = std::env::var_os("SUIREN_FFT_LIB")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ORT_DYLIB_PATH").map(|d| {
+                std::path::PathBuf::from(d)
+                    .parent()
+                    .map(|dir| dir.join("libsuirenfft.so"))
+                    .unwrap_or_default()
+            })
+        })
+        .unwrap_or_default();
+    let enabled = std::env::var("SUIREN_FFT_OPS").map(|v| v != "0").unwrap_or(true);
+    let mut builder = new_session(providers)?;
+    if enabled && fft_model.exists() && fft_lib.exists() {
+        builder = builder.with_operator_library(&fft_lib)?;
+        info!("cuFFT custom ops enabled ({fft_lib:?}) for {}", stock_model.display());
+        Ok((builder, fft_model))
+    } else {
+        info!(
+            "FFT ops NOT used (enabled={enabled}, fft_model={} exists={}, fft_lib={fft_lib:?} exists={})",
+            fft_model.display(),
+            fft_model.exists(),
+            fft_lib.exists()
+        );
+        Ok((builder, stock_model.to_path_buf()))
+    }
+}
+
 /// TensorRT EP with fp16 + on-disk engine cache, as a HARD requirement:
 /// returns Err (never a silent CPU/CUDA fallback) when the TRT provider
 /// libraries are not loadable. Used by the RF-DETR @1920 path — the CUDA EP
