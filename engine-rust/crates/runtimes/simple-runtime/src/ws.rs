@@ -992,35 +992,130 @@ fn block_bbox_i(b: &textline_merge::TextBlock) -> (i64, i64, i64, i64) {
     (x0, y0, x1, y1)
 }
 
+/// Rasterize one block's line quads (slightly inflated) into the mask.
+fn fill_one_block_mask(
+    mdata: &mut [u8],
+    w: u32,
+    h: u32,
+    b: &textline_merge::TextBlock,
+) -> usize {
+    let mut painted = 0usize;
+    for quad in &b.lines {
+        let q = quad_pts_f(quad);
+        // inflate ~10% around the quad center so glyph edges/descenders
+        // are inside the mask (the pipeline mask was dilated the same way)
+        let cx = (q[0].0 + q[1].0 + q[2].0 + q[3].0) / 4.0;
+        let cy = (q[0].1 + q[1].1 + q[2].1 + q[3].1) / 4.0;
+        let q: [(f64, f64); 4] = [
+            (cx + (q[0].0 - cx) * 1.1, cy + (q[1].1 - cy) * 1.1),
+            (cx + (q[1].0 - cx) * 1.1, cy + (q[1].1 - cy) * 1.1),
+            (cx + (q[2].0 - cx) * 1.1, cy + (q[2].1 - cy) * 1.1),
+            (cx + (q[3].0 - cx) * 1.1, cy + (q[3].1 - cy) * 1.1),
+        ];
+        let x0 = q.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+        let y0 = q.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+        let x1 = q.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).min(w as f64 - 1.0) as u32;
+        let y1 = q.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(h as f64 - 1.0) as u32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if in_quad(&q, x as f64 + 0.5, y as f64 + 0.5) {
+                    mdata[(y * w + x) as usize] = 255;
+                }
+            }
+        }
+        painted += 1;
+    }
+    painted
+}
+
+/// Count mask pixels landing inside a block's (un-inflated) line quads.
+/// Used to detect blocks the detector mask does not cover at all (detector
+/// miss, or a box the user added/moved in the editor) so those — and only
+/// those — fall back to quad rasterization.
+fn block_quad_coverage(mdata: &[u8], w: u32, h: u32, b: &textline_merge::TextBlock) -> usize {
+    let mut n = 0usize;
+    for quad in &b.lines {
+        let q = quad_pts_f(quad);
+        let x0 = q.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+        let y0 = q.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0) as u32;
+        let x1 = q.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).min(w as f64 - 1.0).max(0.0) as u32;
+        let y1 = q.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(h as f64 - 1.0).max(0.0) as u32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if mdata[(y * w + x) as usize] != 0 && in_quad(&q, x as f64 + 0.5, y as f64 + 0.5) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Persist the detector's pixel-level text mask (prob map at page resolution)
+/// as a grayscale PNG next to the blocks, so inpaint-only re-inks follow the
+/// real glyphs instead of re-rasterizing OCR boxes.
+fn save_text_mask(
+    mask: &interface_image::Mask,
+    dir: &std::path::Path,
+    page: &str,
+) -> Result<(), String> {
+    let dir = dir.join("masks");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mask dir: {e}"))?;
+    let (w, h) = (mask.width as u32, mask.height as u32);
+    let img = image::GrayImage::from_vec(w, h, mask.data.clone()).ok_or("mask shape")?;
+    img.save(dir.join(format!("{page}.png"))).map_err(|e| format!("mask save: {e}"))
+}
+
+/// Load a persisted text mask, scaled to the page size, binarized.
+fn load_page_mask(path: &std::path::Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?.to_luma8();
+    let img = if img.width() == w && img.height() == h {
+        img
+    } else {
+        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+    };
+    Some(
+        img.into_raw()
+            .into_iter()
+            .map(|v| if v > 127 { 255 } else { 0 })
+            .collect(),
+    )
+}
+
+/// Grow a binary page mask by `passes` 3x3 steps (Koharu lettering grow=3:
+/// just enough for the anti-aliased stroke edge, no wide dilation that drags
+/// balloon outlines and screentone into the repaint window).
+fn grow_mask(mdata: &mut [u8], w: u32, h: u32, passes: u32) {
+    for _ in 0..passes {
+        let prev = mdata.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                if prev[idx] != 0 {
+                    continue;
+                }
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                'nb: for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        if prev[(yy * w + xx) as usize] != 0 {
+                            mdata[idx] = 255;
+                            break 'nb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Rasterize every block line quad (slightly inflated) into a page mask.
 fn fill_block_mask(mdata: &mut [u8], w: u32, h: u32, blocks: &[textline_merge::TextBlock]) -> usize {
     let mut painted = 0usize;
     for b in blocks {
-        for quad in &b.lines {
-            let q = quad_pts_f(quad);
-            // inflate ~10% around the quad center so glyph edges/descenders
-            // are inside the mask (the pipeline mask was dilated the same way)
-            let cx = (q[0].0 + q[1].0 + q[2].0 + q[3].0) / 4.0;
-            let cy = (q[0].1 + q[1].1 + q[2].1 + q[3].1) / 4.0;
-            let q: [(f64, f64); 4] = [
-                (cx + (q[0].0 - cx) * 1.1, cy + (q[0].1 - cy) * 1.1),
-                (cx + (q[1].0 - cx) * 1.1, cy + (q[1].1 - cy) * 1.1),
-                (cx + (q[2].0 - cx) * 1.1, cy + (q[2].1 - cy) * 1.1),
-                (cx + (q[3].0 - cx) * 1.1, cy + (q[3].1 - cy) * 1.1),
-            ];
-            let x0 = q.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).max(0.0) as u32;
-            let y0 = q.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0) as u32;
-            let x1 = q.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).min(w as f64 - 1.0) as u32;
-            let y1 = q.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(h as f64 - 1.0) as u32;
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    if in_quad(&q, x as f64 + 0.5, y as f64 + 0.5) {
-                        mdata[(y * w + x) as usize] = 255;
-                    }
-                }
-            }
-            painted += 1;
-        }
+        painted += fill_one_block_mask(mdata, w, h, b);
     }
     painted
 }
@@ -1149,6 +1244,12 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 .run_detector(&img, &settings.detector, &ip)
                 .await
                 .map_err(|e| format!("detect: {e}"))?;
+            // Persist the detector's pixel-level text mask right away — the
+            // inpaint stage inks the real glyphs from this file instead of
+            // re-rasterizing OCR boxes.
+            if let Err(e) = save_text_mask(&det.mask, &out_dir, &page) {
+                warn!("stage detect: text mask save: {e}");
+            }
             let old = std::mem::take(&mut blocks);
             let mut fresh: Vec<textline_merge::TextBlock> = Vec::new();
             for q in det.textlines {
@@ -1253,12 +1354,42 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             let bg_img = image::open(&base).map_err(|e| format!("open background: {e}"))?;
             let (w, h) = (bg_img.width(), bg_img.height());
             let mut mdata = vec![0u8; (w as usize) * (h as usize)];
-            if fill_block_mask(&mut mdata, w, h, &blocks) == 0 {
+            // Mask priority: the detector's pixel-level text mask (follows
+            // actual glyph shapes; prob map persisted at detect time, grown
+            // 3px like the pipeline's Koharu policy) > OCR quad
+            // rasterization (legacy box behavior; only when no mask file
+            // exists yet, or per-block when the detector covers none of the
+            // block — e.g. a box the user added or moved in the editor).
+            let mask_png = out_dir.join("masks").join(format!("{page}.png"));
+            let mask_src = match load_page_mask(&mask_png, w, h) {
+                Some(mut m) => {
+                    grow_mask(&mut m, w, h, 3);
+                    let mut missed = 0usize;
+                    for b in blocks.iter() {
+                        if block_quad_coverage(&m, w, h, b) == 0 {
+                            fill_one_block_mask(&mut m, w, h, b);
+                            missed += 1;
+                        }
+                    }
+                    if missed > 0 {
+                        info!("stage inpaint: detector mask covers none of {missed} block(s) — quads rasterized as fallback");
+                    }
+                    mdata = m;
+                    "detector mask"
+                }
+                None => {
+                    fill_block_mask(&mut mdata, w, h, &blocks);
+                    "ocr quads"
+                }
+            };
+            if mdata.iter().all(|v| *v == 0) {
                 // Pages without any text (covers, splash art) have nothing to
                 // erase: skip the stage and continue the run (this used to be
                 // an error that killed every later page).
                 emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint", "skipped": true}));
             } else {
+                let npx = mdata.iter().filter(|v| **v != 0).count();
+                info!("stage inpaint: {npx} mask px ({mask_src}) for page {page} of job {job_id}");
                 let mask = interface_image::Mask { width: w as u16, height: h as u16, data: mdata };
                 let rgb = bg_img.to_rgb8();
                 let raw = interface_image::RawImage {
