@@ -106,7 +106,21 @@ impl Models {
                 | settings::Inpainter::Flux2Klein
                 | settings::Inpainter::Flux3Klein
         );
-        if config.windowed_inpaint && (!diffusion || (config.edit_windows && places.is_some())) {
+        // The FFC LaMa variants (Large/MPE) keep the 0.5.4 semantics: ONE page
+        // pass, shrunk to <=1024 (in-distribution, see the page-pass branch
+        // below). Native-scale windows preserve more hatching detail but cost
+        // 3-5x the pixels, and on CPU (where these models MUST run — the CUDA
+        // EP corrupts+stalls their FFT graphs, setup/inpainter.rs) that is
+        // 15-30 s/page instead of ~6 s. Only conv-only LamaAot can afford
+        // native-scale windows because it runs on GPU for free.
+        let ffc_lama = matches!(
+            config.inpainter,
+            settings::Inpainter::LamaLarge | settings::Inpainter::LamaMpe
+        );
+        if config.windowed_inpaint
+            && !ffc_lama
+            && (!diffusion || (config.edit_windows && places.is_some()))
+        {
             let pl = places.as_ref();
             let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
                 &model_mask,
