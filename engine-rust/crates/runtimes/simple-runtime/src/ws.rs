@@ -1474,7 +1474,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     if dn > 0 {
                         info!("stage inpaint: dropped {dn} stray mask component(s) ({dpx} px) far from any text quad");
                     }
-                    grow_mask(&mut m, w, h, 3);
+                    let grow = std::env::var("SUIREN_MASK_GROW")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(6);
+                    grow_mask(&mut m, w, h, grow);
                     let mut missed = 0usize;
                     for b in blocks.iter() {
                         if block_quad_coverage(&m, w, h, b) == 0 {
