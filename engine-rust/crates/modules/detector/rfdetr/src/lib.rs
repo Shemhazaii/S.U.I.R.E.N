@@ -322,6 +322,99 @@ impl Detector for RfDetrDetector {
                 }
             }
         }
+        // Same-block fragment suppression: RF-DETR queries frequently emit
+        // duplicates of one lettering region (observed on job 939ea672 p8: a
+        // single 2-column SFX cluster produced 3 quads — right column, the
+        // union, left column — each OCR'd differently, yielding 3 text
+        // blocks). Drop any quad whose area is >=NESTED contained inside a
+        // higher-scoring quad; same semantics as textline-merge's
+        // FRAGMENT_NESTED. SUIREN_RFDETR_NESTED=0 disables.
+        let nested: f64 = std::env::var("SUIREN_RFDETR_NESTED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.8);
+        let cover: f64 = std::env::var("SUIREN_RFDETR_COVER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.6);
+        if (nested > 0.0 || cover > 0.0) && quads.len() > 1 {
+            let rects: Vec<(i64, i64, i64, i64, f64)> = quads
+                .iter()
+                .map(|q| {
+                    let (x1, y1, x2, y2) = q.xyxy();
+                    (x1, y1, x2, y2, q.score())
+                })
+                .collect();
+            let mut keep = vec![true; rects.len()];
+            for j in 0..rects.len() {
+                let aj = ((rects[j].2 - rects[j].0) * (rects[j].3 - rects[j].1)) as f64;
+                if aj <= 0.0 {
+                    keep[j] = false;
+                    continue;
+                }
+                let mut dropped = false;
+                for i in 0..rects.len() {
+                    if i == j || !(rects[i].4 > rects[j].4) {
+                        continue;
+                    }
+                    let ix = (rects[j].2.min(rects[i].2) - rects[j].0.max(rects[i].0)).max(0);
+                    let iy = (rects[j].3.min(rects[i].3) - rects[j].1.max(rects[i].1)).max(0);
+                    if nested > 0.0 && (ix * iy) as f64 / aj >= nested {
+                        dropped = true;
+                        break;
+                    }
+                }
+                // Union-box garbage variant (job 169b529b p06): a low-scoring
+                // query spans two higher-scoring sibling boxes (left half +
+                // right half + its union all survive; the union OCR comes out
+                // garbled). Suppress q when higher-scoring quads cover >=COVER
+                // of q's area; grid-sampled at 4px to avoid double-counting
+                // overlapping contributors.
+                if !dropped && cover > 0.0 {
+                    let gw = 4usize;
+                    let w = ((rects[j].2 - rects[j].0) as usize / gw).max(1);
+                    let h = ((rects[j].3 - rects[j].1) as usize / gw).max(1);
+                    let mut cells = vec![false; w * h];
+                    for &(x1, y1, x2, y2, s) in rects.iter() {
+                        if s <= rects[j].4 {
+                            continue;
+                        }
+                        let cx1 = rects[j].0.max(x1);
+                        let cy1 = rects[j].1.max(y1);
+                        let cx2 = rects[j].2.min(x2);
+                        let cy2 = rects[j].3.min(y2);
+                        if cx2 <= cx1 || cy2 <= cy1 {
+                            continue;
+                        }
+                        let gx1 = ((cx1 - rects[j].0) as usize / gw).min(w - 1);
+                        let gy1 = ((cy1 - rects[j].1) as usize / gw).min(h - 1);
+                        let gx2 = ((cx2 - rects[j].0) as usize / gw).min(w);
+                        let gy2 = ((cy2 - rects[j].1) as usize / gw).min(h);
+                        for gy in gy1..gy2 {
+                            for gx in gx1..gx2 {
+                                cells[gy * w + gx] = true;
+                            }
+                        }
+                    }
+                    let cov = cells.iter().filter(|c| **c).count() as f64 / (w * h) as f64;
+                    if cov >= cover {
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    keep[j] = false;
+                }
+            }
+            let dropped = keep.iter().filter(|k| !**k).count();
+            if dropped > 0 {
+                info!("rfdetr: suppressed {dropped} nested duplicate region(s)");
+                quads = quads
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(q, k)| k.then_some(q))
+                    .collect();
+            }
+        }
         info!(
             "rfdetr: {} text/onomatopoeia regions detected, {} bubble instances, {} panel instances",
             quads.len(),
