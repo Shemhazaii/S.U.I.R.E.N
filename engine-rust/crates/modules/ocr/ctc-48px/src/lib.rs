@@ -2,7 +2,7 @@ mod decode;
 
 use std::{fs::read_to_string, ops::Deref as _, sync::Arc};
 
-use base_util::onnx::{new_session, Providers};
+use base_util::onnx::{commit_gpu_then_cpu, new_session, ocr_pool_size, Providers};
 use interface_detector::textlines::Quadrilateral;
 use interface_image::{ImageOp, RawImage};
 use interface_model::{
@@ -45,8 +45,9 @@ impl ModelLoad for Ctc48pxOcr {
             .lines()
             .map(|v| v.trim_end().to_string())
             .collect::<Vec<String>>();
-        let builder = new_session(&self.providers)?;
-        let model = AsyncSessionPool::commit_from_file(builder, &model, 10)?;
+        let model = commit_gpu_then_cpu(&self.providers, &model, |p| {
+            AsyncSessionPool::commit_from_file(new_session(p)?, &model, ocr_pool_size(10)).map_err(anyhow::Error::from)
+        })?;
 
         *self.model.write().await = Some((model, dict));
         let m = self.model.as_ref().read().await;
@@ -119,6 +120,9 @@ fn post_process(
 
 #[async_trait::async_trait]
 impl Ocr for Ctc48pxOcr {
+    async fn unload(&self) {
+        interface_model::Model::unload(self).await;
+    }
     async fn detect(
         &self,
         image: &RawImage,

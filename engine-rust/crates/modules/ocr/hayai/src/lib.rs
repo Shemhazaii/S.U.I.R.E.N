@@ -10,7 +10,7 @@
 // Models download lazily on first use (engine cache), nothing is bundled.
 use std::{collections::HashMap, ops::Deref, sync::Arc};
 
-use base_util::onnx::{new_session, Providers};
+use base_util::onnx::{commit_gpu_then_cpu, new_session, Providers};
 use image::GenericImageView;
 use interface_detector::textlines::Quadrilateral;
 use interface_image::ImageOp;
@@ -201,7 +201,9 @@ impl ModelLoad for HayaiOCR {
         let tok = self.download_model("tokenizer", "tokenizer.json").await?;
 
         let mk = |p: std::path::PathBuf| -> anyhow::Result<AsyncSessionPool> {
-            Ok(AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &p, 2)?)
+            Ok(commit_gpu_then_cpu(&self.providers, &p, |prov| {
+                AsyncSessionPool::commit_from_file(new_session(prov)?, &p, 2).map_err(anyhow::Error::from)
+            })?)
         };
         let models = HayaiModels {
             vis: [mk(va)?, mk(vb)?, mk(vc)?],

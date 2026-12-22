@@ -3,7 +3,7 @@ mod infer;
 
 use std::{fs::read_to_string, ops::Deref, sync::Arc};
 
-use base_util::onnx::{new_session, Providers};
+use base_util::onnx::{commit_gpu_then_cpu, new_session, ocr_pool_size, Providers};
 use interface_detector::textlines::Quadrilateral;
 use interface_image::{ImageOp, RawImage};
 use interface_model::{
@@ -61,12 +61,15 @@ impl ModelLoad for Ocr48px {
             .lines()
             .map(|v| v.trim_end().to_string())
             .collect::<Vec<String>>();
-        let encoder =
-            AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &encoder, 10)?;
-        let color_pred =
-            AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &color_pred, 10)?;
-        let decoder =
-            AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &decoder, 10)?;
+        let encoder = commit_gpu_then_cpu(&self.providers, &encoder, |p| {
+            AsyncSessionPool::commit_from_file(new_session(p)?, &encoder, ocr_pool_size(10)).map_err(anyhow::Error::from)
+        })?;
+        let color_pred = commit_gpu_then_cpu(&self.providers, &color_pred, |p| {
+            AsyncSessionPool::commit_from_file(new_session(p)?, &color_pred, ocr_pool_size(10)).map_err(anyhow::Error::from)
+        })?;
+        let decoder = commit_gpu_then_cpu(&self.providers, &decoder, |p| {
+            AsyncSessionPool::commit_from_file(new_session(p)?, &decoder, ocr_pool_size(10)).map_err(anyhow::Error::from)
+        })?;
 
         *self.model.write().await = Some(((encoder, decoder, color_pred), dict));
         Ok(self.get_model().await.expect("set above"))
@@ -166,6 +169,9 @@ fn post_process(
 
 #[async_trait::async_trait]
 impl Ocr for Ocr48px {
+    async fn unload(&self) {
+        interface_model::Model::unload(self).await;
+    }
     async fn detect(
         &self,
         image: &RawImage,
