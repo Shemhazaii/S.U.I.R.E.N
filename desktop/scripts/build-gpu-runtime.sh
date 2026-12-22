@@ -23,11 +23,17 @@ rm -rf "$STAGE" && mkdir -p "$STAGE"
 
 # 1) CUDA math libs from the build box's CUDA toolkit (dereference symlinks).
 CUDA="${CUDA_HOME:-/opt/cuda}/lib64"
-for l in libcublas.so.13 libcublasLt.so.13 libcurand.so.10 libcudart.so.13; do
+for l in libcublas.so.13 libcublasLt.so.13 libcurand.so.10 libcudart.so.13 libcufft.so.12; do
   src="$(readlink -f "$CUDA/$l")"
   [ -f "$src" ] || { echo "missing $l under $CUDA (set CUDA_HOME?)" >&2; exit 1; }
   cp -L "$src" "$STAGE/$l"
 done
+
+# 1b) cuFFT custom-op library (ai.onnx.suiren.Dft; see engine-rust/third_party/suirenfft).
+# Build it first: cd ../engine-rust/third_party/suirenfft && ./build.sh
+[ -f ../engine-rust/third_party/suirenfft/libsuirenfft.so ] || {
+  echo "missing ../engine-rust/third_party/suirenfft/libsuirenfft.so (run its build.sh)" >&2; exit 1; }
+cp ../engine-rust/third_party/suirenfft/libsuirenfft.so "$STAGE/"
 
 # 2) ggml CUDA backend MODULE (from prepare-sidecar's gpu-pack staging).
 cuda_backend="$(ls "$OUT"/libggml-cuda*.so 2>/dev/null | head -1 || true)"
