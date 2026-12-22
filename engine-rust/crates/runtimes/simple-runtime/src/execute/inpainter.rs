@@ -199,10 +199,23 @@ impl Models {
             if config.windowed_inpaint {
                 info!("Windowed inpaint: windows not cheaper than a page pass, using page pass");
             }
+            // LaMa's learned filters only reconstruct coherently at their
+            // training scale (~512 px, and <=1024 in practice): a full-size
+            // 1800 px page puts FFC's global spectrum far out of distribution
+            // and the model flattens masked regions to solid paper-white
+            // (the white-patch-behind-onomatopoeia failure). Windows keep
+            // native scale; a page pass must shrink to stay in distribution.
+            let page_opts = if diffusion {
+                opts()
+            } else {
+                let mut o = opts();
+                o.inpainting_size = o.inpainting_size.min(1024);
+                o
+            };
             // One page-sized pass; take model pixels only where the mask says so.
             let inpainted = self
                 .get_inpainter(config.inpainter)
-                .inpaint(&base, model_mask.clone(), opts(), &ip)
+                .inpaint(&base, model_mask.clone(), page_opts, &ip)
                 .await?;
             for (i, pixel) in base.data.chunks_mut(3).enumerate() {
                 if model_mask.data[i] > 127 {

@@ -11,6 +11,14 @@ use interface_image::Mask;
 /// Context kept around each masked component.
 const CONTEXT_PX: i64 = 256;
 
+/// Hard ceiling on one window's side, independent of `inpainting_size`.
+/// LaMa's ONNX FFT layers (ffc) have no CUDA kernels in ORT and fall back to
+/// CPU with heavy H2D/D2H shuttling: cost is super-linear in window side, so
+/// a 2048-side window costs minutes, not seconds. Keeping windows <= 1024
+/// bounds every model call to the pre-2048 cost budget while still running at
+/// page scale (no shrink) — which is what the 2048 bump was actually for.
+const MAX_WINDOW_SIDE: i64 = 1024;
+
 pub struct Window {
     pub x0: u32,
     pub y0: u32,
@@ -151,7 +159,7 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16, places: Option<&Places>) 
         }
     }
 
-    let cap = inpainting_size as i64;
+    let cap = (inpainting_size as i64).min(MAX_WINDOW_SIDE);
     // Grow each box by the context, trimming the context so the box stays within
     // the model's size when the component itself is not already that big.
     for win in wins.iter_mut() {
@@ -289,6 +297,36 @@ mod tests {
         assert!(w.x0 <= 500 && w.x1 >= 2100);
         // component is wider than the cap: context trimmed to zero, window == component box
         assert_eq!(w.x1 - w.x0, 1600);
+    }
+
+    #[test]
+    fn dense_page_with_big_inpainting_size_keeps_windows_capped() {
+        // The 2048 inpainting_size regression: dense lettering rows chained
+        // every component into ONE page-sized window, re-enabling the slow
+        // whole-page LaMa pass. Window sides must stay <= 1024 regardless.
+        let mut m = blank(2048, 1120);
+        for row in 0..6 {
+            for col in 0..8 {
+                blob(&mut m, col * 240 + 20, row * 180 + 20, col * 240 + 80, row * 180 + 60);
+            }
+        }
+        let wins = plan_windows(&m, 2048, None);
+        assert!(wins.len() > 1, "dense page must split");
+        for w in &wins {
+            assert!(
+                w.x1 - w.x0 <= 1024 && w.y1 - w.y0 <= 1024,
+                "window {}x{} exceeds the 1024 cap",
+                w.x1 - w.x0,
+                w.y1 - w.y0
+            );
+        }
+        // no masked pixel lost in the process
+        for (x, y) in [(50u32, 50), (1950, 1050), (980, 560)] {
+            assert!(
+                wins.iter().any(|w| w.x0 <= x && x < w.x1 && w.y0 <= y && y < w.y1),
+                "({x},{y}) uncovered"
+            );
+        }
     }
 
     #[test]
