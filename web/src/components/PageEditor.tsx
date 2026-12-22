@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
@@ -273,11 +274,14 @@ export default function PageEditor({
   const [stagePanel, setStagePanel] = useState(false);
   // dropdown anchored to the Tahap toolbar button; click outside closes it
   const stageMenuRef = useRef<HTMLDivElement | null>(null);
+  const stagePanelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!stagePanel) return;
     const h = (ev: MouseEvent) => {
-      if (stageMenuRef.current && !stageMenuRef.current.contains(ev.target as Node))
-        setStagePanel(false);
+      const t = ev.target as Node;
+      const inTrigger = stageMenuRef.current?.contains(t);
+      const inPanel = stagePanelRef.current?.contains(t);
+      if (!inTrigger && !inPanel) setStagePanel(false);
     };
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
@@ -1904,8 +1908,12 @@ export default function PageEditor({
                   <Square className="size-3.5" />
                 </Button>
               )}
-              {stagePanel && (
-                <div className="absolute right-0 top-full z-[60] mt-1.5 w-[360px] max-h-[calc(100dvh-64px)] overflow-y-auto overscroll-contain rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 pr-2.5 text-xs space-y-2.5">
+              {stagePanel && createPortal(
+                <div ref={stagePanelRef} className="fixed z-[90] w-[360px] max-h-[calc(100dvh-64px)] overflow-y-auto overscroll-contain rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 pr-2.5 text-xs space-y-2.5"
+                  style={{
+                    left: stageMenuRef.current ? Math.max(8, Math.min(stageMenuRef.current.getBoundingClientRect().right - 360, window.innerWidth - 368)) : 8,
+                    top: stageMenuRef.current ? Math.min(stageMenuRef.current.getBoundingClientRect().bottom + 6, window.innerHeight - 68) : 8,
+                  }}>
                   <div className="font-semibold text-[11px] uppercase tracking-wide text-muted-foreground">
                     Jalankan tahap saja
                   </div>
@@ -2050,7 +2058,7 @@ export default function PageEditor({
                   <div className="text-[10px] text-muted-foreground border-t border-border pt-2">
                     Tekan tombol ▶ di toolbar (di luar menu ini) untuk menjalankan pilihan di atas.
                   </div>
-                </div>
+                </div>, document.body
               )}
             </div>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
@@ -2179,8 +2187,8 @@ export default function PageEditor({
           paddingTop: padY, paddingBottom: padY,
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
-        {toast && (
-          <div className="fixed bottom-5 right-5 z-[70] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none backdrop-blur">
+        {toast && createPortal(
+          <div className="fixed bottom-5 right-5 z-[90] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none backdrop-blur">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Aktivitas</span>
               {toast.pct !== undefined && <span className="text-[11px] font-medium text-foreground/80">{toast.pct}%</span>}
@@ -2203,17 +2211,17 @@ export default function PageEditor({
             {toast.sub && <div className="mt-1 text-xs text-muted-foreground">{toast.sub}</div>}
             {toast.pct === undefined && (
               <div className="mt-2 h-1 w-full overflow-hidden rounded bg-muted">
-                <div className="h-full w-full rounded bg-primary/60 animate-pulse" />
+                <div className="h-full rounded bg-primary transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
               </div>
             )}
-          </div>
+          </div>, document.body
         )}
         {dirty && !busy && (
           <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
         )}
         {/* right-click menu: the browser/webview menu is suppressed on the
             canvas, so every canvas-relevant action lives here too */}
-        {ctxMenu && (
+        {ctxMenu && createPortal(
           <div
             data-ctxmenu
             className="fixed z-[95] min-w-[230px] rounded-md border bg-card shadow-2xl py-1 text-sm select-none"
@@ -2307,7 +2315,7 @@ export default function PageEditor({
               Simpan
               <span className="text-[10px] text-neutral-400">Ctrl+S</span>
             </button>
-          </div>
+          </div>, document.body
         )}
         <div
           ref={imgWrapRef}
