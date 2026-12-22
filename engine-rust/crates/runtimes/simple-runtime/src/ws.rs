@@ -1582,7 +1582,8 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 );
                 let warm = std::env::var("SUIREN_KEEP_WARM")
                     .map(|v| v == "1" || v == "always")
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || !base_util::onnx::small_gpu();
                 let truce = std::env::var("SUIREN_TRUCE")
                     .map(|v| v == "1" || v == "always")
                     .unwrap_or(false);
@@ -1824,6 +1825,35 @@ fn mark_backend_active(backend: &str) {
 
 // Mirrors engine.py build_config: every backend routes to Hy-MT3 via
 // llama-server; DBNet 2048 + MangaOcr + LamaAot 1024 + FitText + Png render.
+/// Boot prewarm: run the default detector once on a neutral dummy frame.
+/// This builds/loads the TRT engine + CUDA arena at boot; on small cards
+/// the detector is unloaded right after (VRAM neutral — the expensive
+/// part, the on-disk engine cache, stays warm for the first real page).
+async fn pre_warm(models: &mut Models) {
+    let settings = match build_settings(&json!({})) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("boot prewarm: settings failed: {e}");
+            return;
+        }
+    };
+    let frame = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        256,
+        256,
+        image::Rgb([128, 128, 128]),
+    ));
+    let (img, _) = interface_image::RawImage::rgba(frame);
+    let ip: crate::execute::ImageProcessor =
+        std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+    match models.run_detector(&img, &settings.detector, &ip).await {
+        Ok(_) => info!("boot prewarm: detector ready ({} warm)", format!("{:?}", settings.detector.detector)),
+        Err(e) => warn!("boot prewarm: detector failed: {e}"),
+    }
+    if base_util::onnx::small_gpu() {
+        models.get_detector(settings.detector.detector).unload().await;
+    }
+}
+
 fn build_settings(cmd: &Value) -> Result<Settings, String> {
     let target = cmd
         .get("target_lang")
@@ -2581,6 +2611,7 @@ enum Job {
     Bubbles(Value),
     OcrRegion(Value),
     Stage(Value),
+    Prewarm,
 }
 
 async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
@@ -2811,7 +2842,36 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
 
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<Job>();
     tokio::spawn(async move {
-        while let Some(job) = job_rx.recv().await {
+        // One-shot boot prewarm: when the queue sits idle for a moment
+        // (right after boot, before the user picks a file), spin the
+        // detector up once so the first page never pays the TRT engine
+        // build (~90 s cold) or session load inline. Disable with
+        // SUIREN_PREWARM=0.
+        let mut prewarm_pending =
+            std::env::var("SUIREN_PREWARM").map(|v| v != "0").unwrap_or(true);
+        loop {
+            let job = if prewarm_pending {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    job_rx.recv(),
+                )
+                .await
+                {
+                    Ok(Some(j)) => Some(j),
+                    Ok(None) => break,
+                    Err(_) => {
+                        prewarm_pending = false;
+                        Some(Job::Prewarm)
+                    }
+                }
+            } else {
+                job_rx.recv().await
+            };
+            let Some(job) = job else { break };
+            if matches!(job, Job::Prewarm) {
+                pre_warm(&mut models).await;
+                continue;
+            }
             let cmd = match &job {
                 Job::Single(c)
                 | Job::Folder(c)
@@ -2820,6 +2880,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 | Job::Bubbles(c)
                 | Job::OcrRegion(c)
                 | Job::Stage(c) => c,
+                Job::Prewarm => continue,
             };
             *CURRENT_JOB.lock() =
                 cmd.get("job_id").and_then(Value::as_str).map(str::to_string);
@@ -2831,6 +2892,7 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::Bubbles(cmd) => run_extract_bubbles(&cmd).await,
                 Job::OcrRegion(cmd) => run_ocr_region(&mut models, &cmd).await,
                 Job::Stage(cmd) => run_stage_page(&mut models, &cmd).await,
+                Job::Prewarm => continue,
             }
             *CURRENT_JOB.lock() = None;
         }
