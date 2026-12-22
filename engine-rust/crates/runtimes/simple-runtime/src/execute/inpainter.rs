@@ -58,7 +58,9 @@ impl Models {
             let n = (img.width as usize) * (img.height as usize);
             Some(spawn_blocking!(move || crate::execute::tiered_fill::Places::new(&b, &p, n))?)
         };
-        let plan = if config.tiered_cleanup {
+        let plan = if config.tiered_cleanup
+            && std::env::var("SUIREN_TIERED").map(|v| v != "0").unwrap_or(true)
+        {
             let pl = places.as_ref();
             let p = spawn_blocking!(|| crate::execute::tiered_fill::plan_cleanup(img, &mask, pl))?;
             info!(
@@ -117,10 +119,26 @@ impl Models {
         if config.windowed_inpaint
             && (!diffusion || (config.edit_windows && places.is_some()))
         {
+            // The lama_large/lama_mpe weights are trained at 512px (the
+            // `lama_large_512px` release). Fed native windows with sides up to
+            // 1024, the screentone/hair features come in finer than the
+            // network learned and Large pastes flat white through textured
+            // lettering (page-11 regression, 2212; 512-side windows rebuild
+            // the gradient+halftone+lines cleanly — verified same-mask A/B).
+            // Component boxes bigger than the cap still pass through whole
+            // (plan_windows only trims the context pad, never the component).
+            let win_size = if matches!(
+                config.inpainter,
+                settings::Inpainter::LamaLarge | settings::Inpainter::LamaMpe
+            ) {
+                config.inpainting_size.min(512)
+            } else {
+                config.inpainting_size
+            };
             let pl = places.as_ref();
             let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
                 &model_mask,
-                config.inpainting_size,
+                win_size,
                 pl
             ))?;
             // A page-sized pass is first shrunk to inpainting_size, so compare

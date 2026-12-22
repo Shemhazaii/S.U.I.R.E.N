@@ -159,7 +159,11 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16, places: Option<&Places>) 
         }
     }
 
-    let cap = (inpainting_size as i64).min(MAX_WINDOW_SIDE);
+    let env_cap: i64 = std::env::var("SUIREN_WIN_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MAX_WINDOW_SIDE);
+    let cap = (inpainting_size as i64).min(MAX_WINDOW_SIDE).min(env_cap);
     // Grow each box by the context, trimming the context so the box stays within
     // the model's size when the component itself is not already that big.
     for win in wins.iter_mut() {
