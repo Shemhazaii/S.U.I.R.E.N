@@ -45,6 +45,9 @@ impl Model for MasterOcr {
 
 #[async_trait::async_trait]
 impl Ocr for MasterOcr {
+    async fn unload(&self) {
+        interface_model::Model::unload(self).await;
+    }
     async fn detect(
         &self,
         image: &RawImage,

@@ -10,7 +10,7 @@
 // Models download lazily on first use (engine cache), nothing is bundled.
 use std::{ops::Deref, sync::Arc};
 
-use base_util::onnx::{new_session, Providers};
+use base_util::onnx::{commit_gpu_then_cpu, new_session, Providers};
 use image::GenericImageView;
 use interface_detector::textlines::Quadrilateral;
 use interface_image::ImageOp;
@@ -119,7 +119,9 @@ impl ModelLoad for BaberuOCR {
         let voc = self.download_model("vocab", "vocab.json").await?;
 
         let mk = |p: std::path::PathBuf| -> anyhow::Result<AsyncSessionPool> {
-            Ok(AsyncSessionPool::commit_from_file(new_session(&self.providers)?, &p, 2)?)
+            Ok(commit_gpu_then_cpu(&self.providers, &p, |prov| {
+                AsyncSessionPool::commit_from_file(new_session(prov)?, &p, 2).map_err(anyhow::Error::from)
+            })?)
         };
         let models = BaberuModels {
             vis: mk(vis)?,
@@ -288,6 +290,9 @@ impl BaberuOCR {
 
 #[async_trait::async_trait]
 impl Ocr for BaberuOCR {
+    async fn unload(&self) {
+        interface_model::Model::unload(self).await;
+    }
     async fn detect(
         &self,
         image: &interface_image::RawImage,

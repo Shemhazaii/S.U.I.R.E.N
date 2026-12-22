@@ -42,6 +42,47 @@ fn force_cpu() -> bool {
     })
 }
 
+/// Total VRAM MB of the primary NVIDIA GPU (None on non-NVIDIA hosts).
+fn gpu_total_mb() -> Option<u64> {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().lines().next()?.trim().parse().ok())
+    })
+}
+
+/// True on GPU cards under 12 GB VRAM (pipeline stages must serialize their
+/// GPU residency there). SUIREN_STAGE_UNLOAD=0/1 overrides for any card.
+pub fn small_gpu() -> bool {
+    match std::env::var("SUIREN_STAGE_UNLOAD").ok().as_deref() {
+        Some("0") => return false,
+        Some("1") => return true,
+        _ => {}
+    }
+    gpu_total_mb().is_some_and(|m| m < 12_000)
+}
+
+/// ORT session-pool width for OCR graphs. Each pooled session carries its
+/// own activation arena; the historical 10-wide pool is what makes OCR OOM
+/// inside BFCArena on 8 GB cards (the translator + inpainter + TRT detector
+/// already live there). Small cards get 2 — desktop OCR runs serially per
+/// block anyway, throughput is unaffected.
+pub fn ocr_pool_size(default: usize) -> usize {
+    match std::env::var("SUIREN_OCR_POOL").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            if gpu_total_mb().is_some_and(|m| m < 12_000) {
+                default.min(2)
+            } else {
+                default
+            }
+        }
+    }
+}
+
 pub fn gpu_providers() -> Vec<Providers> {
     if force_cpu() {
         return Vec::new();
@@ -59,6 +100,69 @@ pub fn gpu_providers() -> Vec<Providers> {
 pub fn new_session(providers: &[Providers]) -> anyhow::Result<SessionBuilder> {
     prewarm(providers);
     Ok(new_session_(Session::builder()?, providers)?)
+}
+
+/// Free VRAM MB of the primary NVIDIA GPU (None on non-NVIDIA hosts).
+fn gpu_free_mb() -> Option<u64> {
+    std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().lines().next()?.trim().parse().ok())
+}
+
+/// True when free VRAM plausibly fits `model`. Heuristic: each model lands
+/// in an ORT session pool (>=2 sessions on small cards), every session
+/// duplicating the weights, plus activation arenas on top — budget 4x the
+/// file size and keep a 300 MB floor for the rest of the pipeline. OCR
+/// graphs that commit onto a nearly-full card die mid-run inside BFCArena;
+/// routing them to CPU upfront is slower but actually runs.
+fn gpu_room_for(model: &std::path::Path) -> bool {
+    let size_mb = std::fs::metadata(model).map(|m| m.len() / 1_048_576).unwrap_or(0);
+    match gpu_free_mb() {
+        Some(free) => free.saturating_sub(300) > size_mb * 4,
+        None => true,
+    }
+}
+
+/// Commit an ORT session via `commit(providers)`, retrying on the CPU
+/// provider when the GPU attempt fails. On 8 GB cards the 7B translator +
+/// LaMa + RF-DETR TRT already hold the VRAM, and OCR session init then dies
+/// in `BFCArena::AllocateRawInternal` even for a few-MB buffer — for the
+/// small OCR graphs, slow beats a failed stage. Disable with
+/// SUIREN_OCR_CPU_FALLBACK=0.
+pub fn commit_gpu_then_cpu<T, F>(providers: &[Providers], model: &std::path::Path, commit: F) -> anyhow::Result<T>
+where
+    F: Fn(&[Providers]) -> anyhow::Result<T>,
+{
+    if !providers.is_empty()
+        && std::env::var("SUIREN_OCR_CPU_FALLBACK")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+        && !gpu_room_for(model)
+    {
+        warn!(
+            "free VRAM too small for OCR model {} ({} MB on card); using CPU execution provider",
+            model.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            gpu_free_mb().unwrap_or(0)
+        );
+        return commit(&[]);
+    }
+    match commit(providers) {
+        Ok(v) => Ok(v),
+        Err(first)
+            if !providers.is_empty()
+                && std::env::var("SUIREN_OCR_CPU_FALLBACK")
+                    .map(|v| v != "0")
+                    .unwrap_or(true) =>
+        {
+            warn!(
+                "OCR session init failed on GPU providers ({first}); retrying on CPU execution provider"
+            );
+            commit(&[])
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// cuFFT custom-op fast path for the FFC LaMa graphs (`lama_large`,

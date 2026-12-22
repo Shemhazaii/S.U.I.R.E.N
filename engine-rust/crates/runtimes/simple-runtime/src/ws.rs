@@ -1334,7 +1334,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         // own detection — "Inpaint" alone on a fresh project erases the
         // source text instead of skipping (text-less pages still skip later).
         let auto_detect = has("inpaint") && blocks.is_empty();
-        if (has("detect") || has("ocr") || auto_detect)
+        if (has("detect") || has("ocr") || has("inpaint") || auto_detect)
             && local_llama::is_loaded()
             && !keep_warm_global
         {
@@ -1401,6 +1401,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             );
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "detect", "blocks": blocks.len()}));
+            // Stage-boundary GPU orchestration (small cards): the detector
+            // session (RF-DETR @1920 TRT ~2.7 GB) must not pin VRAM while
+            // the OCR/translate/inpaint stages load their own models —
+            // ORT never hands its CUDA arena back. The next detect reloads
+            // from the TRT engine cache in ~2 s. SUIREN_STAGE_UNLOAD=0 off.
+            if base_util::onnx::small_gpu() {
+                models.get_detector(settings.detector.detector).unload().await;
+            }
         }
 
         if has("ocr") {
@@ -1447,6 +1455,10 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             }
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "ocr", "blocks": done}));
+            // Same stage-boundary eviction as detect (see note above).
+            if base_util::onnx::small_gpu() {
+                models.get_ocr(settings.ocr.ocr).unload().await;
+            }
         }
 
         // Koharu pipeline order: detect → ocr → inpaint → translate.
@@ -1588,6 +1600,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 }
                 tokio::fs::write(&bg_path, buf.into_inner()).await.map_err(|e| format!("save background: {e}"))?;
                 emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "inpaint"}));
+                // Evict the inpainter after the stage (LaMa ~2 GB) so the
+                // translate stage's translator gets the full card.
+                if base_util::onnx::small_gpu() {
+                    models.get_inpainter(cfg.inpainter.clone()).unload().await;
+                }
             }
         }
 
