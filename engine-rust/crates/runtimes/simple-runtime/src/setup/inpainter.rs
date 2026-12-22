@@ -14,12 +14,24 @@ impl Inpainters {
     pub fn new() -> Self {
         let mut items = HashMap::new();
         let providers = Arc::new(all_providers());
-        // lama_large & lama_mpe are FFC models whose aten FFT nodes have no
-        // CUDA EP kernels: the CUDA EP splits the graph and stitches it back
-        // with ~288 Memcpy sync nodes, which runs far SLOWER than plain CPU
-        // (measured 30-75 s/page vs 4.5 s). Pin them to CPU (empty provider
-        // list); lama_aot is conv-only and genuinely benefits from CUDA.
+        // lama_large & lama_mpe are FFC models: their DFT nodes have no CUDA
+        // EP kernel, so the CUDA EP splits the graph (conv on GPU, FFT on
+        // CPU + Memcpy stitches). Whether that beats plain CPU depends
+        // entirely on window size — see the corrected note below.
         let cpu_only: Arc<Vec<base_util::onnx::Providers>> = Arc::new(Vec::new());
+        // FFC (Large/Mpe) CUDA history, corrected 2212: with BOX masks and
+        // 2048 windows the graph split's ~288 Memcpy nodes cost more than the
+        // GPU conv saves (30-75 s/page). With the slim pixel-accurate text
+        // mask, windows merge small (6 windows / 3.5MP on a busy SFX page)
+        // and CUDA-split wins big: 6.0 s vs 39.9 s page CPU, output identical
+        // (max diff 8/255). Default to CUDA; SUIREN_LAMA_CPU=1 forces the
+        // CPU-pinned behavior for VRAM-tight setups (7B translator + TRT
+        // resident).
+        let lama_providers = if std::env::var("SUIREN_LAMA_CPU").is_ok() {
+            cpu_only.clone()
+        } else {
+            providers.clone()
+        };
         for key in Inpainter::iter() {
             let inpainter = match key {
                 Inpainter::LamaAot => {
@@ -28,11 +40,11 @@ impl Inpainters {
                 }
                 Inpainter::LamaLarge => {
                     // allow:clone
-                    Box::new(lama_large::LamaLargeInpainter::new(cpu_only.clone())) as InpainterType
+                    Box::new(lama_large::LamaLargeInpainter::new(lama_providers.clone())) as InpainterType
                 }
                 Inpainter::LamaMpe => {
                     // allow:clone
-                    Box::new(lama_mpe::LamaLargeInpainter::new(cpu_only.clone())) as InpainterType
+                    Box::new(lama_mpe::LamaLargeInpainter::new(lama_providers.clone())) as InpainterType
                 }
                 Inpainter::QwenEdit => {
                     Box::new(qwen_edit::QwenEditInpainter::new()) as InpainterType
