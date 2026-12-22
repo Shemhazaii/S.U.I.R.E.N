@@ -169,8 +169,12 @@ pub fn plan_windows(mask: &Mask, inpainting_size: u16, places: Option<&Places>) 
     for win in wins.iter_mut() {
         let bw = win.x1 - win.x0 + 1;
         let bh = win.y1 - win.y0 + 1;
-        let pad_w = if bw >= cap { 0 } else { CONTEXT_PX.min(cap - bw) };
-        let pad_h = if bh >= cap { 0 } else { CONTEXT_PX.min(cap - bh) };
+        // The pad applies to BOTH sides, so it must be half the remaining
+        // budget or the grown window reaches 2*cap-bw — which silently
+        // doubled every window past the model's trained size (558x571 for a
+        // 46px glyph: LaMa Large then pastes pure flat white, 255 const).
+        let pad_w = if bw >= cap { 0 } else { CONTEXT_PX.min((cap - bw) / 2) };
+        let pad_h = if bh >= cap { 0 } else { CONTEXT_PX.min((cap - bh) / 2) };
         win.x0 = (win.x0 - pad_w).max(0);
         win.y0 = (win.y0 - pad_h).max(0);
         win.x1 = (win.x1 + pad_w).min(w - 1);

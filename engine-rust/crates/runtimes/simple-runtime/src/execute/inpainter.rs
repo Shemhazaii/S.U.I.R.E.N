@@ -163,7 +163,16 @@ impl Models {
                     sum_area,
                     page_cost as u64
                 );
-                for wnd in &windows {
+                // Windows overlap (context pad), and every window's cmask is
+                // the same page mask cropped — so an unguarded pass repaints
+                // mask pixels a previous window already fixed: the next model
+                // call then sees an already-filled hole (LaMa's FFC keeps the
+                // hole's flat color it was handed — a near-white fill becomes
+                // a near-white final patch on gray). Each mask pixel is
+                // painted by the first covering window; later windows see the
+                // result as context, never as a hole.
+                let mut painted = vec![false; (img.width as usize) * (img.height as usize)];
+                for (wi, wnd) in windows.iter().enumerate() {
                     let cw = (wnd.x1 - wnd.x0) as u16;
                     let ch = (wnd.y1 - wnd.y0) as u16;
                     // Crop from `base`: the model sees the already-filled easy
@@ -182,6 +191,19 @@ impl Models {
                         let mrow = (wnd.y0 + y) as usize * img.width as usize + wnd.x0 as usize;
                         cmask.extend_from_slice(&model_mask.data[mrow..mrow + cw as usize]);
                     }
+                    for (i, mp) in cmask.iter_mut().enumerate() {
+                        if *mp > 127 {
+                            let gx = wnd.x0 as usize + i % cw as usize;
+                            let gy = wnd.y0 as usize + i / cw as usize;
+                            if painted[gy * img.width as usize + gx] {
+                                *mp = 0;
+                            }
+                        }
+                    }
+                    let any_hole = cmask.iter().any(|m| *m > 127);
+                    if !any_hole {
+                        continue;
+                    }
                     let res = self
                         .get_inpainter(config.inpainter)
                         .inpaint(
@@ -195,6 +217,29 @@ impl Models {
                             &ip,
                         )
                         .await?;
+                    // Forensic dumps (SUIREN_INPAINT_DBG=<dir>): window input,
+                    // mask, raw model output before compositing — for white-
+                    // patch root-causing.
+                    if let Some(dir) = std::env::var_os("SUIREN_INPAINT_DBG") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = interface_image::save_raw_image(
+                            &dir.join(format!("w{wi:02}_input.png")),
+                            &crop,
+                        );
+                        let _ = interface_image::save_mask(
+                            &dir.join(format!("w{wi:02}_mask.png")),
+                            interface_image::Mask {
+                                width: cw,
+                                height: ch,
+                                data: cmask.clone(),
+                            },
+                        );
+                        let _ = interface_image::save_raw_image(
+                            &dir.join(format!("w{wi:02}_raw.png")),
+                            &res,
+                        );
+                    }
                     if diffusion && res.width == cw && res.height == ch {
                         // Generative fill: the edit model redraws the whole
                         // window and the window border is a layout object,
@@ -206,6 +251,9 @@ impl Models {
                             let srow = (y as usize * cw as usize) * 3;
                             base.data[drow..drow + (cw as usize) * 3]
                                 .copy_from_slice(&res.data[srow..srow + (cw as usize) * 3]);
+                            let grow = (wnd.y0 + y) as usize * img.width as usize
+                                + wnd.x0 as usize;
+                            painted[grow..grow + cw as usize].fill(true);
                         }
                     } else {
                         // Keep only the model's pixels under the mask, as LaMa's
@@ -216,6 +264,7 @@ impl Models {
                                 let dy_row = (wnd.y0 + (i as u32 / cw as u32)) as usize;
                                 let dy = (dy_row * img.width as usize + wnd.x0 as usize + dx) * 3;
                                 base.data[dy..dy + 3].copy_from_slice(&res.data[i * 3..i * 3 + 3]);
+                                painted[dy / 3] = true;
                             }
                         }
                     }
