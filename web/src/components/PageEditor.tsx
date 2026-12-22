@@ -1905,7 +1905,7 @@ export default function PageEditor({
                 </Button>
               )}
               {stagePanel && (
-                <div className="absolute right-0 top-full z-[60] mt-1.5 w-[360px] rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 text-xs space-y-2.5">
+                <div className="absolute right-0 top-full z-[60] mt-1.5 w-[360px] max-h-[calc(100dvh-64px)] overflow-y-auto overscroll-contain rounded-lg border bg-popover text-popover-foreground shadow-xl p-3 pr-2.5 text-xs space-y-2.5">
                   <div className="font-semibold text-[11px] uppercase tracking-wide text-muted-foreground">
                     Jalankan tahap saja
                   </div>
