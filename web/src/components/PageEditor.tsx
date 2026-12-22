@@ -4,7 +4,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
-import { retryOverrideBody } from '@/lib/pipeline';
 
 // extra lettering fonts beyond the two classic choices; codes are the exact
 // engine-registered families ('Comic Shanns Regular' aliases to 'Comic Shanns'
@@ -14,7 +13,7 @@ const EXTRA_FONTS = FONTS.filter(
 );
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  ListChecks, MousePointer2, Paintbrush, Play, Plus, RefreshCw, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
+  ListChecks, MousePointer2, Paintbrush, Play, Plus, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -1135,18 +1134,6 @@ export default function PageEditor({
     }
     return null;
   }
-  function stageSub(s: Awaited<ReturnType<typeof liveStage>>, elapsed: number, fallback?: string): string {
-    const el = `berjalan ${elapsed}s`;
-    if (!s?.stage) return fallback ? `${fallback} · ${el}` : el;
-    if (s.stage === 'model_download') {
-      const pct = s.tot && s.cur !== undefined
-        ? ` ${fmtBytes(s.cur)}/${fmtBytes(s.tot)} (${Math.min(99, Math.max(1, Math.round((s.cur / s.tot) * 100)))}%)`
-        : '';
-      const file = s.detail ? ` ${s.detail}` : '';
-      return `unduh bobot model${file}${pct} · ${el}`;
-    }
-    return `${stageLabel(s.stage)} · ${el}`;
-  }
   // Koharu-style Activity card data from a liveStage() snapshot: percentage
   // + left/right sub-lines. Model downloads get byte % and a live MB/s rate
   // (measured between polls); pipeline stages get the current stage and,
@@ -1218,75 +1205,6 @@ export default function PageEditor({
     }
   }
 
-  async function pageMtime(): Promise<number> {
-    try {
-      const res = await fetch(`${apiUrl}/pages`);
-      const d = await res.json().catch(() => null);
-      // Watch EVERY artifact of this page, not just one file: batch retries
-      // rewrite translated/<page>.png (+backgrounds/blocks), single retries
-      // rewrite the flat root <stem>.png while translated.png stays stale.
-      const stem = page.replace(/\.[^.]+$/, '');
-      const times: number[] = [];
-      for (const p of d?.pages || []) {
-        const base = (p.name.split('/').pop() || '').replace(/\.[^.]+$/, '');
-        if (base === stem) times.push(p.modifiedAt ?? 0);
-      }
-      return times.length ? Math.max(...times) : 0;
-    } catch {
-      return 0;
-    }
-  }
-  async function retryPage() {
-    setRetrying(true);
-    setError('');
-    const t0 = Date.now();
-    const elapsed = () => Math.round((Date.now() - t0) / 1000);
-    setToast({ text: 'Menerjemahkan ulang halaman…', sub: 'menyiapkan engine' });
-    try {
-      // undo anchor BEFORE the engine re-translates the page: undo restores
-      // the pre-retry background AND blocks (history survives the reload)
-      const snap: HistorySnap = { blocks: copyBlocks(blocks), bg: await snapshotBg() };
-      const before = await pageMtime();
-      const res = await fetch(`${apiUrl}/retry/${encodeURIComponent(page)}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: retryOverrideBody(),
-      });
-      // The framework's 30s HTTP timeout can return 503 while the engine retry
-      // keeps running server-side, so non-2xx is NOT proof of failure. Only 4xx
-      // (bad job/page, job still running) is a real rejection; anything else is
-      // treated as "still working" and judged by whether the file changes.
-      if (res.status === 400 || res.status === 404 || res.status === 409) {
-        const data = await res.json().catch(() => null);
-        setError('Retry gagal: ' + (data?.error || res.status));
-        return;
-      }
-      for (let i = 0; i < 100; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
-        const now = await pageMtime();
-        if (now > before) {
-          pushSnap(snap);
-          await loadBases();
-          await load(true);
-          onSaved();
-          setToast({ text: 'Halaman diterjemahkan ulang', sub: `${elapsed()} detik` });
-          setTimeout(() => setToast(null), 4000);
-          return;
-        }
-        // Live stage from the engine status events mirrored in the job view;
-        // if the job record is gone (registry eviction), fall back to elapsed.
-        const ls = await liveStage();
-        setToast({
-          text: 'Menerjemahkan ulang halaman…',
-          sub: ls?.stage ? undefined : stageSub(ls, elapsed()),
-          ...liveBar(ls, elapsed()),
-        });
-      }
-      setError('Retry tidak selesai — pastikan engine & translator hidup.');
-    } finally {
-      setRetrying(false);
-    }
-  }
 
   // run ONLY the checked pipeline stages, in place: the engine edits its
   // own artifacts (blocks JSON / background PNG) and nothing else is
@@ -1869,15 +1787,6 @@ export default function PageEditor({
               }}
             >
               <RotateCcw className="size-3.5" />
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="outline"
-              onClick={retryPage}
-              disabled={busy || retrying}
-              title="terjemahkan ulang halaman ini dari asli (OCR + inpaint + translate + render oleh engine)"
-            >
-              <RefreshCw className="size-3.5" />
             </Button>
             <Button
               size="icon-sm"
