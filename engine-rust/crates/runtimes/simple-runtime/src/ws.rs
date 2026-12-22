@@ -1038,7 +1038,8 @@ fn fill_one_block_mask(
 /// balloons); after the 3px grow such a blob straddles thin balloon outlines
 /// and LaMa paints the lines out instead of continuing them. Glyph components
 /// always overlap or nearly overlap the quad OCR built from them, so
-/// requiring bbox proximity to some line quad (default margin 8px) plus a
+/// requiring bbox proximity to some line quad (default margin 2px — page-06
+/// balloon-outline strips sat 4px off their quads at page resolution) plus a
 /// small size cap (a missed REAL text region is bigger than the cap) filters
 /// the strays without erasing genuinely missed lettering.
 /// SUIREN_MASK_FP=0 disables; SUIREN_FP_MARGIN=N overrides the margin.
@@ -1054,7 +1055,7 @@ fn filter_stray_mask_components(
     let margin: f64 = std::env::var("SUIREN_FP_MARGIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8.0);
+        .unwrap_or(2.0);
     // axis-aligned rects of every OCR/detect line quad, inflated by margin
     let mut rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     for b in blocks {
