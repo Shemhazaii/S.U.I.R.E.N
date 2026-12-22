@@ -26,7 +26,7 @@ use util::spawn_blocking;
 const SD_RELEASE_A: &str = "master-1206-";
 const SD_RELEASE_B: &str = "baf0da0";
 
-const DEFAULT_PROMPT: &str = "Clean this manga panel: remove ALL text, letters and writing from speech bubbles, boxes and everywhere else, leaving bubbles empty; perfectly reconstruct the background artwork and lineart behind every removed text. Keep every drawing, character, color, border and layout exactly the same. Do not add, translate or render any new text.";
+const DEFAULT_PROMPT: &str = "Remove all texts from the image. Inpaint the area where the text was located by seamlessly matching the background, textures, patterns, and lighting of the surrounding area. Keep everything else completely intact, unchanged, and preserved exactly as it is.";
 const DEFAULT_NEGATIVE: &str = "text, letters, words, watermark, signature, blurry, extra limbs, low quality";
 /// Denoise window long side; Turbo is happy at 1024 and 8 GB cards cope.
 const WINDOW: u32 = 1024;

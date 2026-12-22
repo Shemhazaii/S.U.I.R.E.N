@@ -6,8 +6,9 @@ use strum_macros::EnumIter;
     Serialize, Deserialize, Default, EnumIter, Hash, PartialEq, Eq, Copy, Clone, JsonSchema, Debug,
 )]
 pub enum Inpainter {
-    #[default]
     LamaAot,
+    /// LaMa Large — quality pick, user default since 2026-12.
+    #[default]
     LamaLarge,
     LamaMpe,
     /// Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)

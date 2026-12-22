@@ -32,9 +32,9 @@ export type Pipeline = {
 
 export const DEFAULT_PIPELINE: Pipeline = {
   translator: 'local_llama',
-  ocr: 'auto',
-  detector: 'auto',
-  inpainter: 'lama',
+  ocr: 'hayai',
+  detector: 'rfdetr',
+  inpainter: 'lama_large',
   inpaintPrompt: '',
   injectPrompt: '',
   proofread: false,
