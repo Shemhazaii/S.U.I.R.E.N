@@ -14,6 +14,12 @@ impl Inpainters {
     pub fn new() -> Self {
         let mut items = HashMap::new();
         let providers = Arc::new(all_providers());
+        // lama_large & lama_mpe are FFC models whose aten FFT nodes have no
+        // CUDA EP kernels: the CUDA EP splits the graph and stitches it back
+        // with ~288 Memcpy sync nodes, which runs far SLOWER than plain CPU
+        // (measured 30-75 s/page vs 4.5 s). Pin them to CPU (empty provider
+        // list); lama_aot is conv-only and genuinely benefits from CUDA.
+        let cpu_only: Arc<Vec<base_util::onnx::Providers>> = Arc::new(Vec::new());
         for key in Inpainter::iter() {
             let inpainter = match key {
                 Inpainter::LamaAot => {
@@ -22,12 +28,11 @@ impl Inpainters {
                 }
                 Inpainter::LamaLarge => {
                     // allow:clone
-                    Box::new(lama_large::LamaLargeInpainter::new(providers.clone()))
-                        as InpainterType
+                    Box::new(lama_large::LamaLargeInpainter::new(cpu_only.clone())) as InpainterType
                 }
                 Inpainter::LamaMpe => {
                     // allow:clone
-                    Box::new(lama_mpe::LamaLargeInpainter::new(providers.clone())) as InpainterType
+                    Box::new(lama_mpe::LamaLargeInpainter::new(cpu_only.clone())) as InpainterType
                 }
                 Inpainter::QwenEdit => {
                     Box::new(qwen_edit::QwenEditInpainter::new()) as InpainterType
