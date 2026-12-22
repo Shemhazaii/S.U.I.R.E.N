@@ -246,7 +246,7 @@ export default function PageEditor({
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
   // canvas tools: brush re-inpaint, marquee box, original toggle, undo
-  const [mode, setMode] = useState<'edit' | 'brush' | 'fill' | 'marquee' | 'ocr'>('edit');
+  const [mode, setMode] = useState<'edit' | 'brush' | 'fill' | 'wand' | 'marquee' | 'ocr'>('edit');
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
   const [brushDirty, setBrushDirty] = useState(false);
@@ -264,6 +264,10 @@ export default function PageEditor({
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
+  // brush cosmetics + wand tolerance (Koharu-style selective painting)
+  const [brushColor, setBrushColor] = useState('#ff3c3c');
+  const [brushSize, setBrushSize] = useState(28);
+  const [wandTol, setWandTol] = useState(30);
   // stage-subset runner: re-run only the checked pipeline stages in place
   // (engine edits its own blocks/background artifacts), per page or all pages
   const [stagePanel, setStagePanel] = useState(false);
@@ -790,6 +794,7 @@ export default function PageEditor({
         case 'v': case 'V': setMode('edit'); dragPt.current = null; break;
         case 'b': case 'B': setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; break;
         case 'm': case 'M': setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; break;
+        case 'w': case 'W': setMode(mode === 'wand' ? 'edit' : 'wand'); dragPt.current = null; break;
         case 'o': case 'O': {
           const on = mode !== 'ocr';
           setMode(on ? 'ocr' : 'edit');
@@ -829,7 +834,7 @@ export default function PageEditor({
   function strokeTo(x: number, y: number) {
     const from = dragPt.current ?? { x, y };
     for (const [cv, style, alpha] of [
-      [brushCanvasRef.current, '#ff3c3c', 0.45],
+      [brushCanvasRef.current, brushColor, 0.45],
       [maskCanvasRef.current, '#ffffff', 1],
     ] as [HTMLCanvasElement | null, string, number][]) {
       if (!cv) continue;
@@ -837,7 +842,7 @@ export default function PageEditor({
       if (!ctx) continue;
       ctx.globalAlpha = alpha;
       ctx.strokeStyle = style;
-      ctx.lineWidth = 28;
+      ctx.lineWidth = brushSize;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(from.x, from.y);
@@ -856,6 +861,71 @@ export default function PageEditor({
     dragPt.current = null;
     setBrushDirty(false);
     setFillRects([]);
+  }
+
+  // Magic wand: flood-select the same-colored region around the click
+  // (Koharu-style). Selection paints the export mask (white) AND the
+  // visible tint layer (picked brush color); Shift+klik subtracts.
+  function wandSelect(x: number, y: number, subtract: boolean) {
+    const base = compositeRef.current;
+    const mask = maskCanvasRef.current;
+    const vis = brushCanvasRef.current;
+    if (!base || !mask || !vis) return;
+    const w = base.width, h = base.height;
+    const px = Math.round(x), py = Math.round(y);
+    if (w === 0 || px < 0 || py < 0 || px >= w || py >= h) return;
+    const bctx = base.getContext('2d');
+    const mctx = mask.getContext('2d');
+    const vctx = vis.getContext('2d');
+    if (!bctx || !mctx || !vctx) return;
+    const sd = bctx.getImageData(0, 0, w, h).data;
+    const si = (py * w + px) * 4;
+    const sr = sd[si], sg = sd[si + 1], sb = sd[si + 2];
+    const limit = wandTol * 3; // sum of |dr|+|dg|+|db|
+    const seen = new Uint8Array(w * h);
+    const stack: number[] = [py * w + px];
+    seen[py * w + px] = 1;
+    while (stack.length) {
+      const p = stack.pop() as number;
+      const cx = p % w;
+      const cy = (p / w) | 0;
+      const cand = [
+        cx > 0 ? p - 1 : -1,
+        cx < w - 1 ? p + 1 : -1,
+        cy > 0 ? p - w : -1,
+        cy < h - 1 ? p + w : -1,
+      ];
+      for (const np of cand) {
+        if (np < 0 || seen[np]) continue;
+        const i = np * 4;
+        if (Math.abs(sd[i] - sr) + Math.abs(sd[i + 1] - sg) + Math.abs(sd[i + 2] - sb) > limit) continue;
+        seen[np] = 1;
+        stack.push(np);
+      }
+    }
+    const mImg = mctx.getImageData(0, 0, w, h);
+    const vImg = vctx.getImageData(0, 0, w, h);
+    const md = mImg.data, vd = vImg.data;
+    const cr = parseInt(brushColor.slice(1, 3), 16) || 255;
+    const cg = parseInt(brushColor.slice(3, 5), 16) || 60;
+    const cb = parseInt(brushColor.slice(5, 7), 16) || 60;
+    let touched = false;
+    for (let p = 0; p < seen.length; p++) {
+      if (!seen[p]) continue;
+      touched = true;
+      const i = p * 4;
+      if (subtract) {
+        md[i + 3] = 0;
+        vd[i + 3] = 0;
+      } else {
+        md[i] = 255; md[i + 1] = 255; md[i + 2] = 255; md[i + 3] = 255;
+        vd[i] = cr; vd[i + 1] = cg; vd[i + 2] = cb; vd[i + 3] = 110;
+      }
+    }
+    if (!touched) return;
+    mctx.putImageData(mImg, 0, 0);
+    vctx.putImageData(vImg, 0, 0);
+    setBrushDirty(true);
   }
 
   // fill-box dragging: body moves, corners resize (L-bracket handles)
@@ -900,8 +970,9 @@ export default function PageEditor({
     setBusy(true);
     setError('');
     const t0 = Date.now();
-    const toastText = mode === 'fill' ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…';
-    const toastFallback = mode === 'fill' ? 'model generatif — 5–30 detik per window' : 'patch cepat';
+    const gen = mode === 'fill' || mode === 'wand';
+    const toastText = gen ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…';
+    const toastFallback = gen ? 'model generatif — 5–30 detik per window' : 'patch cepat';
     setToast({ text: toastText, sub: toastFallback });
     // First use of a generative model lazy-downloads several GB of weights;
     // the engine mirrors that progress onto the job view, so poll it here —
@@ -939,7 +1010,7 @@ export default function PageEditor({
           mask: data,
           // brush strokes stay the cheap LaMa patch; rectangle selections in
           // fill mode go to the generative model picked in the panel
-          model: mode === 'fill' ? fillModel : 'lama',
+          model: gen ? fillModel : 'lama',
           ...(fillPrompt.trim() ? { prompt: fillPrompt.trim() } : {}),
         }),
       });
@@ -951,7 +1022,7 @@ export default function PageEditor({
       clearBrush();
       pushSnap(snap);
       setToast({
-        text: mode === 'fill' ? 'Generative fill diterapkan' : 'Inpaint diterapkan',
+        text: gen ? 'Generative fill diterapkan' : 'Inpaint diterapkan',
         sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
       });
       setTimeout(() => setToast(null), 3000);
@@ -2192,6 +2263,7 @@ export default function PageEditor({
             {[
               { label: 'Mode edit teks', key: 'V', fn: () => setMode('edit') },
               { label: 'Coretan inpaint', key: 'B', fn: () => setMode('brush') },
+              { label: 'Sihir seleksi warna', key: 'W', fn: () => setMode('wand') },
               { label: 'Kotak generative fill', key: '', fn: () => setMode('fill') },
               { label: 'Kotak teks baru', key: 'M', fn: () => setMode('marquee') },
               { label: 'Re-OCR region', key: 'O', dis: !origName, fn: () => { if (origName) { setMode('ocr'); setShowOrig(true); } } },
@@ -2273,6 +2345,7 @@ export default function PageEditor({
                 dragPt.current = pt;
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
+                else if (mode === 'wand') { dragPt.current = null; wandSelect(pt.x, pt.y, e.shiftKey); }
                 else if (mode === 'marquee' || mode === 'ocr' || mode === 'fill') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
               }}
               onPointerMove={(e) => {
@@ -2289,7 +2362,7 @@ export default function PageEditor({
               }}
               onPointerUp={(e) => {
                 const pt = overlayPos(e);
-                if (mode === 'brush') dragPt.current = null;
+                if (mode === 'brush' || mode === 'wand') dragPt.current = null;
                 else if (mode === 'marquee') finishMarquee(pt.x, pt.y);
                 else if (mode === 'ocr') finishMarquee(pt.x, pt.y);
                 else if (mode === 'fill') finishMarquee(pt.x, pt.y);
@@ -2539,7 +2612,7 @@ export default function PageEditor({
           >
             <Eye className="size-4" />
           </button>
-          {(mode === 'brush' || mode === 'fill') && (
+          {(mode === 'brush' || mode === 'fill' || mode === 'wand') && (
             <>
               <div className="h-px bg-neutral-700 my-0.5" />
               <button
@@ -2547,7 +2620,7 @@ export default function PageEditor({
                 onClick={applyBrush}
                 disabled={!brushDirty || busy}
                 className="w-8 h-8 rounded-md flex items-center justify-center bg-emerald-600 text-white disabled:opacity-30"
-                title="terapkan inpaint (LaMa untuk coretan, model generatif untuk kotak)"
+                title="terapkan isian (LaMa untuk coretan kuas; model generatif untuk kotak/area wand)"
               >
                 {busy ? '…' : <Check className="size-4" />}
               </button>
@@ -2563,7 +2636,7 @@ export default function PageEditor({
             </>
           )}
         </div>
-        {mode === 'fill' && (
+        {(mode === 'fill' || mode === 'wand') && (
           <div
             className="absolute z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3"
             style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 56, bottom: 12 }}
@@ -2592,14 +2665,25 @@ export default function PageEditor({
               onPointerUp={() => { panelDrag.current = null; }}
             >
               <span className="font-semibold text-[12px]">Generative fill</span>
-              <span className={fillRects.length ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
-                {fillRects.length} kotak dipilih
+              <span className={(mode === 'wand' ? brushDirty : fillRects.length) ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
+                {mode === 'wand' ? (brushDirty ? 'area terpilih' : 'belum ada area') : `${fillRects.length} kotak dipilih`}
               </span>
             </div>
             <span className="text-neutral-500">
-              Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser,
-              dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Boleh beberapa sekaligus.
+              {mode === 'wand'
+                ? 'Klik area untuk menyeleksi warna serupa (Shift+klik mengurangi). Area tersimpan sampai kamu menekan Terapkan fill.'
+                : 'Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser, dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Boleh beberapa sekaligus.'}
             </span>
+            {mode === 'wand' && (
+              <label className="flex items-center gap-2">
+                <span className="text-neutral-500 shrink-0">Toleransi {wandTol}</span>
+                <input
+                  type="range" min={5} max={90} value={wandTol}
+                  onChange={(e) => setWandTol(Number(e.target.value))}
+                  className="w-full accent-violet-600"
+                />
+              </label>
+            )}
             <label className="flex flex-col gap-1">
               <span className="text-neutral-500">Model</span>
               <select
@@ -2612,6 +2696,8 @@ export default function PageEditor({
                 <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
                 <option value="qwen_edit">Qwen Edit</option>
                 <option value="lama">LaMa (cepat)</option>
+                <option value="lama_large">LaMa Large (lebih rapi, masih cepat)</option>
+                <option value="lama_mpe">LaMa MPE</option>
               </select>
             </label>
             <label className="flex flex-col gap-1">
@@ -2645,8 +2731,35 @@ export default function PageEditor({
           </div>
         )}
         {mode === 'brush' && (
-          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500">
-            Lukis coreng pada area yang mau ditambal cepat (LaMa), lalu tombol centang hijau di strip kiri.
+          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500 flex flex-col gap-2">
+            <span>Lukis coreng pada area yang mau ditambal cepat (LaMa), lalu tombol centang hijau di strip kiri.</span>
+            <div className="flex items-center gap-1">
+              {['#ff3c3c', '#ff9f1c', '#ffd93b', '#4ade80', '#38bdf8', '#a78bfa', '#f472b6', '#ffffff'].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setBrushColor(c)}
+                  title={c}
+                  className={`size-5 rounded border ${brushColor === c ? 'ring-2 ring-violet-500' : 'border-neutral-400'}`}
+                  style={{ background: c }}
+                />
+              ))}
+              <input
+                type="color"
+                value={brushColor}
+                onChange={(e) => setBrushColor(e.target.value)}
+                title="warna bebas"
+                className="size-6 p-0 border border-neutral-400 rounded cursor-pointer"
+              />
+            </div>
+            <label className="flex items-center gap-2">
+              <span className="shrink-0">Ukuran {brushSize}px</span>
+              <input
+                type="range" min={6} max={80} value={brushSize}
+                onChange={(e) => setBrushSize(Number(e.target.value))}
+                className="w-full accent-violet-600"
+              />
+            </label>
           </div>
         )}
         </div>
