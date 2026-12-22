@@ -65,6 +65,18 @@ pub fn small_gpu() -> bool {
     gpu_total_mb().is_some_and(|m| m < 12_000)
 }
 
+/// True only when the user FORCES aggressive stage eviction
+/// (SUIREN_STAGE_UNLOAD=1). Auto small-card policy no longer evicts
+/// detector/OCR at detect/ocr stage ends — measured reload is 3-8 s per
+/// stage press while the whole detect/OCR/inpaint set (~6 GB) coexists
+/// on 8 GB cards; only the translator still needs eviction, which the
+/// translate stage performs itself before loading the GGUF.
+pub fn stage_unload_forced() -> bool {
+    std::env::var("SUIREN_STAGE_UNLOAD")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 /// ORT session-pool width for OCR graphs. Each pooled session carries its
 /// own activation arena; the historical 10-wide pool is what makes OCR OOM
 /// inside BFCArena on 8 GB cards (the translator + inpainter + TRT detector
@@ -213,11 +225,23 @@ pub fn fft_ops_session(
 /// 15.8 GB activation buffer), so falling back to CUDA would just OOM.
 pub fn new_trt_fp16_session(cache_dir: &std::path::Path) -> anyhow::Result<SessionBuilder> {
     prewarm(&[Providers::TensorRT]);
+    // Builder opt level 4 fuses more of the DETR/Sdpa graph than the default
+    // 3 (~10-20% faster inference); engine rebuild is one-time and boot
+    // prewarm absorbs it. SUIREN_TRT_LEVEL overrides (0-5).
+    let level: u8 = std::env::var("SUIREN_TRT_LEVEL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    // Per-level subfolder: ORT's engine cache key ignores the builder
+    // options, so a level-3 engine would be silently reused for level 4.
+    let cache = cache_dir.join(format!("lvl{level}"));
+    let _ = std::fs::create_dir_all(&cache);
     let trt = TensorRTExecutionProvider::default()
         .with_device_id(0)
         .with_fp16(true)
+        .with_builder_optimization_level(level)
         .with_engine_cache(true)
-        .with_engine_cache_path(cache_dir.display().to_string())
+        .with_engine_cache_path(cache.display().to_string())
         .build()
         .error_on_failure();
     let builder = new_session_(Session::builder()?, &[])?

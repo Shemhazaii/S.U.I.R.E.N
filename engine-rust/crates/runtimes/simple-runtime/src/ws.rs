@@ -1406,12 +1406,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             );
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "detect", "blocks": blocks.len()}));
-            // Stage-boundary GPU orchestration (small cards): the detector
-            // session (RF-DETR @1920 TRT ~2.7 GB) must not pin VRAM while
-            // the OCR/translate/inpaint stages load their own models —
-            // ORT never hands its CUDA arena back. The next detect reloads
-            // from the TRT engine cache in ~2 s. SUIREN_STAGE_UNLOAD=0 off.
-            if base_util::onnx::small_gpu() {
+            // Stage-boundary GPU orchestration: the detector session stays
+            // RESIDENT now — measured reload on the next stage press was
+            // 3-8 s (ORT re-creating TRT CUDA contexts), while detector +
+            // OCR + LaMa coexist on 8 GB cards (~6 GB total). Only the
+            // 7B translator forces eviction, done by the translate stage
+            // before its load. SUIREN_STAGE_UNLOAD=1 restores the old
+            // per-stage eviction for memory-starved cards.
+            if base_util::onnx::stage_unload_forced() {
                 models.get_detector(settings.detector.detector).unload().await;
             }
         }
@@ -1460,8 +1462,9 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
             }
             save_blocks(&blocks)?;
             emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "ocr", "blocks": done}));
-            // Same stage-boundary eviction as detect (see note above).
-            if base_util::onnx::small_gpu() {
+            // Stay resident like the detector (see detect note above);
+            // SUIREN_STAGE_UNLOAD=1 restores per-stage eviction.
+            if base_util::onnx::stage_unload_forced() {
                 models.get_ocr(settings.ocr.ocr).unload().await;
             }
         }
@@ -1845,7 +1848,18 @@ async fn pre_warm(models: &mut Models) {
     let (img, _) = interface_image::RawImage::rgba(frame);
     let ip: crate::execute::ImageProcessor =
         std::sync::Arc::new(interface_image::CpuImageProcessor::default());
-    match models.run_detector(&img, &settings.detector, &ip).await {
+    // Two passes: the first builds/loads the engine, the second absorbs the
+    // CUDA-context / execution-warmup cost that otherwise lands on the
+    // user's first real page (observed: first detect 6.7 s vs ~2 s warm).
+    let mut first: Result<(), String> = Ok(());
+    for i in 0..2 {
+        if let Err(e) = models.run_detector(&img, &settings.detector, &ip).await {
+            if i == 0 {
+                first = Err(format!("{e}"));
+            }
+        }
+    }
+    match first {
         Ok(_) => info!("boot prewarm: detector ready ({} warm)", format!("{:?}", settings.detector.detector)),
         Err(e) => warn!("boot prewarm: detector failed: {e}"),
     }
