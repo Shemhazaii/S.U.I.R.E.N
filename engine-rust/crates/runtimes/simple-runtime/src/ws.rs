@@ -851,10 +851,17 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         };
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
-        let (out, _, _) = models
+        let (out, _, route) = models
             .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
             .await
             .map_err(|e| format!("inpaint: {e}"))?;
+        // manual region re-pick: the user chose the model, so the stage
+        // routes/<page>.json report (what the ROUTER did) stays untouched;
+        // log this run for grep-ability only.
+        info!(
+            "Route(region): {}",
+            serde_json::to_string(&route).unwrap_or_default()
+        );
         let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
             .ok_or("output buffer")?;
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -1721,10 +1728,29 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     models.get_detector(settings.detector.detector).unload().await;
                     models.get_ocr(settings.ocr.ocr).unload().await;
                 }
-                let (out, _, _) = models
+                let (out, _, route) = models
                     .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
                     .await
                     .map_err(|e| format!("inpaint: {e}"))?;
+                // P5: persist the route report per page so the editor can draw
+                // the routing overlay (region boxes + chosen strategy) from the
+                // service passthrough GET /routes/<page>. Best-effort: routing
+                // must never fail a page because its diagnostic couldn't be saved.
+                {
+                    let routes_dir = out_dir.join("routes");
+                    if std::fs::create_dir_all(&routes_dir).is_ok() {
+                        let _ = std::fs::write(
+                            routes_dir.join(format!("{page}.json")),
+                            serde_json::to_vec(&route).unwrap_or_default(),
+                        );
+                    }
+                    emit(&json!({
+                        "type": "route_report",
+                        "job_id": job_id,
+                        "page": page,
+                        "report": route,
+                    }));
+                }
                 let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
                     .ok_or("output buffer")?;
                 let mut buf = std::io::Cursor::new(Vec::new());
@@ -2689,7 +2715,17 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             let dest = out_dir.join(format!("{stem}.png"));
 
             let outcome: Result<(), String> = async {
-                let mut exp = models.execute_post(page, &settings, None).await.map_err(|e| format!("{e}"))?;
+                let mut exp = models
+                    .execute_post(
+                        page,
+                        &settings,
+                        None,
+                        // P5 editor overlay: batch jobs have no debug dir, so
+                        // persist the route report per page for GET /routes.
+                        Some(out_dir.join("routes").join(format!("{stem}.json"))),
+                    )
+                    .await
+                    .map_err(|e| format!("{e}"))?;
                 let polys = png::bubble_polygons(&exp);
                 for (b, p) in exp.blocks.iter_mut().zip(polys) {
                     if b.bubble_polygon.is_none() {

@@ -1209,6 +1209,30 @@ pub async fn page_background(
     Ok(error(StatusCode::NOT_FOUND, "Not Found"))
 }
 
+/// P5: routing overlay data for a page (written by the engine at
+/// results/<job>/routes/<page>.json after every auto/stage inpaint).
+pub async fn page_route_report(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let res = storage.results(&job_id);
+    // the engine (folder-job path) writes routes next to its page artifacts,
+    // i.e. inside translated/; the stage-page path uses the results root.
+    let candidates = [
+        res.join("translated").join("routes").join(format!("{page}.json")),
+        res.join("routes").join(format!("{page}.json")),
+    ];
+    for file in candidates {
+        if file.is_file() {
+            return Ok(serve_file(&file, Some("no-store")));
+        }
+    }
+    Ok(error(StatusCode::NOT_FOUND, "Not Found"))
+}
+
 // ---------------------------------------------------------------- render / retry / editor save
 
 fn parse_render_body(

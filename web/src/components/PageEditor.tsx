@@ -14,7 +14,7 @@ const EXTRA_FONTS = FONTS.filter(
 );
 import {
   ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  ListChecks, MousePointer2, Paintbrush, Play, Plus, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
+  ListChecks, MousePointer2, Paintbrush, Play, Plus, Redo2, RotateCcw, Route as RouteIcon, Save, ScanText, Square, SquareDashed,
   Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
@@ -44,6 +44,41 @@ type Block = {
 };
 
 type Box = { x: number; y: number; w: number; h: number };
+
+// P5 routing overlay: routes/<page>.json as serialized by the engine
+// (execute/route/mod.rs RouteReport; attempts carry P3+ telemetry)
+type RouteAttempt = {
+  action: string;
+  region: [number, number, number, number];
+  area: number;
+  edge_mean?: number;
+  dev_mean?: number;
+  edge_ratio?: number;
+  dev_ratio?: number;
+  crop?: [number, number, number, number];
+  painted?: number;
+  ms?: number;
+  result: string;
+  post?: { edge_mean?: number; dev_mean?: number; edge_r?: number; dev_r?: number } | null;
+};
+type RouteReport = {
+  requested: string;
+  model: string;
+  auto: boolean;
+  tiered?: { filled: number; left: number } | null;
+  path: string;
+  windows?: { count: number; area: number; page_cost: number } | null;
+  why: string[];
+  evaluation?: {
+    checked: number;
+    failed: number;
+    escalated: number;
+    resolved: number;
+    telea_filled: number;
+    skipped?: string | null;
+    attempts: RouteAttempt[];
+  } | null;
+};
 
 // per-block style resolution (block beats global, same precedence as the engine)
 function famOf(b: Block, opts: Opts): string {
@@ -265,6 +300,11 @@ export default function PageEditor({
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
+  // P5 route overlay: what the router escalated/repaired per region
+  const [routeOn, setRouteOn] = useState(false);
+  const [route, setRoute] = useState<RouteReport | null>(null);
+  const [routeSel, setRouteSel] = useState<RouteAttempt | null>(null);
+  const [routeModel, setRouteModel] = useState('lama_large');
   // brush cosmetics + wand tolerance (Koharu-style selective painting)
   const [brushColor, setBrushColor] = useState('#ff3c3c');
   const [brushSize, setBrushSize] = useState(28);
@@ -1042,6 +1082,63 @@ export default function PageEditor({
       setBusy(false);
     }
   }
+
+  // ---------------------------------------------------------------- P5 route overlay
+  // The engine persists one RouteReport per page after every stage inpaint
+  // (auto AND manual — manual just records the resolved path). The overlay
+  // draws what the ROUTER escalated/fallbacked per region; clicking a box
+  // opens details + a per-region model re-pick that reuses the existing
+  // /inpaint endpoint (manual stroke semantics: exact region mask, no
+  // cascade — the user's pick always wins).
+  useEffect(() => {
+    if (!routeOn) return;
+    let dead = false;
+    void (async () => {
+      try {
+        const r = await fetch(`${apiUrl}/routes/${encodeURIComponent(page)}`);
+        if (!r.ok) { setRoute(null); return; }
+        const j = (await r.json()) as RouteReport;
+        if (!dead) setRoute(j);
+      } catch {
+        if (!dead) setRoute(null);
+      }
+    })();
+    return () => { dead = true; };
+  }, [routeOn, page, apiUrl, imgV]);
+
+  const reinpaintRegion = useCallback(async (a: RouteAttempt) => {
+    if (!natural || busy) return;
+    const t0 = Date.now();
+    setBusy(true);
+    try {
+      const [x0, y0, x1, y1] = a.region;
+      const c = document.createElement('canvas');
+      c.width = natural.w; c.height = natural.h;
+      const cx = c.getContext('2d');
+      if (!cx) return;
+      cx.fillStyle = '#ffffff';
+      cx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+      const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mask: c.toDataURL('image/png'), model: routeModel }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError('Re-inpaint region gagal: ' + (body?.error || res.status));
+        return;
+      }
+      setToast({
+        text: 'Region di-reinpaint (' + routeModel + ')',
+        sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
+      });
+      setTimeout(() => setToast(null), 3000);
+      setImgV(Date.now());
+      await loadBases();
+    } finally {
+      setBusy(false);
+    }
+  }, [apiUrl, busy, natural, page, routeModel]);
 
   function finishMarquee(x: number, y: number) {
     const start = dragPt.current;
@@ -2219,6 +2316,49 @@ export default function PageEditor({
             )}
           </div>, document.body
         )}
+        {routeOn && routeSel && createPortal(
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[95] w-[360px] rounded-xl border bg-popover/97 text-popover-foreground shadow-2xl px-4 py-3 backdrop-blur">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                Keputusan routing — {routeSel.action}
+              </span>
+              <button type="button" onClick={() => setRouteSel(null)} aria-label="tutup"><X className="size-3.5" /></button>
+            </div>
+            <p className="text-xs leading-snug">
+              wilayah [{routeSel.region.join(', ')}] · {routeSel.area}px · hasil:{' '}
+              <b className={routeSel.result === 'unresolved' ? 'text-red-500' : 'text-emerald-500'}>{routeSel.result}</b>
+              {typeof routeSel.ms === 'number' && ` · ${routeSel.ms} ms`}
+            </p>
+            {typeof routeSel.edge_ratio === 'number' && (
+              <p className="text-[11px] text-muted-foreground mt-1">
+                residu edge {routeSel.edge_mean?.toFixed?.(0)}×{routeSel.edge_ratio?.toFixed?.(1)} · dev {routeSel.dev_mean?.toFixed?.(0)}×{routeSel.dev_ratio?.toFixed?.(1)}
+                {routeSel.post && (
+                  <> → setelah: edge {routeSel.post.edge_mean?.toFixed?.(0)} (r {routeSel.post.edge_r?.toFixed?.(1)}) · dev {routeSel.post.dev_mean?.toFixed?.(0)} (r {routeSel.post.dev_r?.toFixed?.(1)})</>
+                )}
+              </p>
+            )}
+            <div className="mt-2 flex items-center gap-2">
+              <select
+                value={routeModel}
+                onChange={(e) => setRouteModel(e.target.value)}
+                className="h-8 rounded-md border bg-background text-xs px-2"
+              >
+                <option value="lama_large">LaMa Large</option>
+                <option value="auto">Auto (router)</option>
+                <option value="lama">LaMa (cepat)</option>
+                <option value="lama_mpe">LaMa MPE</option>
+                <option value="qwen_edit">Qwen Edit</option>
+                <option value="flux2_klein">FLUX.2 klein</option>
+              </select>
+              <Button size="sm" disabled={busy} onClick={() => void reinpaintRegion(routeSel)}>
+                {busy ? 'memproses…' : 'Re-inpaint region'}
+              </Button>
+            </div>
+            <p className="text-[10px] text-muted-foreground mt-1.5">
+              mask = persis kotak region (tanpa pelebaran); pilihan manual selalu menang atas router
+            </p>
+          </div>, document.body
+        )}
         {dirty && !busy && (
           <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
         )}
@@ -2553,6 +2693,56 @@ export default function PageEditor({
                 title="area yang benar-benar dirender engine"
               />
             ))}
+          {/* P5 route overlay: per-region escalation records from the engine's
+              routes/<page>.json. amber = model retry (dilated context),
+              orange = Telea local fill, red dashed = still failing. Click =
+              details + per-region model re-pick. */}
+          {routeOn && route?.evaluation?.attempts?.map((a, i) => {
+            const [x0, y0, x1, y1] = a.region;
+            const bad = a.result === 'unresolved';
+            const telea = a.action === 'telea';
+            return (
+              <div
+                key={'rt' + i}
+                className={`absolute cursor-pointer ${bad ? 'border-2 border-dashed border-red-500' : telea ? 'border-2 border-orange-400' : 'border-2 border-amber-300'}`}
+                style={{
+                  left: x0 * scale, top: y0 * scale,
+                  width: Math.max(1, (x1 - x0) * scale), height: Math.max(1, (y1 - y0) * scale),
+                  zIndex: 47, background: bad ? 'rgba(239,68,68,.12)' : 'rgba(251,191,36,.10)',
+                }}
+                title={`${a.action} → ${a.result}`}
+                onClick={() => setRouteSel(a)}
+              >
+                <span className="absolute -top-4 left-0 text-[10px] leading-none px-1 py-0.5 rounded bg-neutral-900/90 text-neutral-200 whitespace-nowrap">
+                  {a.action}
+                </span>
+              </div>
+            );
+          })}
+          {routeOn && route && scale > 0 && (
+            <div className="absolute right-2 top-2 z-40 max-w-[280px] rounded-md bg-neutral-900/92 px-2.5 py-2 text-[11px] leading-snug text-neutral-200 shadow-xl">
+              <div className="font-medium mb-1">
+                Routing: {route.requested} → {route.model}
+                <span className="text-neutral-400"> · {route.path}</span>
+              </div>
+              {route.tiered && (
+                <div className="text-neutral-400">
+                  model-free: {route.tiered.filled} region terisi, {route.tiered.left} ke model
+                </div>
+              )}
+              {route.evaluation ? (
+                <div className="text-neutral-400">
+                  evaluasi: {route.evaluation.checked} diperiksa, {route.evaluation.failed} residu → {route.evaluation.resolved} beres
+                  {route.evaluation.telea_filled > 0 && `, ${route.evaluation.telea_filled} Telea`}
+                </div>
+              ) : (
+                <div className="text-neutral-500">jalur manual — evaluasi residu hanya di mode auto</div>
+              )}
+              {!route.evaluation?.attempts?.length && (
+                <div className="text-neutral-500 mt-1">tidak ada wilayah yang di-escalate</div>
+              )}
+            </div>
+          )}
         </div>
         </div>
         </div>
@@ -2605,6 +2795,14 @@ export default function PageEditor({
             <ScanText className="size-4" />
           </button>
           <div className="h-px bg-neutral-700 my-0.5" />
+          <button
+            type="button"
+            onClick={() => { setRouteOn((v) => !v); setRouteSel(null); }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${routeOn ? 'bg-amber-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="tampilkan overlay keputusan routing inpaint (wilayah yang di-escalate/diperbaiki router)"
+          >
+            <RouteIcon className="size-4" />
+          </button>
           <button
             type="button"
             onClick={undo}

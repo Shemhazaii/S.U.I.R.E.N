@@ -403,6 +403,26 @@ chibi-face color smudge + ghost line removed, no regressions. Python mirror of t
 metric for calibration: p0-baseline/eval_probe.py (Rust unit probe: EVAL_PROBE_DIR=...
 cargo test --release eval_probe_corpus -- --ignored --nocapture).
 
+**Phase 5 — UX: DONE 2026-12-23 (`feat/inpaint-router`).**
+Route overlay in PageEditor: toolbar toggle draws every escalation attempt from the
+engine's per-page route report (amber = lama_dilated retry, orange = Telea fill, red
+dashed = still unresolved, each labeled with its action); a corner chip summarizes
+requested→resolved model, path, tier counts and evaluation counts. Clicking a box opens
+a details panel (pre/post evaluator stats, ms) with a per-region model re-pick that
+POSTs the existing /inpaint endpoint with a mask of EXACTLY the region rect (no dilation;
+manual always wins). Plumbing: folder jobs now persist `translated/routes/<page>.json`
+(execute_post `route_out` seam — the ws stage path also writes routes/<page>.json and
+emits a `route_report` ws event); service passthrough GET
+`/v1/translations/batch/{job}/routes/{page}` (candidates: translated/routes then routes,
+mirroring page_background). Settings → Pipeline: collapsible "Advanced routing" card
+(Koharu-style per-stage card, shown only when inpainter=auto, read-only policy text —
+no editable knobs, thresholds stay engine-side). Also fixed: web upload dropped
+`inpainter=auto` from the multipart form (auto silently became default lama).
+Verified E2E on a live batch job (jp_manhattan, inpainter=auto): report served with
+36 checked / 3 failed / 2 resolved / 2 telea incl. the known ghost region
+[510,372,553,432] `telea→unresolved`; overlay boxes + labels render in-browser;
+re-inpaint of the ghost region round-tripped (background rewritten). Screenshotted.
+
 **Phase 4 — texture spike: FAILED THE GATE, reconstructor NOT promoted (2026-12-23).**
 Code: `route/texture.rs` behind cargo feature `texture-spike` (opencv/xphoto — contrib;
 system OpenCV 5 has libopencv_xphoto, bindings regenerate fine; shipped builds unaffected,

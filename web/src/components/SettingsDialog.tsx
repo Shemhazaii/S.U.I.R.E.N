@@ -261,6 +261,19 @@ export function SettingsDialog({
                 ]}
                 onPick={(v) => patchPipe({ inpainter: v })}
               />
+              {pipe.inpainter === 'auto' && (
+                <details className="rounded-md border border-input px-3 py-2">
+                  <summary className="cursor-pointer text-xs font-medium select-none">
+                    {t('settings.routingCard')}
+                  </summary>
+                  <p className="text-[11px] text-muted-foreground mt-2 leading-relaxed">
+                    {t('settings.routingCardHint')}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground mt-1 leading-relaxed">
+                    {t('settings.routingOverlay')}
+                  </p>
+                </details>
+              )}
               {pipe.inpainter.startsWith('diffusion') && (
                 <div className="grid gap-1">
                   <span className="text-xs text-muted-foreground">{t('form.inpaintPrompt')}</span>
