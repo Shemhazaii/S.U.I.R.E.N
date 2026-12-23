@@ -10,6 +10,7 @@ mod seg_mosaic;
 mod seg_white_bars;
 pub(crate) mod sfx;
 mod sfx_style;
+pub(crate) mod route;
 pub(crate) mod textline_merge;
 mod tiered_fill;
 mod translator;
