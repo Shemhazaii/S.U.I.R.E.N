@@ -1227,6 +1227,111 @@ fn fill_block_mask(mdata: &mut [u8], w: u32, h: u32, blocks: &[textline_merge::T
     painted
 }
 
+fn point_in_poly(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
+    let mut c = false;
+    let n = poly.len();
+    for i in 0..n {
+        let [x1, y1] = poly[i];
+        let [x2, y2] = poly[(i + 1) % n];
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            c = !c;
+        }
+    }
+    c
+}
+
+fn dist_to_outline(x: f64, y: f64, poly: &[[f64; 2]]) -> f64 {
+    let mut best = f64::MAX;
+    let n = poly.len();
+    for i in 0..n {
+        let [x1, y1] = poly[i];
+        let [x2, y2] = poly[(i + 1) % n];
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 == 0.0 {
+            0.0
+        } else {
+            (((x - x1) * dx + (y - y1) * dy) / l2).clamp(0.0, 1.0)
+        };
+        let d = ((x - (x1 + t * dx)).powi(2) + (y - (y1 + t * dy)).powi(2)).sqrt();
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+/// Ink backstop for inpaint: build a page mask of lettering-like ink the
+/// detector pixel mask missed — DARK pixels with a BRIGHT local surround
+/// (box-mean over r=12), strictly INSIDE a balloon interior and >=12px from
+/// its outline. Catches handwritten SFX columns, thin kana strokes, connector
+/// bars and anti-aliased edges that RF-DETR's prob map under-covers, which
+/// otherwise survive inpainting as faint ghost smudges (the mask, not the
+/// model, is the root cause: LaMa only repaints what is masked). The result
+/// is grown separately and ORed onto the main mask, so stray-filter/grow/
+/// quad-fallback semantics stay untouched. Per-balloon area guard (25%): a
+/// balloon crossed by art (chibi bodies) is never half-erased.
+/// Disable with SUIREN_INK_FILL=0.
+fn balloon_ink_mask(w: u32, h: u32, luma: &image::GrayImage, blocks: &[textline_merge::TextBlock]) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    // summed-area table for the bright-surround test
+    let stride = w + 1;
+    let mut sat = vec![0u64; stride * (h + 1)];
+    for y in 0..h {
+        for x in 0..w {
+            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)]
+                + sat[(y + 1) * stride + x]
+                - sat[y * stride + x]
+                + luma.get_pixel(x as u32, y as u32)[0] as u64;
+        }
+    }
+    const R: usize = 12;
+    let s = |x: usize, y: usize| sat[y * stride + x];
+    let box_mean = |cx: usize, cy: usize| -> f64 {
+        let x0 = cx.saturating_sub(R);
+        let y0 = cy.saturating_sub(R);
+        let x1 = (cx + R + 1).min(w);
+        let y1 = (cy + R + 1).min(h);
+        let area = ((x1 - x0) * (y1 - y0)) as f64;
+        (s(x1, y1) + s(x0, y0) - s(x1, y0) - s(x0, y1)) as f64 / area
+    };
+    let mut out = vec![0u8; w * h];
+    for blk in blocks {
+        let poly = match &blk.bubble_polygon {
+            Some(p) if p.len() >= 3 => p,
+            _ => continue,
+        };
+        let minx = poly.iter().map(|p| p[0]).fold(f64::MAX, f64::min).max(0.0) as usize;
+        let maxx = poly.iter().map(|p| p[0]).fold(f64::MIN, f64::max).min(w as f64 - 1.0) as usize;
+        let miny = poly.iter().map(|p| p[1]).fold(f64::MAX, f64::min).max(0.0) as usize;
+        let maxy = poly.iter().map(|p| p[1]).fold(f64::MIN, f64::max).min(h as f64 - 1.0) as usize;
+        let mut cand: Vec<usize> = Vec::new();
+        for y in miny..=maxy {
+            for x in minx..=maxx {
+                if luma.get_pixel(x as u32, y as u32)[0] >= 120 {
+                    continue;
+                }
+                if box_mean(x, y) <= 165.0 {
+                    continue;
+                }
+                let (fx, fy) = (x as f64, y as f64);
+                if !point_in_poly(fx, fy, poly) || dist_to_outline(fx, fy, poly) < 12.0 {
+                    continue;
+                }
+                cand.push(y * w + x);
+            }
+        }
+        let area = ((maxx - minx + 1) * (maxy - miny + 1)) as f64;
+        if cand.len() as f64 > 0.25 * area {
+            continue; // balloon crossed by art — do not touch
+        }
+        for idx in cand {
+            out[idx] = 255;
+        }
+    }
+    out
+}
+
 async fn run_stage_page(models: &mut Models, cmd: &Value) {
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
     let page = cmd["page"].as_str().unwrap_or("").to_string();
@@ -1508,6 +1613,26 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     }
                     if missed > 0 {
                         info!("stage inpaint: detector mask covers none of {missed} block(s) — quads rasterized as fallback");
+                    }
+                    // Ink backstop: the detector prob map under-covers thin
+                    // handwritten strokes (connector bars, kana tails, AA
+                    // edges) which then survive inpainting as ghost smudges
+                    // — LaMa only repaints masked px. Additive only: ink is
+                    // found on the base page, grown separately, ORed in.
+                    if std::env::var("SUIREN_INK_FILL").map(|v| v != "0").unwrap_or(true) {
+                        let ink_luma = bg_img.to_luma8();
+                        let mut ink = balloon_ink_mask(w, h, &ink_luma, blocks.as_slice());
+                        grow_mask(&mut ink, w, h, grow);
+                        let mut added = 0usize;
+                        for (idx, v) in ink.iter().enumerate() {
+                            if *v != 0 && m[idx] == 0 {
+                                m[idx] = 255;
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            info!("stage inpaint: ink backstop added {added} lettering-like px inside balloons");
+                        }
                     }
                     mdata = m;
                     "detector mask"
