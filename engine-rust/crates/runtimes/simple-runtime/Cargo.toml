@@ -100,6 +100,10 @@ opt-level = 2
 
 [features]
 cuda = ["ort/cuda"]
+# P4 texture-tier spike: pulls opencv xphoto (CONTRIB module — watch the CI
+# OpenCV pin; docs/adaptive-inpaint-routing.md §8). Never enabled in shipped
+# builds; the runtime default (texture_mode=0) leaves it unreachable anyway.
+texture-spike = ["opencv/xphoto"]
 coreml = ["ort/coreml"]
 tensorrt = ["ort/tensorrt"]
 rocm = ["ort/rocm"]

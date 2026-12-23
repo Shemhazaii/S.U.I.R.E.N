@@ -13,6 +13,7 @@ use crate::settings::{Inpainter, InpainterSettings};
 use crate::setup::Models;
 
 use super::evaluator::{self, EvalConfig, FailedRegion};
+use super::texture;
 
 /// What the P3 local-refinement pass did (see RouteReport.evaluation).
 #[derive(Default)]
@@ -42,6 +43,7 @@ pub(crate) async fn refine_residues(
     config: &InpainterSettings,
     ip: &ImageProcessor,
     ecfg: &EvalConfig,
+    texture_mode: u8,
 ) -> anyhow::Result<RefineOutcome> {
     let opts = || InpainterOptions {
         inpainting_size: config.inpainting_size,
@@ -69,30 +71,60 @@ pub(crate) async fn refine_residues(
         let ch = (y1 - y0 + 1) as usize;
         let (crop, cmask, dilated) =
             util::spawn_blocking!(|| crop_region_masks(base, model_mask, x0, y0, cw, ch))?;
-        let res = models
-            .get_inpainter(model)
-            .inpaint(
-                &crop,
-                Mask {
-                    width: cw as u16,
-                    height: ch as u16,
-                    data: dilated,
-                },
-                opts(),
-                ip,
-            )
-            .await?;
-        let size_ok = res.width as usize == cw && res.height as usize == ch;
+        let t0 = std::time::Instant::now();
         let mut painted = 0usize;
-        if size_ok {
-            painted = composite_under_mask(base, &res, x0, y0, cw, &cmask);
-        }
-        out.escalated += 1;
-        let mut pass = size_ok
-            && util::spawn_blocking!(|| recheck_region(
+        let mut size_ok = true;
+        let mut pass;
+        let mut action;
+        let mut post = serde_json::Value::Null;
+        if texture_mode != 0 {
+            // P4 spike: texture reconstructor REPLACES the model rung for
+            // condemned regions (single-variable A/B vs the lama_dilated run).
+            action = match texture_mode {
+                1 => "tex_shiftmap",
+                2 => "tex_fsr_best",
+                3 => "tex_fsr_fast",
+                _ => "tex_patch",
+            };
+            let tm = texture_mode;
+            let filled = texture::fill_crop(&crop, &cmask, tm);
+            match filled {
+                Some(f) if f.width as usize == cw && f.height as usize == ch => {
+                    painted = composite_under_mask(base, &f, x0, y0, cw, &cmask);
+                }
+                _ => size_ok = false,
+            }
+            let (p, st) = util::spawn_blocking!(|| recheck_region(
                 base, model_mask, f.x0, f.y0, f.x1, f.y1, ecfg
             ))?;
-        let mut action = "lama_dilated";
+            pass = size_ok && p;
+            post = st;
+        } else {
+            let res = models
+                .get_inpainter(model)
+                .inpaint(
+                    &crop,
+                    Mask {
+                        width: cw as u16,
+                        height: ch as u16,
+                        data: dilated,
+                    },
+                    opts(),
+                    ip,
+                )
+                .await?;
+            size_ok = res.width as usize == cw && res.height as usize == ch;
+            if size_ok {
+                painted = composite_under_mask(base, &res, x0, y0, cw, &cmask);
+            }
+            let (p, st) = util::spawn_blocking!(|| recheck_region(
+                base, model_mask, f.x0, f.y0, f.x1, f.y1, ecfg
+            ))?;
+            pass = size_ok && p;
+            post = st;
+            action = "lama_dilated";
+        }
+        out.escalated += 1;
         if !pass {
             action = "telea";
             let ok =
@@ -100,9 +132,11 @@ pub(crate) async fn refine_residues(
             if ok {
                 out.telea_filled += 1;
             }
-            pass = util::spawn_blocking!(|| recheck_region(
+            let (p2, st2) = util::spawn_blocking!(|| recheck_region(
                 base, model_mask, f.x0, f.y0, f.x1, f.y1, ecfg
             ))?;
+            pass = p2;
+            post = st2;
         }
         if pass {
             out.resolved += 1;
@@ -117,7 +151,9 @@ pub(crate) async fn refine_residues(
             "crop": [x0, y0, x1, y1],
             "size_ok": size_ok,
             "painted": painted,
+            "ms": t0.elapsed().as_millis() as u64,
             "action": action,
+            "post": post,
             "result": if pass { "resolved" } else { "unresolved" },
         }));
     }
@@ -204,6 +240,8 @@ fn composite_under_mask(
 }
 
 /// Re-measure the component (bbox-intersect mask pixels) after refinement.
+/// Returns (passes_eval, post-reconstruction stats) — the post stats go into
+/// the attempt telemetry so A/B runs grade without re-implementing the metric.
 fn recheck_region(
     base: &RawImage,
     model_mask: &Mask,
@@ -212,7 +250,7 @@ fn recheck_region(
     x1: i64,
     y1: i64,
     ecfg: &EvalConfig,
-) -> bool {
+) -> (bool, serde_json::Value) {
     let iw = base.width as i64;
     let mut list: Vec<u32> = Vec::new();
     for y in y0..=y1 {
@@ -224,7 +262,7 @@ fn recheck_region(
         }
     }
     if list.is_empty() {
-        return true;
+        return (true, serde_json::Value::Null);
     }
     let s = evaluator::measure(base, model_mask, &list, x0, y0, x1, y1, ecfg);
     let edge_r = if s.ring_edge_mean > 0.5 {
@@ -237,10 +275,16 @@ fn recheck_region(
     } else {
         s.dev_mean / 0.5
     };
+    let stats = serde_json::json!({
+        "edge_mean": (s.edge_mean * 10.0).round() / 10.0,
+        "dev_mean": (s.dev_mean * 10.0).round() / 10.0,
+        "edge_r": (edge_r * 10.0).round() / 10.0,
+        "dev_r": (dev_r * 10.0).round() / 10.0,
+    });
     let condemned = edge_r > ecfg.edge_ratio
         && dev_r > ecfg.dev_ratio
         && (s.edge_mean >= ecfg.abs_edge_floor || s.dev_mean >= ecfg.abs_dev_floor);
-    !condemned
+    (!condemned, stats)
 }
 
 /// Telea-fill just this component inside its crop, painted back under the

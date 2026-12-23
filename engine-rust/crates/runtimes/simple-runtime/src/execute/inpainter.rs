@@ -306,6 +306,7 @@ impl Models {
                         config,
                         ip,
                         &route_cfg.eval,
+                        route_cfg.texture_mode,
                     )
                     .await?;
                     summary.escalated = oc.escalated;

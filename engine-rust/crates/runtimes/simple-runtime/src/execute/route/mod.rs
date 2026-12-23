@@ -10,6 +10,7 @@
 pub mod evaluator;
 pub mod selector;
 pub mod strategies;
+pub mod texture;
 
 use serde::Serialize;
 
@@ -97,6 +98,11 @@ pub struct RouteConfig {
     /// is skipped (too many residuals = the evaluator disagrees with the
     /// whole page; re-painting specks one by one would thrash the GPU).
     pub escalation_max_page_factor: f64,
+    /// P4 SPIKE ONLY (never nonzero in shipped configs): replaces the
+    /// lama_dilated ladder rung with a texture reconstructor on condemned
+    /// components, for A/B evaluation. 0=off, 1=shiftmap, 2=fsr_best,
+    /// 3=fsr_fast, 4=patch-fill. Selected only via SUIREN_TEXTURE in auto.
+    pub texture_mode: u8,
 }
 
 impl Default for RouteConfig {
@@ -110,6 +116,7 @@ impl Default for RouteConfig {
             evaluate: false,
             eval: evaluator::EvalConfig::default(),
             escalation_max_page_factor: 0.08,
+            texture_mode: 0,
         }
     }
 }
@@ -127,9 +134,18 @@ impl RouteConfig {
     ///   behavior; auto pays one CPU measurement pass and only re-runs the
     ///   model where residuals were detected.
     pub fn for_auto() -> Self {
+        let texture_mode = match std::env::var("SUIREN_TEXTURE").ok().as_deref() {
+            // P4 spike knob; evaluation only, never set by callers.
+            Some("shiftmap") => 1,
+            Some("fsr_best") => 2,
+            Some("fsr_fast") => 3,
+            Some("patch") => 4,
+            _ => 0,
+        };
         Self {
             max_model_windows: 150,
             evaluate: true,
+            texture_mode,
             ..Default::default()
         }
     }
