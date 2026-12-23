@@ -7,10 +7,29 @@
 //! cascade first); P2/P3 grow this module (auto mode, RouteReport diagnostics,
 //! evaluation + escalation) without touching the model crates.
 
+pub mod evaluator;
 pub mod selector;
 pub mod strategies;
 
 use serde::Serialize;
+
+/// Summary of the P3 evaluator pass (auto mode only): what was measured,
+/// what failed, what the escalation fixed. `None` = evaluator off (every
+/// manual path).
+#[derive(Serialize)]
+pub struct EvalSummary {
+    pub checked: usize,
+    pub failed: usize,
+    /// Failed regions the escalation re-ran the model on (dilated context).
+    pub escalated: usize,
+    /// Of those, how many now pass.
+    pub resolved: usize,
+    /// Residuals still failing that were force-filled with Telea.
+    pub telea_filled: usize,
+    /// Set when escalation was skipped for a pathological residual count.
+    pub skipped: Option<String>,
+    pub attempts: Vec<serde_json::Value>,
+}
 
 /// Why one inpaint call took the path it did (P2 routing diagnostics). The
 /// pipeline path persists it as `<debug>/6_route.json`; every path logs one
@@ -31,6 +50,8 @@ pub struct RouteReport {
     pub windows: Option<WindowPlan>,
     /// Human-readable decision trail, one entry per choice made.
     pub why: Vec<String>,
+    /// P3: evaluator pass result (auto mode; None on manual paths).
+    pub evaluation: Option<EvalSummary>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +87,16 @@ pub struct RouteConfig {
     pub lama_window_cap: u16,
     /// A page pass must shrink to stay in-distribution for LaMa.
     pub page_pass_cap: u16,
+    /// P3: evaluate the model's work per hard component and locally
+    /// re-reconstruct what fails. Off for manual paths (identity contract);
+    /// on for `for_auto()`.
+    pub evaluate: bool,
+    /// Evaluator thresholds.
+    pub eval: evaluator::EvalConfig,
+    /// Escalation budget: total failed area beyond this fraction of the page
+    /// is skipped (too many residuals = the evaluator disagrees with the
+    /// whole page; re-painting specks one by one would thrash the GPU).
+    pub escalation_max_page_factor: f64,
 }
 
 impl Default for RouteConfig {
@@ -76,6 +107,30 @@ impl Default for RouteConfig {
             window_area_factor: 12.0,
             lama_window_cap: 512,
             page_pass_cap: 1024,
+            evaluate: false,
+            eval: evaluator::EvalConfig::default(),
+            escalation_max_page_factor: 0.08,
+        }
+    }
+}
+
+impl RouteConfig {
+    /// The adaptive (auto-mode) policy. Differences from the shipped manual
+    /// defaults are deliberate and measured (P0 corpus route reports):
+    /// - window count cap 40 → 150: pages with dozens of merged components
+    ///   (43/70/94 on the P0 corpus) only exceeded the COUNT cap while their
+    ///   summed area stayed well inside the 12x cost budget; the shrunk page
+    ///   pass they were sent to is the quality compromise windowing exists to
+    ///   avoid. Ultra-dense pages (p33: 243 windows / 62 MP = 27x) still
+    ///   fail the area cap and keep the page pass.
+    /// - evaluation + local refinement on: manual picks keep byte-identical
+    ///   behavior; auto pays one CPU measurement pass and only re-runs the
+    ///   model where residuals were detected.
+    pub fn for_auto() -> Self {
+        Self {
+            max_model_windows: 150,
+            evaluate: true,
+            ..Default::default()
         }
     }
 }

@@ -5,11 +5,299 @@
 
 use interface_image::{Mask, RawImage};
 use interface_inpainter::InpainterOptions;
+use opencv::core::{MatExprTraitConst, MatTrait, MatTraitConst};
 
 use crate::execute::windowed_inpaint::Window;
 use crate::execute::ImageProcessor;
 use crate::settings::{Inpainter, InpainterSettings};
 use crate::setup::Models;
+
+use super::evaluator::{self, EvalConfig, FailedRegion};
+
+/// What the P3 local-refinement pass did (see RouteReport.evaluation).
+#[derive(Default)]
+pub(crate) struct RefineOutcome {
+    pub escalated: usize,
+    pub resolved: usize,
+    pub telea_filled: usize,
+    pub attempts: Vec<serde_json::Value>,
+}
+
+/// P3 local refinement for regions the evaluator condemned. Ladder, cheapest
+/// escalation that changes the INPUT first (same input → byte-identical
+/// output, re-running the identical window is a documented no-op):
+/// 1. re-run the model on that component's window with the hole dilated by 2px
+///    (different prefill → genuinely different reconstruction);
+/// 2. still failing → Telea-fill just that component (never leaves hard
+///    ghost edges; it loses texture, which is why it only follows the model);
+/// composites stay strictly under the ORIGINAL component mask — dilation only
+/// changes what the model sees, never what gets painted (paste-back invariant,
+/// `changed_outside=0` is a graded metric).
+pub(crate) async fn refine_residues(
+    models: &Models,
+    model: Inpainter,
+    base: &mut RawImage,
+    model_mask: &Mask,
+    failed: &[FailedRegion],
+    config: &InpainterSettings,
+    ip: &ImageProcessor,
+    ecfg: &EvalConfig,
+) -> anyhow::Result<RefineOutcome> {
+    let opts = || InpainterOptions {
+        inpainting_size: config.inpainting_size,
+        color: config.inpaint_color,
+        prompt: config.prompt.clone(),
+        variant: config.variant.clone(),
+        ..Default::default()
+    };
+    let mut out = RefineOutcome::default();
+    for f in failed {
+        // Crop window: component bbox + 16px context, clamped to the page and
+        // to the model's trained scale where possible.
+        let pad = 16i64;
+        let mut x0 = (f.x0 - pad).max(0);
+        let mut y0 = (f.y0 - pad).max(0);
+        let mut x1 = (f.x1 + pad).min(base.width as i64 - 1);
+        let mut y1 = (f.y1 + pad).min(base.height as i64 - 1);
+        if x1 - x0 + 1 > 512 || y1 - y0 + 1 > 512 {
+            x0 = f.x0.max(0);
+            y0 = f.y0.max(0);
+            x1 = f.x1.min(base.width as i64 - 1);
+            y1 = f.y1.min(base.height as i64 - 1);
+        }
+        let cw = (x1 - x0 + 1) as usize;
+        let ch = (y1 - y0 + 1) as usize;
+        let (crop, cmask, dilated) =
+            util::spawn_blocking!(|| crop_region_masks(base, model_mask, x0, y0, cw, ch))?;
+        let res = models
+            .get_inpainter(model)
+            .inpaint(
+                &crop,
+                Mask {
+                    width: cw as u16,
+                    height: ch as u16,
+                    data: dilated,
+                },
+                opts(),
+                ip,
+            )
+            .await?;
+        let size_ok = res.width as usize == cw && res.height as usize == ch;
+        let mut painted = 0usize;
+        if size_ok {
+            painted = composite_under_mask(base, &res, x0, y0, cw, &cmask);
+        }
+        out.escalated += 1;
+        let mut pass = size_ok
+            && util::spawn_blocking!(|| recheck_region(
+                base, model_mask, f.x0, f.y0, f.x1, f.y1, ecfg
+            ))?;
+        let mut action = "lama_dilated";
+        if !pass {
+            action = "telea";
+            let ok =
+                util::spawn_blocking!(|| telea_component(base, model_mask, x0, y0, cw, &cmask))?;
+            if ok {
+                out.telea_filled += 1;
+            }
+            pass = util::spawn_blocking!(|| recheck_region(
+                base, model_mask, f.x0, f.y0, f.x1, f.y1, ecfg
+            ))?;
+        }
+        if pass {
+            out.resolved += 1;
+        }
+        out.attempts.push(serde_json::json!({
+            "region": [f.x0, f.y0, f.x1, f.y1],
+            "area": f.area,
+            "edge_ratio": (f.edge_ratio * 10.0).round() / 10.0,
+            "dev_ratio": (f.dev_ratio * 10.0).round() / 10.0,
+            "edge_mean": (f.edge_mean * 10.0).round() / 10.0,
+            "dev_mean": (f.dev_mean * 10.0).round() / 10.0,
+            "crop": [x0, y0, x1, y1],
+            "size_ok": size_ok,
+            "painted": painted,
+            "action": action,
+            "result": if pass { "resolved" } else { "unresolved" },
+        }));
+    }
+    Ok(out)
+}
+
+/// Crop the page window; return (image crop, component mask, component mask
+/// dilated 2px for the model's input only). Component pixels = model_mask
+/// within the bbox (components never overlap, per plan_windows extraction).
+fn crop_region_masks(
+    base: &RawImage,
+    model_mask: &Mask,
+    x0: i64,
+    y0: i64,
+    cw: usize,
+    ch: usize,
+) -> (RawImage, Vec<u8>, Vec<u8>) {
+    let iw = base.width as usize;
+    let mut crop = RawImage {
+        data: Vec::with_capacity(cw * ch * 3),
+        width: cw as u16,
+        height: ch as u16,
+        channels: 3,
+    };
+    let mut cmask = vec![0u8; cw * ch];
+    for y in 0..ch {
+        let srow = ((y0 + y as i64) as usize * iw + x0 as usize) * 3;
+        crop.data.extend_from_slice(&base.data[srow..srow + cw * 3]);
+        let mrow = (y0 + y as i64) as usize * iw + x0 as usize;
+        for x in 0..cw {
+            cmask[y * cw + x] = if model_mask.data[mrow + x] > 127 {
+                255
+            } else {
+                0
+            };
+        }
+    }
+    let mut dilated = cmask.clone();
+    for _ in 0..2 {
+        let src = dilated.clone();
+        for y in 0..ch {
+            for x in 0..cw {
+                if src[y * cw + x] > 127 {
+                    continue;
+                }
+                let hit = (y > 0 && src[(y - 1) * cw + x] > 127)
+                    || (y + 1 < ch && src[(y + 1) * cw + x] > 127)
+                    || (x > 0 && src[y * cw + x - 1] > 127)
+                    || (x + 1 < cw && src[y * cw + x + 1] > 127);
+                if hit {
+                    dilated[y * cw + x] = 255;
+                }
+            }
+        }
+    }
+    (crop, cmask, dilated)
+}
+
+/// Paint the model's crop pixels only where the ORIGINAL component mask says
+/// so (never the dilated halo).
+fn composite_under_mask(
+    base: &mut RawImage,
+    res: &RawImage,
+    x0: i64,
+    y0: i64,
+    cw: usize,
+    cmask: &[u8],
+) -> usize {
+    let iw = base.width as usize;
+    let mut painted = 0usize;
+    for y in 0..(res.height as usize) {
+        for x in 0..cw {
+            if cmask[y * cw + x] > 127 {
+                let d = ((y0 + y as i64) as usize * iw + x0 as usize + x) * 3;
+                let s = (y * cw + x) * 3;
+                if base.data[d..d + 3] != res.data[s..s + 3] {
+                    painted += 1;
+                }
+                base.data[d..d + 3].copy_from_slice(&res.data[s..s + 3]);
+            }
+        }
+    }
+    painted
+}
+
+/// Re-measure the component (bbox-intersect mask pixels) after refinement.
+fn recheck_region(
+    base: &RawImage,
+    model_mask: &Mask,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    ecfg: &EvalConfig,
+) -> bool {
+    let iw = base.width as i64;
+    let mut list: Vec<u32> = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = (y * iw + x) as usize;
+            if model_mask.data[p] > 127 {
+                list.push(p as u32);
+            }
+        }
+    }
+    if list.is_empty() {
+        return true;
+    }
+    let s = evaluator::measure(base, model_mask, &list, x0, y0, x1, y1, ecfg);
+    let edge_r = if s.ring_edge_mean > 0.5 {
+        s.edge_mean / s.ring_edge_mean
+    } else {
+        s.edge_mean / 0.5
+    };
+    let dev_r = if s.ring_dev_mean > 0.5 {
+        s.dev_mean / s.ring_dev_mean
+    } else {
+        s.dev_mean / 0.5
+    };
+    let condemned = edge_r > ecfg.edge_ratio
+        && dev_r > ecfg.dev_ratio
+        && (s.edge_mean >= ecfg.abs_edge_floor || s.dev_mean >= ecfg.abs_dev_floor);
+    !condemned
+}
+
+/// Telea-fill just this component inside its crop, painted back under the
+/// component mask only. Mirrors tiered_fill's Telea idiom (radius 5).
+fn telea_component(
+    base: &mut RawImage,
+    _model_mask: &Mask,
+    x0: i64,
+    y0: i64,
+    cw: usize,
+    cmask: &[u8],
+) -> bool {
+    let iw = base.width as usize;
+    let ch = cmask.len() / cw;
+    let mut crop = vec![0u8; cw * ch * 3];
+    for y in 0..ch {
+        let s = ((y0 + y as i64) as usize * iw + x0 as usize) * 3;
+        crop[y * cw * 3..(y + 1) * cw * 3].copy_from_slice(&base.data[s..s + cw * 3]);
+    }
+    let mut src = match opencv::core::Mat::zeros(ch as i32, cw as i32, opencv::core::CV_8UC3)
+        .and_then(|e| e.to_mat())
+    {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let mut msk = match opencv::core::Mat::zeros(ch as i32, cw as i32, opencv::core::CV_8UC1)
+        .and_then(|e| e.to_mat())
+    {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(crop.as_ptr(), src.data_mut(), crop.len());
+        std::ptr::copy_nonoverlapping(cmask.as_ptr(), msk.data_mut(), cmask.len());
+    }
+    let mut dst = opencv::core::Mat::default();
+    if opencv::photo::inpaint(&src, &msk, &mut dst, 5.0, opencv::photo::INPAINT_TELEA).is_err() {
+        return false;
+    }
+    if dst.rows() != ch as i32 || dst.cols() != cw as i32 || dst.channels() != 3 {
+        return false;
+    }
+    let dd = base_util::opencv_utils::as_slice::<u8>(&mut dst);
+    if dd.len() < cw * ch * 3 {
+        return false;
+    }
+    for y in 0..ch {
+        for x in 0..cw {
+            if cmask[y * cw + x] > 127 {
+                let d = ((y0 + y as i64) as usize * iw + x0 as usize + x) * 3;
+                let s = (y * cw + x) * 3;
+                base.data[d..d + 3].copy_from_slice(&dd[s..s + 3]);
+            }
+        }
+    }
+    true
+}
 
 /// Reconstruct the remaining (hard) mask pixels in native-scale windows.
 ///

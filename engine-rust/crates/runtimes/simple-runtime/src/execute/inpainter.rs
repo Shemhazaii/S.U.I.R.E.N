@@ -124,6 +124,7 @@ impl Models {
                         path: "model-free".into(),
                         windows: None,
                         why,
+                        evaluation: None,
                     };
                     info!(
                         "Route: {}",
@@ -136,7 +137,13 @@ impl Models {
             None => (img.clone(), mask),
         };
 
-        let route_cfg = route::RouteConfig::default();
+        let route_cfg = if auto {
+            route::RouteConfig::for_auto()
+        } else {
+            // Manual picks keep the shipped thresholds and skip evaluation:
+            // the P0 md5-identity contract applies to them forever.
+            route::RouteConfig::default()
+        };
         let diffusion = route::selector::is_diffusion(model);
         // Diffusion sidecars cost minutes per call; by default stick to one
         // pass on the mask crop instead of per-window calls. `edit_windows`
@@ -244,6 +251,78 @@ impl Models {
                 .await?;
         }
 
+        // P3 evaluator (auto only): measure every hard component the model
+        // just painted against its background ring; condemn ghosts; escalate
+        // locally (dilated-context model re-run → Telea). CPU measurement is
+        // ring-capped and page-cheap; GPU only reruns condemned windows while
+        // the session is still warm (before the release below).
+        let evaluation = if route_cfg.evaluate {
+            let (checked, failed) = spawn_blocking!(|| route::evaluator::find_residues(
+                &base,
+                &model_mask,
+                &route_cfg.eval
+            ))?;
+            let mut summary = route::EvalSummary {
+                checked,
+                failed: failed.len(),
+                escalated: 0,
+                resolved: 0,
+                telea_filled: 0,
+                skipped: None,
+                attempts: Vec::new(),
+            };
+            if failed.is_empty() {
+                why.push(format!(
+                    "evaluator: {checked} region(s) measured, no residuals"
+                ));
+            } else {
+                let failed_area: u64 = failed.iter().map(|f| f.area as u64).sum();
+                let budget = (img.width as u64 * img.height as u64) as f64
+                    * route_cfg.escalation_max_page_factor;
+                if failed_area as f64 > budget {
+                    summary.skipped = Some(format!(
+                        "{} region(s), {} px > {:.1}% of page area",
+                        failed.len(),
+                        failed_area,
+                        route_cfg.escalation_max_page_factor * 100.0
+                    ));
+                    why.push(format!(
+                        "evaluator: {} residual(s) flagged but local refinement skipped ({} px exceeds escalation budget)",
+                        failed.len(),
+                        failed_area
+                    ));
+                } else {
+                    why.push(format!(
+                        "evaluator: {}/{} region(s) condemned → local refinement",
+                        failed.len(),
+                        checked
+                    ));
+                    let oc = route::strategies::refine_residues(
+                        self,
+                        model,
+                        &mut base,
+                        &model_mask,
+                        &failed,
+                        config,
+                        ip,
+                        &route_cfg.eval,
+                    )
+                    .await?;
+                    summary.escalated = oc.escalated;
+                    summary.resolved = oc.resolved;
+                    summary.telea_filled = oc.telea_filled;
+                    summary.attempts = oc.attempts;
+                    why.push(format!(
+                        "local refinement: {} escalated, {} resolved, {} telea-filled",
+                        summary.escalated, summary.resolved, summary.telea_filled
+                    ));
+                }
+            }
+            Some(summary)
+        } else {
+            None
+        };
+
         // Hand VRAM back the moment inpaint is done. A resident sd.cpp
         // context (Qwen-Image ~6.5 GB / FLUX ~5 GB) starves every later
         // TRT/ORT session on an 8 GB card — observed as bfc_arena 276 MB
@@ -268,6 +347,7 @@ impl Models {
             },
             windows: win_plan,
             why,
+            evaluation,
         };
         info!(
             "Route: {}",
