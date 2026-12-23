@@ -15,6 +15,18 @@ pub fn is_diffusion(inpainter: Inpainter) -> bool {
     )
 }
 
+/// Resolve a requested inpainter to the model that actually runs. Manual
+/// picks pass through untouched (that is the P1 md5-identity contract);
+/// `Auto` is the adaptive policy, pinned today to LaMa Large — the shipped
+/// quality ceiling with the full cascade enabled. Per-region classification
+/// and VRAM-aware resolution grow here in P3, not at the call sites.
+pub fn resolve_model(requested: Inpainter) -> Inpainter {
+    match requested {
+        Inpainter::Auto => Inpainter::LamaLarge,
+        m => m,
+    }
+}
+
 /// Run the model in page-scale windows around the masked regions at all?
 /// Diffusion picks stay on one pass over the mask crop unless the user opted
 /// into Koharu-style edit windows (which need layout instances to clamp to).
@@ -22,14 +34,16 @@ pub fn want_windows(cfg: &InpainterSettings, diffusion: bool, places_present: bo
     cfg.windowed_inpaint && (!diffusion || (cfg.edit_windows && places_present))
 }
 
-/// Window side budget for the windowed pass. The lama_large/lama_mpe weights
-/// are trained at 512px: fed native windows up to 1024, screentone/hair
-/// features come in finer than the network learned and Large pastes flat white
-/// through textured lettering (page-11 regression, 2212). AOT has no such cap.
-pub fn window_size(cfg: &InpainterSettings, route: &RouteConfig) -> u16 {
-    match cfg.inpainter {
-        Inpainter::LamaLarge | Inpainter::LamaMpe => cfg.inpainting_size.min(route.lama_window_cap),
-        _ => cfg.inpainting_size,
+/// Window side budget for the windowed pass, keyed on the RESOLVED model
+/// (Auto behaves exactly like the model it resolved to). The
+/// lama_large/lama_mpe weights are trained at 512px: fed native windows up
+/// to 1024, screentone/hair features come in finer than the network learned
+/// and Large pastes flat white through textured lettering (page-11
+/// regression, 2212). AOT has no such cap.
+pub fn window_size(model: Inpainter, inpainting_size: u16, route: &RouteConfig) -> u16 {
+    match model {
+        Inpainter::LamaLarge | Inpainter::LamaMpe => inpainting_size.min(route.lama_window_cap),
+        _ => inpainting_size,
     }
 }
 
@@ -132,9 +146,11 @@ mod tests {
     #[test]
     fn lama_large_windows_capped_at_trained_scale() {
         let r = RouteConfig::default();
-        assert_eq!(window_size(&settings(Inpainter::LamaLarge, 2048), &r), 512);
-        assert_eq!(window_size(&settings(Inpainter::LamaMpe, 2048), &r), 512);
-        assert_eq!(window_size(&settings(Inpainter::LamaAot, 2048), &r), 2048);
+        assert_eq!(window_size(Inpainter::LamaLarge, 2048, &r), 512);
+        assert_eq!(window_size(Inpainter::LamaMpe, 2048, &r), 512);
+        assert_eq!(window_size(Inpainter::LamaAot, 2048, &r), 2048);
+        // Auto behaves exactly like the model it resolved to
+        assert_eq!(window_size(resolve_model(Inpainter::Auto), 2048, &r), 512);
     }
 
     #[test]
@@ -152,6 +168,23 @@ mod tests {
             page_pass_size(&settings(Inpainter::QwenEdit, 2048), true, &r),
             2048
         );
+    }
+
+    #[test]
+    fn manual_picks_pass_through_auto_resolves() {
+        // P1/P2 contract: manual selections are untouched (identity runs);
+        // Auto currently resolves to the best shipped model.
+        for m in [
+            Inpainter::LamaAot,
+            Inpainter::LamaLarge,
+            Inpainter::LamaMpe,
+            Inpainter::QwenEdit,
+            Inpainter::Flux2Klein,
+            Inpainter::Flux3Klein,
+        ] {
+            assert_eq!(resolve_model(m), m);
+        }
+        assert_eq!(resolve_model(Inpainter::Auto), Inpainter::LamaLarge);
     }
 
     #[test]

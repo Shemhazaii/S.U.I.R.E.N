@@ -8,7 +8,7 @@ use interface_inpainter::InpainterOptions;
 
 use crate::execute::windowed_inpaint::Window;
 use crate::execute::ImageProcessor;
-use crate::settings::InpainterSettings;
+use crate::settings::{Inpainter, InpainterSettings};
 use crate::setup::Models;
 
 /// Reconstruct the remaining (hard) mask pixels in native-scale windows.
@@ -21,6 +21,7 @@ use crate::setup::Models;
 /// covering window; later windows see the result as context, never as a hole.
 pub(crate) async fn run_windowed(
     models: &Models,
+    model: Inpainter,
     base: &mut RawImage,
     model_mask: &Mask,
     windows: &[Window],
@@ -70,7 +71,7 @@ pub(crate) async fn run_windowed(
             continue;
         }
         let res = models
-            .get_inpainter(config.inpainter)
+            .get_inpainter(model)
             .inpaint(
                 &crop,
                 Mask {
@@ -134,6 +135,7 @@ pub(crate) async fn run_windowed(
 /// in-distribution; diffusion models self-window and take the configured size).
 pub(crate) async fn run_page_pass(
     models: &Models,
+    model: Inpainter,
     base: &mut RawImage,
     model_mask: &Mask,
     config: &InpainterSettings,
@@ -148,7 +150,7 @@ pub(crate) async fn run_page_pass(
         ..Default::default()
     };
     let inpainted = models
-        .get_inpainter(config.inpainter)
+        .get_inpainter(model)
         .inpaint(base, model_mask.clone(), page_opts, ip)
         .await?;
     for (i, pixel) in base.data.chunks_mut(3).enumerate() {

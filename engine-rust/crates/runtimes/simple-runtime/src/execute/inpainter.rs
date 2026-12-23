@@ -4,7 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use util::spawn_blocking;
 
 use crate::{
-    execute::{route, tiered_fill::TieredPlan, windowed_inpaint, ImageProcessor},
+    execute::{
+        route::{self, RouteReport, TieredCounts, WindowPlan},
+        tiered_fill::TieredPlan,
+        windowed_inpaint, ImageProcessor,
+    },
     settings::{self, InpainterSettings},
     setup::Models,
 };
@@ -29,6 +33,8 @@ impl Models {
     /// (route::selector: windows vs page pass, sizes, caps) → reconstruct
     /// (route::strategies) with identical behavior. Thresholds live in
     /// route::RouteConfig; docs/adaptive-inpaint-routing.md tracks the plan.
+    /// Returns the reconstruction plus the routing report (P2 diagnostics:
+    /// what ran and why — persisted as `6_route.json` by the pipeline path).
     pub async fn run_inpainter(
         &self,
         img: &RawImage,
@@ -38,8 +44,19 @@ impl Models {
         ip: &ImageProcessor,
         bubble_instances: &[Mask],
         panel_instances: &[Mask],
-    ) -> anyhow::Result<(RawImage, Mask)> {
+    ) -> anyhow::Result<(RawImage, Mask, RouteReport)> {
         info!("Run Inpainter: {:?}", config.inpainter);
+        // P2 auto mode: manual picks run untouched; Auto resolves through
+        // the router policy. Everything downstream keys on the RESOLVED
+        // model, so an Auto run is byte-identical to the manual model it
+        // picked under the same flags.
+        let model = route::selector::resolve_model(config.inpainter);
+        let auto = config.inpainter == settings::Inpainter::Auto;
+        let mut why = vec![if auto {
+            format!("auto → {model:?} (P2 policy: shipped quality ceiling; classifier/escalation in P3)")
+        } else {
+            format!("manual model selection ({model:?})")
+        }];
         let mask_ = spawn_blocking!(|| match config.mask {
             settings::Mask::Mask => original_mask,
             settings::Mask::RefinedMask => mask.clone(),
@@ -76,10 +93,18 @@ impl Models {
                 "Tiered cleanup: {} region(s) filled without the model, {} left to it",
                 p.easy, p.hard_count
             );
+            why.push(format!(
+                "tiered cleanup: {} region(s) filled model-free, {} left to the model",
+                p.easy, p.hard_count
+            ));
             Some(p)
         } else {
             None
         };
+        let tiered_counts = plan.as_ref().map(|p| TieredCounts {
+            filled: p.easy,
+            left: p.hard_count,
+        });
 
         // Split into: base image (original, or original with easy fills applied)
         // and the mask of pixels that still need the model.
@@ -91,7 +116,20 @@ impl Models {
                 ..
             }) => {
                 if hard_count == 0 {
-                    return Ok((base, mask_));
+                    let report = RouteReport {
+                        requested: format!("{:?}", config.inpainter),
+                        model: format!("{model:?}"),
+                        auto,
+                        tiered: tiered_counts,
+                        path: "model-free".into(),
+                        windows: None,
+                        why,
+                    };
+                    info!(
+                        "Route: {}",
+                        serde_json::to_string(&report).unwrap_or_default()
+                    );
+                    return Ok((base, mask_, report));
                 }
                 (base, hard)
             }
@@ -99,7 +137,7 @@ impl Models {
         };
 
         let route_cfg = route::RouteConfig::default();
-        let diffusion = route::selector::is_diffusion(config.inpainter);
+        let diffusion = route::selector::is_diffusion(model);
         // Diffusion sidecars cost minutes per call; by default stick to one
         // pass on the mask crop instead of per-window calls. `edit_windows`
         // opts into Koharu's generative-fill shape: the edit model redraws
@@ -113,6 +151,7 @@ impl Models {
         // textured pages). A shrunk page pass remains the fallback when the
         // window fan-out exceeds the caps below.
         let mut windowed = false;
+        let mut win_plan: Option<WindowPlan> = None;
         if route::selector::want_windows(config, diffusion, places.is_some()) {
             // The lama_large/lama_mpe weights are trained at 512px (the
             // `lama_large_512px` release). Fed native windows with sides up to
@@ -122,7 +161,7 @@ impl Models {
             // the gradient+halftone+lines cleanly — verified same-mask A/B).
             // Component boxes bigger than the cap still pass through whole
             // (plan_windows only trims the context pad, never the component).
-            let win_size = route::selector::window_size(config, &route_cfg);
+            let win_size = route::selector::window_size(model, config.inpainting_size, &route_cfg);
             let pl = places.as_ref();
             let windows =
                 spawn_blocking!(|| windowed_inpaint::plan_windows(&model_mask, win_size, pl))?;
@@ -136,13 +175,27 @@ impl Models {
             // (dense SFX pages shrink to ~0.5x and repaint soft). So windows
             // win even at several times the shrunk-page pixel cost; the caps
             // only bound runaway fan-out (huge windows, tiny speckles).
-            if route::selector::windows_feasible(
+            let plan_ok = route::selector::windows_feasible(
                 windows.len(),
                 sum_area,
                 page_cost,
                 diffusion,
                 &route_cfg,
-            ) {
+            );
+            win_plan = Some(WindowPlan {
+                count: windows.len(),
+                area: sum_area,
+                page_cost: page_cost as u64,
+            });
+            if plan_ok {
+                why.push(format!(
+                    "windows: {} window(s) native-scale, {} px vs {} px shrunk page pass (caps {} / {}x cost)",
+                    windows.len(),
+                    sum_area,
+                    page_cost as u64,
+                    if diffusion { route_cfg.max_diffusion_windows } else { route_cfg.max_model_windows },
+                    route_cfg.window_area_factor,
+                ));
                 windowed = true;
                 info!(
                     "Windowed inpaint: {} window(s), {} px vs {} px page pass",
@@ -152,6 +205,7 @@ impl Models {
                 );
                 route::strategies::run_windowed(
                     self,
+                    model,
                     &mut base,
                     &model_mask,
                     &windows,
@@ -160,7 +214,16 @@ impl Models {
                     ip,
                 )
                 .await?;
+            } else {
+                why.push(format!(
+                    "window plan rejected ({} window(s), {} px vs {} px shrunk page pass) → page pass at the model's trained scale",
+                    windows.len(),
+                    sum_area,
+                    page_cost as u64,
+                ));
             }
+        } else if !config.windowed_inpaint {
+            why.push("windowed inpaint disabled by settings → page pass".into());
         }
 
         if !windowed {
@@ -174,7 +237,10 @@ impl Models {
             // (the white-patch-behind-onomatopoeia failure). Windows keep
             // native scale; a page pass must shrink to stay in distribution.
             let size = route::selector::page_pass_size(config, diffusion, &route_cfg);
-            route::strategies::run_page_pass(self, &mut base, &model_mask, config, size, ip)
+            why.push(format!(
+                "page pass: whole masked page in one model call at inpainting_size {size}"
+            ));
+            route::strategies::run_page_pass(self, model, &mut base, &model_mask, config, size, ip)
                 .await?;
         }
 
@@ -187,16 +253,35 @@ impl Models {
         // Batch Pass C defers this to chunk end (CHUNK_HOLD): the loop
         // calls release_inpainter_chunk() once before the next chunk.
         if !CHUNK_HOLD.load(Ordering::SeqCst) {
-            self.get_inpainter(config.inpainter).release_weights().await;
+            self.get_inpainter(model).release_weights().await;
         }
 
-        Ok((base, mask_))
+        let report = RouteReport {
+            requested: format!("{:?}", config.inpainter),
+            model: format!("{model:?}"),
+            auto,
+            tiered: tiered_counts,
+            path: if windowed {
+                "windows".into()
+            } else {
+                "page-pass".into()
+            },
+            windows: win_plan,
+            why,
+        };
+        info!(
+            "Route: {}",
+            serde_json::to_string(&report).unwrap_or_default()
+        );
+        Ok((base, mask_, report))
     }
 
     /// Chunk-end release for the batch loop: hands the sd.cpp context
     /// back once per stage chunk, then re-arms the per-call rule.
     pub async fn release_inpainter_chunk(&self, config: &InpainterSettings) {
         CHUNK_HOLD.store(false, Ordering::SeqCst);
-        self.get_inpainter(config.inpainter).release_weights().await;
+        self.get_inpainter(route::selector::resolve_model(config.inpainter))
+            .release_weights()
+            .await;
     }
 }

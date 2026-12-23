@@ -7,7 +7,7 @@ export type Pipeline = {
   translator: string; // custom_openai | local_llama | offline | byok
   ocr: string; // auto | mangaocr | baberu | hayai | tesseract | master
   detector: string; // auto | rfdetr
-  inpainter: string; // lama | diffusion
+  inpainter: string; // auto | lama | lama_large | diffusion... (auto = engine router, experimental)
   inpaintPrompt: string;
   injectPrompt: string;
   proofread: boolean;

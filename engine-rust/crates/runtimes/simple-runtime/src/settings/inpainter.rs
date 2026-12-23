@@ -6,6 +6,12 @@ use strum_macros::EnumIter;
     Serialize, Deserialize, Default, EnumIter, Hash, PartialEq, Eq, Copy, Clone, JsonSchema, Debug,
 )]
 pub enum Inpainter {
+    /// Adaptive routing (docs/adaptive-inpaint-routing.md): the router
+    /// resolves the model + cascade per call and records why it chose them
+    /// (`6_route.json` on the pipeline path). P2 policy = LaMa Large with the
+    /// full model-free cascade; per-region classification and evaluation-
+    /// driven escalation land in P3+. Manual picks below always win.
+    Auto,
     LamaAot,
     /// LaMa Large — quality pick, user default since 2026-12.
     #[default]

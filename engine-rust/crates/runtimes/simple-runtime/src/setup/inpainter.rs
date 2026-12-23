@@ -34,17 +34,22 @@ impl Inpainters {
         };
         for key in Inpainter::iter() {
             let inpainter = match key {
+                // Virtual model id: resolved to a real model by
+                // execute::route::selector::resolve_model before any get().
+                Inpainter::Auto => continue,
                 Inpainter::LamaAot => {
                     // allow:clone
                     Box::new(lama_aot::LamaLargeInpainter::new(providers.clone())) as InpainterType
                 }
                 Inpainter::LamaLarge => {
                     // allow:clone
-                    Box::new(lama_large::LamaLargeInpainter::new(lama_providers.clone())) as InpainterType
+                    Box::new(lama_large::LamaLargeInpainter::new(lama_providers.clone()))
+                        as InpainterType
                 }
                 Inpainter::LamaMpe => {
                     // allow:clone
-                    Box::new(lama_mpe::LamaLargeInpainter::new(lama_providers.clone())) as InpainterType
+                    Box::new(lama_mpe::LamaLargeInpainter::new(lama_providers.clone()))
+                        as InpainterType
                 }
                 Inpainter::QwenEdit => {
                     Box::new(qwen_edit::QwenEditInpainter::new()) as InpainterType

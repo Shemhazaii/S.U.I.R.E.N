@@ -832,6 +832,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         let cfg = crate::settings::InpainterSettings {
             inpainting_size: 2048,
             inpainter: match model {
+                "auto" => crate::settings::Inpainter::Auto,
                 "lama_large" => crate::settings::Inpainter::LamaLarge,
                 "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                 "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
@@ -850,7 +851,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         };
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
-        let (out, _) = models
+        let (out, _, _) = models
             .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
             .await
             .map_err(|e| format!("inpaint: {e}"))?;
@@ -1664,6 +1665,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     Some(m) => crate::settings::InpainterSettings {
                         inpainting_size: 2048,
                         inpainter: match m {
+                            "auto" => crate::settings::Inpainter::Auto,
                             "lama_large" => crate::settings::Inpainter::LamaLarge,
                             "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                             "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
@@ -1719,7 +1721,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     models.get_detector(settings.detector.detector).unload().await;
                     models.get_ocr(settings.ocr.ocr).unload().await;
                 }
-                let (out, _) = models
+                let (out, _, _) = models
                     .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
                     .await
                     .map_err(|e| format!("inpaint: {e}"))?;
@@ -2108,6 +2110,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "inpainter": {
             "inpainter": match inpainter {
+                "auto" => json!("Auto"),
                 "lama_large" => json!("LamaLarge"),
                 "lama_mpe" => json!("LamaMpe"),
                 _ => if is_diff { json!("QwenEdit") } else { json!("LamaAot") },

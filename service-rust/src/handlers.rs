@@ -439,7 +439,7 @@ pub async fn submit_single(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -642,7 +642,7 @@ pub async fn create_project(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -806,7 +806,7 @@ pub async fn submit_batch(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -1454,7 +1454,7 @@ pub async fn ocr_region(
 }
 
 /// Brush re-inpaint / generative fill: body {mask: "data:image/png;base64,...",
-/// model?: "lama"|"lama_large"|"lama_mpe"|"qwen_edit"|"qwen_edit_uncensored"|
+/// model?: "auto"|"lama"|"lama_large"|"lama_mpe"|"qwen_edit"|"qwen_edit_uncensored"|
 /// "flux2_klein", prompt?: str} painted over the inpainted background; the
 /// engine repaints just those pixels, then the client re-renders the page.
 pub async fn inpaint_page(
@@ -1508,8 +1508,13 @@ pub async fn inpaint_page(
         ));
     }
     // Diffusion fills reload a multi-GB model per call and may still be
-    // downloading it on first use; LaMa is sub-second.
-    let budget = if model == "lama" || model == "lama_large" || model == "lama_mpe" {
+    // downloading it on first use; LaMa is sub-second. "auto" resolves to a
+    // LaMa-family model engine-side, so it keeps the LaMa budget.
+    let budget = if model == "auto"
+        || model == "lama"
+        || model == "lama_large"
+        || model == "lama_mpe"
+    {
         Duration::from_secs(300)
     } else {
         Duration::from_secs(1800)

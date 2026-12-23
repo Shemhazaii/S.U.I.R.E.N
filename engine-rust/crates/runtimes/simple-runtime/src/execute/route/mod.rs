@@ -10,6 +10,42 @@
 pub mod selector;
 pub mod strategies;
 
+use serde::Serialize;
+
+/// Why one inpaint call took the path it did (P2 routing diagnostics). The
+/// pipeline path persists it as `<debug>/6_route.json`; every path logs one
+/// `Route: {json}` INFO line so folder jobs stay greppable without debug
+/// artifacts. P3 appends evaluation + fallback-attempt records here.
+#[derive(Serialize)]
+pub struct RouteReport {
+    /// What was requested: "Auto" or the manual model name.
+    pub requested: String,
+    /// Model that actually ran (Auto resolves; manual passes through).
+    pub model: String,
+    pub auto: bool,
+    /// Model-free tier results, when tiered_cleanup ran.
+    pub tiered: Option<TieredCounts>,
+    /// Which reconstruction ran: "model-free" | "windows" | "page-pass".
+    pub path: String,
+    /// Window plan as decided (count/area vs shrunk-page cost).
+    pub windows: Option<WindowPlan>,
+    /// Human-readable decision trail, one entry per choice made.
+    pub why: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct TieredCounts {
+    pub filled: usize,
+    pub left: usize,
+}
+
+#[derive(Serialize)]
+pub struct WindowPlan {
+    pub count: usize,
+    pub area: u64,
+    pub page_cost: u64,
+}
+
 /// Cascade tunables. The defaults reproduce the shipped (a929c33) behavior
 /// byte-for-byte — that is the P0→P1 md5 identity gate. Later phases expose
 /// this as user/job config; nothing reads env knobs here on purpose (the

@@ -253,6 +253,7 @@ export function SettingsDialog({
                 label={t('form.inpainter')}
                 value={pipe.inpainter}
                 options={[
+                  { value: 'auto', label: t('form.inpainter.auto') },
                   { value: 'lama', label: t('form.inpainter.lama') },
                   { value: 'lama_large', label: t('form.inpainter.lamaLarge') },
                   { value: 'diffusion', label: t('form.inpainter.diffusion') },

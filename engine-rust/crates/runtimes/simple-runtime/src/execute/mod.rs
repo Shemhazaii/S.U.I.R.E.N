@@ -868,9 +868,13 @@ impl Models {
 
         let upscaled_img = Arc::new(upscaled_img);
 
-        let (inpainted, mask) = self
+        let (inpainted, mask, route_report) = self
             .run_inpainter(&upscaled_img, mask, mask_refined, &config.inpainter, &ip, &bubble_instances, &panel_instances)
             .await?;
+
+        if let Some(debug_path) = &debug_path {
+            crate::debug::save_json(&route_report, &debug_path.join("6_route.json"))?;
+        }
 
         let inpainted = inpainted.add_a(mask.data);
         if let Some(debug_path) = &debug_path {
