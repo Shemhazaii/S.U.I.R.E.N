@@ -460,7 +460,10 @@ export default function PageEditor({
     }
     setSelected(null);
     setHidden(new Set());
-    const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
+    // cache:'no-store' + ?v: WebKitGTK otherwise serves this URL from its
+    // disk-persistent heuristic cache and the editor keeps showing the
+    // PREVIOUS run's blocks (old language) after every stage translate.
+    const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}?v=${Date.now()}`, { cache: 'no-store' });
     blocksVersion.current = res.headers.get('x-blocks-version') || '';
     if (!res.ok) {
       setError('Gagal memuat blocks: ' + res.status);
@@ -1473,7 +1476,7 @@ export default function PageEditor({
       onSaved();
       // the engine may have rewritten the blocks file during render — re-arm
       // the version token so the next save isn't falsely rejected
-      const vres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}`);
+      const vres = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}?v=${Date.now()}`, { cache: 'no-store' });
       blocksVersion.current = vres.headers.get('x-blocks-version') || '';
     } finally {
       setBusy(false);

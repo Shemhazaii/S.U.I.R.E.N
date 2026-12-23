@@ -1167,6 +1167,15 @@ pub async fn page_blocks(
         return Ok(ok_json(json!([])));
     }
     let mut resp = File::new(&file).into_response();
+    // The engine rewrites this file under the SAME URL after every stage run;
+    // a cached copy makes the editor show the PREVIOUS language forever
+    // (WebKitGTK applies heuristic freshness when no cache-control is sent,
+    // and its disk cache survives app restarts — the user's "translate to
+    // English ran but the page stayed Indonesian" bug). Always revalidate.
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     // Version token for the editor's stale-write guard (see blocks_version).
     if let Ok(md) = std::fs::metadata(&file) {
         if let Ok(ms) = md.modified()?.duration_since(std::time::UNIX_EPOCH) {
