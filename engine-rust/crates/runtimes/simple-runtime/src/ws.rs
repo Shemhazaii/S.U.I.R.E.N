@@ -380,6 +380,42 @@ async fn run_render_page(cmd: &Value) {
                 image::open(&orig).map_err(|e| format!("open original for render: {e}"))?
             }
         };
+        // phase 3: composite the editor's manual cleanup layer (PUT by the
+        // service's manual/{page} route) over the clean background and under
+        // the lettering. backgrounds/ is NEVER written by this — a render
+        // stays a pure f(bg, manual, text): erasing strokes then re-rendering
+        // restores the base pixels, and the client preview (base → manual →
+        // blocks) matches the written artifact exactly.
+        let bg = {
+            let manual_path = results_root.join("manual").join(format!("{page}.png"));
+            match tokio::fs::read(&manual_path).await {
+                Ok(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(layer) => {
+                        let layer = layer.to_rgba8();
+                        if layer.width() == bg.width() && layer.height() == bg.height() {
+                            let mut base = bg.to_rgba8();
+                            image::imageops::overlay(&mut base, &layer, 0, 0);
+                            info!("render {job_id}/{page}: manual layer composited");
+                            image::DynamicImage::ImageRgba8(base)
+                        } else {
+                            warn!(
+                                "render {job_id}/{page}: manual layer {}x{} != page {}x{} — skipped",
+                                layer.width(),
+                                layer.height(),
+                                bg.width(),
+                                bg.height()
+                            );
+                            bg
+                        }
+                    }
+                    Err(e) => {
+                        warn!("render {job_id}/{page}: manual layer unreadable: {e}");
+                        bg
+                    }
+                },
+                Err(_) => bg,
+            }
+        };
         let (w, h) = (bg.width(), bg.height());
         let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
         let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
@@ -1765,7 +1801,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 // Evict the inpainter after the stage (LaMa ~2 GB) so the
                 // translate stage's translator gets the full card.
                 if base_util::onnx::small_gpu() {
-                    models.get_inpainter(cfg.inpainter.clone()).unload().await;
+                    // cfg.inpainter may be the virtual `Auto` id, which is never
+                    // registered in the Inpainters map — resolve first or get() panics.
+                    models
+                        .get_inpainter(crate::execute::route::selector::resolve_model(
+                            cfg.inpainter.clone(),
+                        ))
+                        .unload()
+                        .await;
                 }
             }
         }

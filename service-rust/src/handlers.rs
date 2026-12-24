@@ -2514,6 +2514,55 @@ pub async fn put_page_background(
     })))
 }
 
+/// Manual pixel-edit layer (editor brush/eraser, Photoshop-style). A
+/// user-owned layer stored OUT of the engine's artifacts tree: the engine
+/// never reads or writes it, stage runs leave it alone, and the editor
+/// composites it between the background and the text layers. Original scans
+/// under originals/ stay untouched until the user explicitly saves.
+pub async fn page_manual(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let file = storage
+        .results(&job_id)
+        .join("manual")
+        .join(format!("{page}.png"));
+    if file.is_file() {
+        return Ok(serve_file(&file, Some("no-store")));
+    }
+    Ok(error(StatusCode::NOT_FOUND, "Not Found"))
+}
+
+pub async fn put_page_manual(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+    image: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    if image.is_empty() || image.len() > 25 * 1024 * 1024 {
+        return Ok(error(StatusCode::BAD_REQUEST, "image body missing or too large"));
+    }
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let file = out_root.join("manual").join(format!("{page}.png"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&file, &image)?;
+    Ok(ok_json(json!({
+        "jobId": job_id,
+        "page": page,
+        "bytes": image.len(),
+    })))
+}
+
 /// Persist editor blocks for a page (WYSIWYG save path: bitmap upload alone
 /// would lose text edits when the editor reopens). Body = blocks JSON array,
 /// or {blocks, base_version} where base_version is the x-blocks-version the
