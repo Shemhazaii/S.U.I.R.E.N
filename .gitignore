@@ -10,7 +10,8 @@ web/out/
 web/.next-desktop/
 desktop/node_modules/
 engine-rust/target/
-engine-rust/models/
+engine-rust/models
+p0-baseline/
 web/node_modules/
 node_modules/
 desktop/src-tauri/target/
