@@ -3989,6 +3989,12 @@ export default function PageEditor({
                 placeholder="kosong = default: hapus sensor, isi background"
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 placeholder:text-neutral-500 text-[11px] resize-none"
               />
+              {fillModel.startsWith('flux2') && (
+                <span className="text-[10px] text-neutral-500">
+                  Untuk Flux2-klein sebaiknya dikosongkan — prompt bebas bisa
+                  melemahkan LoRA penghapus bar.
+                </span>
+              )}
             </label>
             <div className="flex gap-1.5 pt-0.5">
               <button
