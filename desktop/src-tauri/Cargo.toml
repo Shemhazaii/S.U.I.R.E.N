@@ -1,6 +1,6 @@
 [package]
 name = "suiren-desktop"
-version = "0.5.8"
+version = "0.5.9"
 description = "Native desktop shell for the Suiren manga-translation stack"
 edition = "2021"
 rust-version = "1.85"
