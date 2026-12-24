@@ -380,6 +380,42 @@ async fn run_render_page(cmd: &Value) {
                 image::open(&orig).map_err(|e| format!("open original for render: {e}"))?
             }
         };
+        // phase 3: composite the editor's manual cleanup layer (PUT by the
+        // service's manual/{page} route) over the clean background and under
+        // the lettering. backgrounds/ is NEVER written by this — a render
+        // stays a pure f(bg, manual, text): erasing strokes then re-rendering
+        // restores the base pixels, and the client preview (base → manual →
+        // blocks) matches the written artifact exactly.
+        let bg = {
+            let manual_path = results_root.join("manual").join(format!("{page}.png"));
+            match tokio::fs::read(&manual_path).await {
+                Ok(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(layer) => {
+                        let layer = layer.to_rgba8();
+                        if layer.width() == bg.width() && layer.height() == bg.height() {
+                            let mut base = bg.to_rgba8();
+                            image::imageops::overlay(&mut base, &layer, 0, 0);
+                            info!("render {job_id}/{page}: manual layer composited");
+                            image::DynamicImage::ImageRgba8(base)
+                        } else {
+                            warn!(
+                                "render {job_id}/{page}: manual layer {}x{} != page {}x{} — skipped",
+                                layer.width(),
+                                layer.height(),
+                                bg.width(),
+                                bg.height()
+                            );
+                            bg
+                        }
+                    }
+                    Err(e) => {
+                        warn!("render {job_id}/{page}: manual layer unreadable: {e}");
+                        bg
+                    }
+                },
+                Err(_) => bg,
+            }
+        };
         let (w, h) = (bg.width(), bg.height());
         let empty = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
         let mut exp = export::Export::new(bg, image::DynamicImage::ImageRgba8(empty), blocks, None);
@@ -832,6 +868,7 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         let cfg = crate::settings::InpainterSettings {
             inpainting_size: 2048,
             inpainter: match model {
+                "auto" => crate::settings::Inpainter::Auto,
                 "lama_large" => crate::settings::Inpainter::LamaLarge,
                 "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                 "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
@@ -850,10 +887,17 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
         };
         let ip: crate::execute::ImageProcessor =
             std::sync::Arc::new(interface_image::CpuImageProcessor::default());
-        let (out, _) = models
+        let (out, _, route) = models
             .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
             .await
             .map_err(|e| format!("inpaint: {e}"))?;
+        // manual region re-pick: the user chose the model, so the stage
+        // routes/<page>.json report (what the ROUTER did) stays untouched;
+        // log this run for grep-ability only.
+        info!(
+            "Route(region): {}",
+            serde_json::to_string(&route).unwrap_or_default()
+        );
         let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
             .ok_or("output buffer")?;
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -1664,6 +1708,7 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     Some(m) => crate::settings::InpainterSettings {
                         inpainting_size: 2048,
                         inpainter: match m {
+                            "auto" => crate::settings::Inpainter::Auto,
                             "lama_large" => crate::settings::Inpainter::LamaLarge,
                             "lama_mpe" => crate::settings::Inpainter::LamaMpe,
                             "qwen_edit" | "qwen_edit_uncensored" => crate::settings::Inpainter::QwenEdit,
@@ -1719,10 +1764,29 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                     models.get_detector(settings.detector.detector).unload().await;
                     models.get_ocr(settings.ocr.ocr).unload().await;
                 }
-                let (out, _) = models
+                let (out, _, route) = models
                     .run_inpainter(&raw, mask.clone(), mask, &cfg, &ip, &[], &[])
                     .await
                     .map_err(|e| format!("inpaint: {e}"))?;
+                // P5: persist the route report per page so the editor can draw
+                // the routing overlay (region boxes + chosen strategy) from the
+                // service passthrough GET /routes/<page>. Best-effort: routing
+                // must never fail a page because its diagnostic couldn't be saved.
+                {
+                    let routes_dir = out_dir.join("routes");
+                    if std::fs::create_dir_all(&routes_dir).is_ok() {
+                        let _ = std::fs::write(
+                            routes_dir.join(format!("{page}.json")),
+                            serde_json::to_vec(&route).unwrap_or_default(),
+                        );
+                    }
+                    emit(&json!({
+                        "type": "route_report",
+                        "job_id": job_id,
+                        "page": page,
+                        "report": route,
+                    }));
+                }
                 let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
                     .ok_or("output buffer")?;
                 let mut buf = std::io::Cursor::new(Vec::new());
@@ -1737,7 +1801,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 // Evict the inpainter after the stage (LaMa ~2 GB) so the
                 // translate stage's translator gets the full card.
                 if base_util::onnx::small_gpu() {
-                    models.get_inpainter(cfg.inpainter.clone()).unload().await;
+                    // cfg.inpainter may be the virtual `Auto` id, which is never
+                    // registered in the Inpainters map — resolve first or get() panics.
+                    models
+                        .get_inpainter(crate::execute::route::selector::resolve_model(
+                            cfg.inpainter.clone(),
+                        ))
+                        .unload()
+                        .await;
                 }
             }
         }
@@ -2108,6 +2179,7 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
         },
         "inpainter": {
             "inpainter": match inpainter {
+                "auto" => json!("Auto"),
                 "lama_large" => json!("LamaLarge"),
                 "lama_mpe" => json!("LamaMpe"),
                 _ => if is_diff { json!("QwenEdit") } else { json!("LamaAot") },
@@ -2686,7 +2758,17 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             let dest = out_dir.join(format!("{stem}.png"));
 
             let outcome: Result<(), String> = async {
-                let mut exp = models.execute_post(page, &settings, None).await.map_err(|e| format!("{e}"))?;
+                let mut exp = models
+                    .execute_post(
+                        page,
+                        &settings,
+                        None,
+                        // P5 editor overlay: batch jobs have no debug dir, so
+                        // persist the route report per page for GET /routes.
+                        Some(out_dir.join("routes").join(format!("{stem}.json"))),
+                    )
+                    .await
+                    .map_err(|e| format!("{e}"))?;
                 let polys = png::bubble_polygons(&exp);
                 for (b, p) in exp.blocks.iter_mut().zip(polys) {
                     if b.bubble_polygon.is_none() {

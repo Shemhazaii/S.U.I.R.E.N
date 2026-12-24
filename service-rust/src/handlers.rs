@@ -439,7 +439,7 @@ pub async fn submit_single(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -642,7 +642,7 @@ pub async fn create_project(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -806,7 +806,7 @@ pub async fn submit_batch(
         detector: detector_choice(form.detector),
         inject_prompt: form.injectPrompt.filter(|s| !s.trim().is_empty()),
         inpainter: form.inpainter.filter(|s| {
-            s.starts_with("diffusion") || matches!(s.as_str(), "lama" | "lama_large" | "lama_mpe")
+            s.starts_with("diffusion") || matches!(s.as_str(), "auto" | "lama" | "lama_large" | "lama_mpe")
         }),
         inpaint_prompt: form.inpaintPrompt.filter(|s| !s.trim().is_empty()),
         review_below: review_gate_choice(form.reviewBelow),
@@ -1209,6 +1209,30 @@ pub async fn page_background(
     Ok(error(StatusCode::NOT_FOUND, "Not Found"))
 }
 
+/// P5: routing overlay data for a page (written by the engine at
+/// results/<job>/routes/<page>.json after every auto/stage inpaint).
+pub async fn page_route_report(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let res = storage.results(&job_id);
+    // the engine (folder-job path) writes routes next to its page artifacts,
+    // i.e. inside translated/; the stage-page path uses the results root.
+    let candidates = [
+        res.join("translated").join("routes").join(format!("{page}.json")),
+        res.join("routes").join(format!("{page}.json")),
+    ];
+    for file in candidates {
+        if file.is_file() {
+            return Ok(serve_file(&file, Some("no-store")));
+        }
+    }
+    Ok(error(StatusCode::NOT_FOUND, "Not Found"))
+}
+
 // ---------------------------------------------------------------- render / retry / editor save
 
 fn parse_render_body(
@@ -1454,7 +1478,7 @@ pub async fn ocr_region(
 }
 
 /// Brush re-inpaint / generative fill: body {mask: "data:image/png;base64,...",
-/// model?: "lama"|"lama_large"|"lama_mpe"|"qwen_edit"|"qwen_edit_uncensored"|
+/// model?: "auto"|"lama"|"lama_large"|"lama_mpe"|"qwen_edit"|"qwen_edit_uncensored"|
 /// "flux2_klein", prompt?: str} painted over the inpainted background; the
 /// engine repaints just those pixels, then the client re-renders the page.
 pub async fn inpaint_page(
@@ -1508,8 +1532,13 @@ pub async fn inpaint_page(
         ));
     }
     // Diffusion fills reload a multi-GB model per call and may still be
-    // downloading it on first use; LaMa is sub-second.
-    let budget = if model == "lama" || model == "lama_large" || model == "lama_mpe" {
+    // downloading it on first use; LaMa is sub-second. "auto" resolves to a
+    // LaMa-family model engine-side, so it keeps the LaMa budget.
+    let budget = if model == "auto"
+        || model == "lama"
+        || model == "lama_large"
+        || model == "lama_mpe"
+    {
         Duration::from_secs(300)
     } else {
         Duration::from_secs(1800)
@@ -2474,6 +2503,55 @@ pub async fn put_page_background(
         .join("translated")
         .join("backgrounds")
         .join(format!("{page}.png"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&file, &image)?;
+    Ok(ok_json(json!({
+        "jobId": job_id,
+        "page": page,
+        "bytes": image.len(),
+    })))
+}
+
+/// Manual pixel-edit layer (editor brush/eraser, Photoshop-style). A
+/// user-owned layer stored OUT of the engine's artifacts tree: the engine
+/// never reads or writes it, stage runs leave it alone, and the editor
+/// composites it between the background and the text layers. Original scans
+/// under originals/ stay untouched until the user explicitly saves.
+pub async fn page_manual(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let file = storage
+        .results(&job_id)
+        .join("manual")
+        .join(format!("{page}.png"));
+    if file.is_file() {
+        return Ok(serve_file(&file, Some("no-store")));
+    }
+    Ok(error(StatusCode::NOT_FOUND, "Not Found"))
+}
+
+pub async fn put_page_manual(
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+    image: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    if image.is_empty() || image.len() > 25 * 1024 * 1024 {
+        return Ok(error(StatusCode::BAD_REQUEST, "image body missing or too large"));
+    }
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let file = out_root.join("manual").join(format!("{page}.png"));
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }

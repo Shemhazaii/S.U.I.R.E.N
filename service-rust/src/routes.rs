@@ -96,6 +96,23 @@ pub fn routes(route: &mut Router) {
             "/v1/translations/batch/{jobId}/background/{page}",
             handlers::page_background,
         );
+        // manual pixel-edit layer (editor brush/eraser): engine never touches it
+        route.get(
+            "/v1/translations/batch/{jobId}/manual/{page}",
+            handlers::page_manual,
+        );
+        route
+            .put(
+                "/v1/translations/batch/{jobId}/manual/{page}",
+                handlers::put_page_manual,
+            )
+            .middleware(LimitBody::megabytes(32));
+        // P5 routing overlay: engine persists routes/<page>.json per page;
+        // the editor fetches it to draw region boxes + chosen strategy.
+        route.get(
+            "/v1/translations/batch/{jobId}/routes/{page}",
+            handlers::page_route_report,
+        );
         route
             .put(
                 "/v1/translations/batch/{jobId}/background/{page}",

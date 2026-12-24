@@ -290,7 +290,7 @@ export default function Dashboard() {
       form.append('onomatopoeiaThreshold', pipe.onomatopoeiaThreshold.trim());
     if (pipe.onomatopoeia && !pipe.onomatopoeiaStyle) form.append('sfxStyle', '0');
     if (pipe.injectPrompt.trim()) form.append('injectPrompt', pipe.injectPrompt.trim());
-    if (pipe.inpainter.startsWith('diffusion') || pipe.inpainter === 'lama_large' || pipe.inpainter === 'lama_mpe') form.append('inpainter', pipe.inpainter);
+    if (pipe.inpainter.startsWith('diffusion') || pipe.inpainter === 'lama_large' || pipe.inpainter === 'lama_mpe' || pipe.inpainter === 'auto') form.append('inpainter', pipe.inpainter);
     if (pipe.inpaintPrompt.trim()) form.append('inpaintPrompt', pipe.inpaintPrompt.trim());
     // "edit only" runs: omit translate and/or the inpaint+render tail —
     // detection + OCR always run, everything else is opt-out (see Settings).

@@ -94,6 +94,15 @@ cd desktop && npm install && npm run prepare-sidecar && npx tauri build
 
 Models (detectors/OCR weights) are fetched on first run into `engine-rust/files/models`; the Hy-MT3 GGUF lives wherever you point the downloader.
 
+### Optional anatomy LoRA for the FLUX.2-klein generative fill
+
+The FLUX.2-klein fill in the page editor removes black censor bars automatically. To also redraw the anatomy underneath, drop any LoRA named `flux_klein_nsfw*.safetensors` (must be trained for FLUX.2-Klein 9B — e.g. NSFW Klein LoRAs on Civitai) into the app's model folder:
+
+- Linux: `~/.local/share/id.shemhazai.suiren-translate/models/inpainter/flux2_klein/`
+- Windows: `%APPDATA%\id.shemhazai.suiren-translate\models\inpainter\flux2_klein\`
+
+If the file is present the engine chains it automatically at strength 0.75 (raise to ~0.9 with `SUIREN_FLUX_LORA2_MULT` for stronger anatomy at the cost of some style drift; set `SUIREN_FLUX_LORA2=off` or remove the file to disable). Leave the fill prompt empty for best results — custom prompts weaken the bar-removal LoRA.
+
 ## Credits & license
 
 This project builds on the open manga-translation ecosystem: the detection/OCR/inpaint engine lineage derives from [manga-image-translator](https://github.com/zyddnys/manga-image-translator) (GPL-3.0) and its Rust engine work; lettering fonts from the OCRFeeder/Comic-Shanns families; models: Tencent Hy-MT2/Hy-MT3; runtime: llama.cpp, ONNX Runtime, Tauri, Next.js, ag-psd.

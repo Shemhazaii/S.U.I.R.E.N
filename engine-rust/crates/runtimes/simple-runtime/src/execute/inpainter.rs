@@ -1,11 +1,14 @@
 use interface_image::{Mask, RawImage};
-use interface_inpainter::InpainterOptions;
 use log::info;
 use std::sync::atomic::{AtomicBool, Ordering};
 use util::spawn_blocking;
 
 use crate::{
-    execute::{tiered_fill::TieredPlan, windowed_inpaint, ImageProcessor},
+    execute::{
+        route::{self, RouteReport, TieredCounts, WindowPlan},
+        tiered_fill::TieredPlan,
+        windowed_inpaint, ImageProcessor,
+    },
     settings::{self, InpainterSettings},
     setup::Models,
 };
@@ -24,6 +27,14 @@ pub fn set_chunk_hold(on: bool) {
 }
 
 impl Models {
+    /// The single inpaint entry behind every path (pipeline stage, folder
+    /// Pass C, single page, editor fills). The adaptive-routing P1 split
+    /// made it classify (tiered_fill: model-free tiers) → decide
+    /// (route::selector: windows vs page pass, sizes, caps) → reconstruct
+    /// (route::strategies) with identical behavior. Thresholds live in
+    /// route::RouteConfig; docs/adaptive-inpaint-routing.md tracks the plan.
+    /// Returns the reconstruction plus the routing report (P2 diagnostics:
+    /// what ran and why — persisted as `6_route.json` by the pipeline path).
     pub async fn run_inpainter(
         &self,
         img: &RawImage,
@@ -33,8 +44,19 @@ impl Models {
         ip: &ImageProcessor,
         bubble_instances: &[Mask],
         panel_instances: &[Mask],
-    ) -> anyhow::Result<(RawImage, Mask)> {
+    ) -> anyhow::Result<(RawImage, Mask, RouteReport)> {
         info!("Run Inpainter: {:?}", config.inpainter);
+        // P2 auto mode: manual picks run untouched; Auto resolves through
+        // the router policy. Everything downstream keys on the RESOLVED
+        // model, so an Auto run is byte-identical to the manual model it
+        // picked under the same flags.
+        let model = route::selector::resolve_model(config.inpainter);
+        let auto = config.inpainter == settings::Inpainter::Auto;
+        let mut why = vec![if auto {
+            format!("auto → {model:?} (P2 policy: shipped quality ceiling; classifier/escalation in P3)")
+        } else {
+            format!("manual model selection ({model:?})")
+        }];
         let mask_ = spawn_blocking!(|| match config.mask {
             settings::Mask::Mask => original_mask,
             settings::Mask::RefinedMask => mask.clone(),
@@ -56,10 +78,14 @@ impl Models {
             let b = bubble_instances.to_vec();
             let p = panel_instances.to_vec();
             let n = (img.width as usize) * (img.height as usize);
-            Some(spawn_blocking!(move || crate::execute::tiered_fill::Places::new(&b, &p, n))?)
+            Some(spawn_blocking!(move || {
+                crate::execute::tiered_fill::Places::new(&b, &p, n)
+            })?)
         };
         let plan = if config.tiered_cleanup
-            && std::env::var("SUIREN_TIERED").map(|v| v != "0").unwrap_or(true)
+            && std::env::var("SUIREN_TIERED")
+                .map(|v| v != "0")
+                .unwrap_or(true)
         {
             let pl = places.as_ref();
             let p = spawn_blocking!(|| crate::execute::tiered_fill::plan_cleanup(img, &mask, pl))?;
@@ -67,10 +93,18 @@ impl Models {
                 "Tiered cleanup: {} region(s) filled without the model, {} left to it",
                 p.easy, p.hard_count
             );
+            why.push(format!(
+                "tiered cleanup: {} region(s) filled model-free, {} left to the model",
+                p.easy, p.hard_count
+            ));
             Some(p)
         } else {
             None
         };
+        let tiered_counts = plan.as_ref().map(|p| TieredCounts {
+            filled: p.easy,
+            left: p.hard_count,
+        });
 
         // Split into: base image (original, or original with easy fills applied)
         // and the mask of pixels that still need the model.
@@ -82,32 +116,40 @@ impl Models {
                 ..
             }) => {
                 if hard_count == 0 {
-                    return Ok((base, mask_));
+                    let report = RouteReport {
+                        requested: format!("{:?}", config.inpainter),
+                        model: format!("{model:?}"),
+                        auto,
+                        tiered: tiered_counts,
+                        path: "model-free".into(),
+                        windows: None,
+                        why,
+                        evaluation: None,
+                        deghost: None,
+                    };
+                    info!(
+                        "Route: {}",
+                        serde_json::to_string(&report).unwrap_or_default()
+                    );
+                    return Ok((base, mask_, report));
                 }
                 (base, hard)
             }
             None => (img.clone(), mask),
         };
 
-        let opts = || InpainterOptions {
-            inpainting_size: config.inpainting_size,
-            color: config.inpaint_color,
-            prompt: config.prompt.clone(),
-            variant: config.variant.clone(),
-            ..Default::default()
+        let route_cfg = if auto {
+            route::RouteConfig::for_auto()
+        } else {
+            // Manual picks keep the shipped thresholds and skip evaluation:
+            // the P0 md5-identity contract applies to them forever.
+            route::RouteConfig::default()
         };
-
-        let mut windowed = false;
+        let diffusion = route::selector::is_diffusion(model);
         // Diffusion sidecars cost minutes per call; by default stick to one
         // pass on the mask crop instead of per-window calls. `edit_windows`
         // opts into Koharu's generative-fill shape: the edit model redraws
         // each window whole, and the places clamp is what bounds the redraw.
-        let diffusion = matches!(
-            config.inpainter,
-            settings::Inpainter::QwenEdit
-                | settings::Inpainter::Flux2Klein
-                | settings::Inpainter::Flux3Klein
-        );
         // The FFC LaMa variants (Large/MPE) used to be pinned to a single
         // shrunk page pass for speed (0.5.4 semantics). That pin is lifted:
         // with the slim pixel-accurate text mask, native-scale windows stay
@@ -116,9 +158,9 @@ impl Models {
         // — a shrunk page pass erases it instead (B=0 reconstruction on
         // textured pages). A shrunk page pass remains the fallback when the
         // window fan-out exceeds the caps below.
-        if config.windowed_inpaint
-            && (!diffusion || (config.edit_windows && places.is_some()))
-        {
+        let mut windowed = false;
+        let mut win_plan: Option<WindowPlan> = None;
+        if route::selector::want_windows(config, diffusion, places.is_some()) {
             // The lama_large/lama_mpe weights are trained at 512px (the
             // `lama_large_512px` release). Fed native windows with sides up to
             // 1024, the screentone/hair features come in finer than the
@@ -127,35 +169,41 @@ impl Models {
             // the gradient+halftone+lines cleanly — verified same-mask A/B).
             // Component boxes bigger than the cap still pass through whole
             // (plan_windows only trims the context pad, never the component).
-            let win_size = if matches!(
-                config.inpainter,
-                settings::Inpainter::LamaLarge | settings::Inpainter::LamaMpe
-            ) {
-                config.inpainting_size.min(512)
-            } else {
-                config.inpainting_size
-            };
+            let win_size = route::selector::window_size(model, config.inpainting_size, &route_cfg);
             let pl = places.as_ref();
-            let windows = spawn_blocking!(|| windowed_inpaint::plan_windows(
-                &model_mask,
-                win_size,
-                pl
-            ))?;
+            let windows =
+                spawn_blocking!(|| windowed_inpaint::plan_windows(&model_mask, win_size, pl))?;
             // A page-sized pass is first shrunk to inpainting_size, so compare
             // the window area against that shrunk page, not the raw page pixels.
-            let scale =
-                (config.inpainting_size as f64 / img.width.max(img.height) as f64).min(1.0);
+            let scale = (config.inpainting_size as f64 / img.width.max(img.height) as f64).min(1.0);
             let page_cost = (img.width as f64 * scale) * (img.height as f64 * scale);
             let sum_area: u64 = windows.iter().map(|w| w.area()).sum();
             // Windows exist for quality, not cost: they keep the model at the
             // page's own scale, while a page pass shrinks the whole artwork
             // (dense SFX pages shrink to ~0.5x and repaint soft). So windows
             // win even at several times the shrunk-page pixel cost; the caps
-            // below only bound runaway fan-out (huge windows, tiny speckles).
-            if !windows.is_empty()
-                && windows.len() <= if diffusion { 8 } else { 40 }
-                && (sum_area as f64) <= page_cost * 12.0
-            {
+            // only bound runaway fan-out (huge windows, tiny speckles).
+            let plan_ok = route::selector::windows_feasible(
+                windows.len(),
+                sum_area,
+                page_cost,
+                diffusion,
+                &route_cfg,
+            );
+            win_plan = Some(WindowPlan {
+                count: windows.len(),
+                area: sum_area,
+                page_cost: page_cost as u64,
+            });
+            if plan_ok {
+                why.push(format!(
+                    "windows: {} window(s) native-scale, {} px vs {} px shrunk page pass (caps {} / {}x cost)",
+                    windows.len(),
+                    sum_area,
+                    page_cost as u64,
+                    if diffusion { route_cfg.max_diffusion_windows } else { route_cfg.max_model_windows },
+                    route_cfg.window_area_factor,
+                ));
                 windowed = true;
                 info!(
                     "Windowed inpaint: {} window(s), {} px vs {} px page pass",
@@ -163,113 +211,27 @@ impl Models {
                     sum_area,
                     page_cost as u64
                 );
-                // Windows overlap (context pad), and every window's cmask is
-                // the same page mask cropped — so an unguarded pass repaints
-                // mask pixels a previous window already fixed: the next model
-                // call then sees an already-filled hole (LaMa's FFC keeps the
-                // hole's flat color it was handed — a near-white fill becomes
-                // a near-white final patch on gray). Each mask pixel is
-                // painted by the first covering window; later windows see the
-                // result as context, never as a hole.
-                let mut painted = vec![false; (img.width as usize) * (img.height as usize)];
-                for (wi, wnd) in windows.iter().enumerate() {
-                    let cw = (wnd.x1 - wnd.x0) as u16;
-                    let ch = (wnd.y1 - wnd.y0) as u16;
-                    // Crop from `base`: the model sees the already-filled easy
-                    // regions as context, never raw lettering.
-                    let mut crop = RawImage {
-                        data: Vec::with_capacity((cw as usize) * (ch as usize) * 3),
-                        width: cw,
-                        height: ch,
-                        channels: 3,
-                    };
-                    let mut cmask: Vec<u8> = Vec::with_capacity((cw as usize) * (ch as usize));
-                    for y in 0..ch as u32 {
-                        let src_row = ((wnd.y0 + y) as usize * img.width as usize + wnd.x0 as usize) * 3;
-                        crop.data
-                            .extend_from_slice(&base.data[src_row..src_row + (cw as usize) * 3]);
-                        let mrow = (wnd.y0 + y) as usize * img.width as usize + wnd.x0 as usize;
-                        cmask.extend_from_slice(&model_mask.data[mrow..mrow + cw as usize]);
-                    }
-                    for (i, mp) in cmask.iter_mut().enumerate() {
-                        if *mp > 127 {
-                            let gx = wnd.x0 as usize + i % cw as usize;
-                            let gy = wnd.y0 as usize + i / cw as usize;
-                            if painted[gy * img.width as usize + gx] {
-                                *mp = 0;
-                            }
-                        }
-                    }
-                    let any_hole = cmask.iter().any(|m| *m > 127);
-                    if !any_hole {
-                        continue;
-                    }
-                    let res = self
-                        .get_inpainter(config.inpainter)
-                        .inpaint(
-                            &crop,
-                            Mask {
-                                width: cw,
-                                height: ch,
-                                data: cmask.clone(),
-                            },
-                            opts(),
-                            &ip,
-                        )
-                        .await?;
-                    // Forensic dumps (SUIREN_INPAINT_DBG=<dir>): window input,
-                    // mask, raw model output before compositing — for white-
-                    // patch root-causing.
-                    if let Some(dir) = std::env::var_os("SUIREN_INPAINT_DBG") {
-                        let dir = std::path::PathBuf::from(dir);
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = interface_image::save_raw_image(
-                            &dir.join(format!("w{wi:02}_input.png")),
-                            &crop,
-                        );
-                        let _ = interface_image::save_mask(
-                            &dir.join(format!("w{wi:02}_mask.png")),
-                            interface_image::Mask {
-                                width: cw,
-                                height: ch,
-                                data: cmask.clone(),
-                            },
-                        );
-                        let _ = interface_image::save_raw_image(
-                            &dir.join(format!("w{wi:02}_raw.png")),
-                            &res,
-                        );
-                    }
-                    if diffusion && res.width == cw && res.height == ch {
-                        // Generative fill: the edit model redraws the whole
-                        // window and the window border is a layout object,
-                        // so keep what it drew — Koharu's redraw semantics.
-                        for y in 0..ch as u32 {
-                            let drow = ((wnd.y0 + y) as usize * img.width as usize
-                                + wnd.x0 as usize)
-                                * 3;
-                            let srow = (y as usize * cw as usize) * 3;
-                            base.data[drow..drow + (cw as usize) * 3]
-                                .copy_from_slice(&res.data[srow..srow + (cw as usize) * 3]);
-                            let grow = (wnd.y0 + y) as usize * img.width as usize
-                                + wnd.x0 as usize;
-                            painted[grow..grow + cw as usize].fill(true);
-                        }
-                    } else {
-                        // Keep only the model's pixels under the mask, as LaMa's
-                        // result must never reach past the lettering.
-                        for (i, mp) in cmask.iter().enumerate() {
-                            if *mp > 127 {
-                                let dx = (i as u32 % cw as u32) as usize;
-                                let dy_row = (wnd.y0 + (i as u32 / cw as u32)) as usize;
-                                let dy = (dy_row * img.width as usize + wnd.x0 as usize + dx) * 3;
-                                base.data[dy..dy + 3].copy_from_slice(&res.data[i * 3..i * 3 + 3]);
-                                painted[dy / 3] = true;
-                            }
-                        }
-                    }
-                }
+                route::strategies::run_windowed(
+                    self,
+                    model,
+                    &mut base,
+                    &model_mask,
+                    &windows,
+                    config,
+                    diffusion,
+                    ip,
+                )
+                .await?;
+            } else {
+                why.push(format!(
+                    "window plan rejected ({} window(s), {} px vs {} px shrunk page pass) → page pass at the model's trained scale",
+                    windows.len(),
+                    sum_area,
+                    page_cost as u64,
+                ));
             }
+        } else if !config.windowed_inpaint {
+            why.push("windowed inpaint disabled by settings → page pass".into());
         }
 
         if !windowed {
@@ -282,24 +244,106 @@ impl Models {
             // and the model flattens masked regions to solid paper-white
             // (the white-patch-behind-onomatopoeia failure). Windows keep
             // native scale; a page pass must shrink to stay in distribution.
-            let page_opts = if diffusion {
-                opts()
-            } else {
-                let mut o = opts();
-                o.inpainting_size = o.inpainting_size.min(1024);
-                o
-            };
-            // One page-sized pass; take model pixels only where the mask says so.
-            let inpainted = self
-                .get_inpainter(config.inpainter)
-                .inpaint(&base, model_mask.clone(), page_opts, &ip)
+            let size = route::selector::page_pass_size(config, diffusion, &route_cfg);
+            why.push(format!(
+                "page pass: whole masked page in one model call at inpainting_size {size}"
+            ));
+            route::strategies::run_page_pass(self, model, &mut base, &model_mask, config, size, ip)
                 .await?;
-            for (i, pixel) in base.data.chunks_mut(3).enumerate() {
-                if model_mask.data[i] > 127 {
-                    pixel.copy_from_slice(&inpainted.data[i * 3..i * 3 + 3]);
+        }
+
+        // P3 evaluator (auto only): measure every hard component the model
+        // just painted against its background ring; condemn ghosts; escalate
+        // locally (dilated-context model re-run → Telea). CPU measurement is
+        // ring-capped and page-cheap; GPU only reruns condemned windows while
+        // the session is still warm (before the release below).
+        let evaluation = if route_cfg.evaluate {
+            let (checked, failed) = spawn_blocking!(|| route::evaluator::find_residues(
+                &base,
+                &model_mask,
+                &route_cfg.eval
+            ))?;
+            let mut summary = route::EvalSummary {
+                checked,
+                failed: failed.len(),
+                escalated: 0,
+                resolved: 0,
+                telea_filled: 0,
+                skipped: None,
+                attempts: Vec::new(),
+            };
+            if failed.is_empty() {
+                why.push(format!(
+                    "evaluator: {checked} region(s) measured, no residuals"
+                ));
+            } else {
+                let failed_area: u64 = failed.iter().map(|f| f.area as u64).sum();
+                let budget = (img.width as u64 * img.height as u64) as f64
+                    * route_cfg.escalation_max_page_factor;
+                if failed_area as f64 > budget {
+                    summary.skipped = Some(format!(
+                        "{} region(s), {} px > {:.1}% of page area",
+                        failed.len(),
+                        failed_area,
+                        route_cfg.escalation_max_page_factor * 100.0
+                    ));
+                    why.push(format!(
+                        "evaluator: {} residual(s) flagged but local refinement skipped ({} px exceeds escalation budget)",
+                        failed.len(),
+                        failed_area
+                    ));
+                } else {
+                    why.push(format!(
+                        "evaluator: {}/{} region(s) condemned → local refinement",
+                        failed.len(),
+                        checked
+                    ));
+                    let oc = route::strategies::refine_residues(
+                        self,
+                        model,
+                        &mut base,
+                        &model_mask,
+                        &failed,
+                        config,
+                        ip,
+                        &route_cfg.eval,
+                        route_cfg.texture_mode,
+                    )
+                    .await?;
+                    summary.escalated = oc.escalated;
+                    summary.resolved = oc.resolved;
+                    summary.telea_filled = oc.telea_filled;
+                    summary.attempts = oc.attempts;
+                    why.push(format!(
+                        "local refinement: {} escalated, {} resolved, {} telea-filled",
+                        summary.escalated, summary.resolved, summary.telea_filled
+                    ));
                 }
             }
-        }
+            Some(summary)
+        } else {
+            None
+        };
+
+        // P3.5 flat-fill de-ghost (auto only, LaMa family only): the
+        // component-averaged evaluator dilutes small ghosts inside big flat
+        // components ("checked:33 no residuals" while a visible wedge sat at
+        // x1229 y320 — measured 2026-12-24). Per-cell dominant-colour fill
+        // repairs them without widening the erase footprint. Diffusion models
+        // redraw whole windows from their own prior; not their problem to own.
+        let deghost = if route_cfg.flatfill && !diffusion {
+            let st =
+                spawn_blocking!(|| route::deghost::flat_fill_residue(&mut base, &model_mask))?;
+            if st.filled_px > 0 {
+                why.push(format!(
+                    "de-ghost: {} cell(s), {} px repainted to local flat colour",
+                    st.cells_filled, st.filled_px
+                ));
+            }
+            Some(st)
+        } else {
+            None
+        };
 
         // Hand VRAM back the moment inpaint is done. A resident sd.cpp
         // context (Qwen-Image ~6.5 GB / FLUX ~5 GB) starves every later
@@ -310,16 +354,37 @@ impl Models {
         // Batch Pass C defers this to chunk end (CHUNK_HOLD): the loop
         // calls release_inpainter_chunk() once before the next chunk.
         if !CHUNK_HOLD.load(Ordering::SeqCst) {
-            self.get_inpainter(config.inpainter).release_weights().await;
+            self.get_inpainter(model).release_weights().await;
         }
 
-        Ok((base, mask_))
+        let report = RouteReport {
+            requested: format!("{:?}", config.inpainter),
+            model: format!("{model:?}"),
+            auto,
+            tiered: tiered_counts,
+            path: if windowed {
+                "windows".into()
+            } else {
+                "page-pass".into()
+            },
+            windows: win_plan,
+            why,
+            evaluation,
+            deghost,
+        };
+        info!(
+            "Route: {}",
+            serde_json::to_string(&report).unwrap_or_default()
+        );
+        Ok((base, mask_, report))
     }
 
     /// Chunk-end release for the batch loop: hands the sd.cpp context
     /// back once per stage chunk, then re-arms the per-call rule.
     pub async fn release_inpainter_chunk(&self, config: &InpainterSettings) {
         CHUNK_HOLD.store(false, Ordering::SeqCst);
-        self.get_inpainter(config.inpainter).release_weights().await;
+        self.get_inpainter(route::selector::resolve_model(config.inpainter))
+            .release_weights()
+            .await;
     }
 }

@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 
 import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
+import { SelectionManager, type SelBox, type SelOp } from '@/lib/selection';
 
 // extra lettering fonts beyond the two classic choices; codes are the exact
 // engine-registered families ('Comic Shanns Regular' aliases to 'Comic Shanns'
@@ -13,12 +14,18 @@ const EXTRA_FONTS = FONTS.filter(
   (f) => !['none', 'Anime Ace v05', 'Comic Shanns Regular'].includes(f.code),
 );
 import {
-  ArrowLeft, Check, ChevronDown, ChevronUp, CircleOff, Download, Eye, EyeOff,
-  ListChecks, MousePointer2, Paintbrush, Play, Plus, Redo2, RotateCcw, Save, ScanText, Square, SquareDashed,
-  Trash2, Undo2, Wand2, X,
+  ArrowLeft, Brush, Check, ChevronDown, ChevronUp, Circle, CircleOff, ClipboardPaste, Copy, Download, Eraser, Eye, EyeOff,
+  ListChecks, MousePointer2, PaintBucket, Paintbrush, Pipette, Play, Plus, Redo2, RotateCcw, Route as RouteIcon, Save, Square, SquareDashed,
+  Lasso, Pentagon, Scissors, Sparkles, TextSelect, Trash2, Undo2, Wand2, WandSparkles, X,
 } from 'lucide-react';
 
 type Pt = { x: number; y: number };
+
+// The shared selection system lives in lib/selection.ts: selection tools ONLY
+// build/manage the selection (boolean ops on one mask); editing operations
+// (copy/cut/paste, delete, color fill, generative fill…) consume it. A tool
+// never triggers an operation by itself.
+const SEL_TOOLS: readonly string[] = ['rect', 'ellipse', 'wand', 'lasso', 'poly', 'quick', 'tsel'];
 
 // engine TextBlock JSON (serde); we edit lines + text + fixed_size + per-block
 // style overrides (per-block typography), everything else round-trips
@@ -44,6 +51,41 @@ type Block = {
 };
 
 type Box = { x: number; y: number; w: number; h: number };
+
+// P5 routing overlay: routes/<page>.json as serialized by the engine
+// (execute/route/mod.rs RouteReport; attempts carry P3+ telemetry)
+type RouteAttempt = {
+  action: string;
+  region: [number, number, number, number];
+  area: number;
+  edge_mean?: number;
+  dev_mean?: number;
+  edge_ratio?: number;
+  dev_ratio?: number;
+  crop?: [number, number, number, number];
+  painted?: number;
+  ms?: number;
+  result: string;
+  post?: { edge_mean?: number; dev_mean?: number; edge_r?: number; dev_r?: number } | null;
+};
+type RouteReport = {
+  requested: string;
+  model: string;
+  auto: boolean;
+  tiered?: { filled: number; left: number } | null;
+  path: string;
+  windows?: { count: number; area: number; page_cost: number } | null;
+  why: string[];
+  evaluation?: {
+    checked: number;
+    failed: number;
+    escalated: number;
+    resolved: number;
+    telea_filled: number;
+    skipped?: string | null;
+    attempts: RouteAttempt[];
+  } | null;
+};
 
 // per-block style resolution (block beats global, same precedence as the engine)
 function famOf(b: Block, opts: Opts): string {
@@ -247,10 +289,16 @@ export default function PageEditor({
   // actual text-patch rectangles the engine painted on the last render
   const [rendered, setRendered] = useState<{ x: number; y: number; w: number; h: number }[]>([]);
   // canvas tools: brush re-inpaint, marquee box, original toggle, undo
-  const [mode, setMode] = useState<'edit' | 'brush' | 'fill' | 'wand' | 'marquee' | 'ocr'>('edit');
+  // paint/eraser = manual pixel edits on the non-destructive manual layer;
+  // picker = eyedropper (samples the live composite as displayed)
+  // rect/ellipse = plain selection marquee — they ONLY touch the selection
+  // mask; what happens to it is decided by the operation the user invokes
+  const [mode, setMode] = useState<'edit' | 'brush' | 'fill' | 'wand' | 'marquee' | 'paint' | 'eraser' | 'picker' | 'lasso' | 'poly' | 'quick' | 'tsel' | 'rect' | 'ellipse'>('edit');
   const [showOrig, setShowOrig] = useState(false);
   const [origName, setOrigName] = useState<string | null>(null);
-  const [brushDirty, setBrushDirty] = useState(false);
+  // shared selection state: true while the selection mask holds pixels.
+  // Independent from any tool — switching tools never clears it.
+  const [hasSel, setHasSel] = useState(false);
   // rectangle selections painted for the generative-fill tool; kept as
   // first-class objects so they can be dragged, resized via corner
   // brackets, and deleted before being applied to the mask
@@ -265,10 +313,52 @@ export default function PageEditor({
   // generative fill options for the brush (sent with /inpaint)
   const [fillModel, setFillModel] = useState('flux2_klein');
   const [fillPrompt, setFillPrompt] = useState('');
+  // P5 route overlay: what the router escalated/repaired per region
+  const [routeOn, setRouteOn] = useState(false);
+  const [route, setRoute] = useState<RouteReport | null>(null);
+  const [routeSel, setRouteSel] = useState<RouteAttempt | null>(null);
+  const [routeModel, setRouteModel] = useState('lama_large');
   // brush cosmetics + wand tolerance (Koharu-style selective painting)
   const [brushColor, setBrushColor] = useState('#ff3c3c');
   const [brushSize, setBrushSize] = useState(28);
   const [wandTol, setWandTol] = useState(30);
+  // --- manual pixel-edit layer (brush/eraser/picker, Photoshop-style) ---
+  // Layer = committed ImageBitmap (from server or undo snapshot) that flips
+  // to a live canvas the first time a stroke lands on it. paintComposite
+  // draws base -> manual -> live stroke -> text, so originals/ stay intact
+  // and erasing reveals the pixels underneath instead of painting white.
+  const [strokeOpacity, setStrokeOpacity] = useState(1);
+  const [manualDirty, setManualDirty] = useState(false);
+  const manualBmpRef = useRef<ImageBitmap | null>(null);
+  const manualLiveRef = useRef<HTMLCanvasElement | null>(null);
+  const strokeTempRef = useRef<HTMLCanvasElement | null>(null); // in-progress stroke, opaque
+  const strokeKindRef = useRef<'paint' | 'erase' | null>(null);
+  const manualPrevRef = useRef<HTMLCanvasElement | null>(null); // live erase-preview scratch
+  const manualPageRef = useRef<string>(''); // page identity for (re)loading the layer
+  const manualServerRef = useRef(false); // does the server hold a manual png for this page?
+  const manualPreStrokeRef = useRef<string | null>(null); // dataURL snapshot for undo at stroke start
+  const cursorRingRef = useRef<HTMLDivElement | null>(null);
+  const paintRafRef = useRef(0);
+  // --- shared selection system (see lib/selection.ts) ---
+  // Every selection tool rasterizes into maskCanvasRef (white = selected) via
+  // SelectionManager; consumers (delete, fill, copy, generative fill…) read
+  // the SAME mask. Growth and feather are baked into the exported mask at
+  // apply time (luma, not alpha — the engine thresholds luma > 127 and
+  // ignores alpha).
+  const [selOp, setSelOp] = useState<SelOp>('add');
+  const [selGrow, setSelGrow] = useState(0); // -16..16 px at apply
+  const [selFeather, setSelFeather] = useState(0); // 0 = hard edge
+  // bumps on every mask mutation → drives the marching-ants overlay
+  const [selV, setSelV] = useState(0);
+  // Generative Fill is an OPERATION, not a tool mode: the panel only opens
+  // when the user explicitly invokes it (or picks the fill-box tool).
+  const [genPanelOpen, setGenPanelOpen] = useState(false);
+  const [lassoPath, setLassoPath] = useState<Pt[] | null>(null); // in-progress lasso (image coords)
+  const lassoRef = useRef<Pt[]>([]);
+  const [polyPts, setPolyPts] = useState<Pt[]>([]); // polygon lasso vertices
+  const [cursorPt, setCursorPt] = useState<Pt | null>(null); // rubber band
+  const quickActiveRef = useRef(false);
+  const quickLastRef = useRef<Pt | null>(null);
   // stage-subset runner: re-run only the checked pipeline stages in place
   // (engine edits its own blocks/background artifacts), per page or all pages
   const [stagePanel, setStagePanel] = useState(false);
@@ -324,10 +414,6 @@ export default function PageEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stagePanel, jobId]);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  // region re-OCR tool: engine output lines + popup state
-  const [ocrBusy, setOcrBusy] = useState(false);
-  const [ocrErr, setOcrErr] = useState('');
-  const [ocrLines, setOcrLines] = useState<({ x: number; y: number; w: number; h: number; src: string; trans: string }[]) | null>(null);
   // History entry: blocks snapshot + (only for background-repainting ops)
   // an object URL of the background bitmap taken BEFORE the op. Brush
   // inpaint / generative fill / page retry capture the background so undo
@@ -341,6 +427,10 @@ export default function PageEditor({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const brushCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement>(null);
+  // marching-ants boundary overlay (animated, image-space, pointer-transparent)
+  const antsCanvasRef = useRef<HTMLCanvasElement>(null);
+  // last selection copy (exact pixels + origin) so paste can restore position
+  const clipboardSelRef = useRef<{ blob: Blob; box: SelBox } | null>(null);
   const dragPt = useRef<{ x: number; y: number } | null>(null);
   // --- canvas UX: zoom/pan, layer rail, selection, hide ---
   // zoom is an ABSOLUTE px scale (1 = 100%); 0 = not measured yet (fit-width)
@@ -496,6 +586,26 @@ export default function PageEditor({
     load();
   }, [load]);
 
+  // While the canvas is being scrolled/panned, resampling the huge raster
+  // with smoothing dominates paint time in the WebView. Swap the visible
+  // rasters to nearest-neighbour for the duration of the scroll (160 ms
+  // after the last scroll event it snaps back to smooth).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let t: ReturnType<typeof setTimeout>;
+    const onScroll = () => {
+      el.classList.add('coarse-scaling');
+      clearTimeout(t);
+      t = setTimeout(() => el.classList.remove('coarse-scaling'), 160);
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      clearTimeout(t);
+    };
+  }, []);
+
   // Ctrl/⌘+wheel zoom anchored at the CURSOR on BOTH axes (native listener:
   // React's onWheel is passive and cannot preventDefault browser zoom).
   // The anchor (image-space point under the cursor) is stored and re-applied
@@ -503,26 +613,53 @@ export default function PageEditor({
   // re-commits (scrollbar appear/displace oscillation) shift the canvas AFTER
   // the first commit, and a single rAF correction then drifts toward a corner.
   const zoomAnchorRef = useRef<{ t0: number; ix: number; iy: number; x: number; y: number } | null>(null);
+  // Smooth zoom: during the wheel gesture the canvas wrapper only gets a CSS
+  // transform preview (no relayout/raster per event — THAT was the jank);
+  // the real zoom state commits 150 ms after the gesture settles.
+  const zoomPreviewRef = useRef<{ base: number; target: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      const cur = zoom || 1;
-      const nz = clampZoom(cur * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
-      if (nz === cur) return;
+      const committed = zoom || 1;
+      const p = zoomPreviewRef.current && zoomPreviewRef.current.base === committed
+        ? zoomPreviewRef.current : null;
+      if (p) clearTimeout(p.timer);
+      const prev = p ? p.target : committed;
+      // continuous multiplicative step: trackpads glide, wheels step ~1.15x
+      const nz = clampZoom(prev * Math.exp(-e.deltaY * 0.0015));
+      if (nz === prev) return;
       const wrap = imgWrapRef.current;
       if (!wrap) { setZoom(nz); return; }
       const wr = wrap.getBoundingClientRect();
-      // image-space point under the cursor (wrap spans exactly the image)
-      const ix = (e.clientX - wr.left) / cur;
-      const iy = (e.clientY - wr.top) / cur;
+      const eff = committed * (prev / committed); // current VISUAL scale
+      const ix = (e.clientX - wr.left) / eff;
+      const iy = (e.clientY - wr.top) / eff;
       zoomAnchorRef.current = { t0: performance.now(), ix, iy, x: e.clientX, y: e.clientY };
-      setZoom(nz);
+      const base = p ? p.base : committed;
+      wrap.style.transformOrigin = `${ix * base}px ${iy * base}px`;
+      wrap.style.transform = `scale(${nz / base})`;
+      const timer = setTimeout(() => {
+        zoomPreviewRef.current = null;
+        const w2 = imgWrapRef.current;
+        if (w2) { w2.style.transform = ''; w2.style.transformOrigin = ''; }
+        if (zoomAnchorRef.current) zoomAnchorRef.current.t0 = performance.now();
+        setZoom(nz);
+      }, 150);
+      zoomPreviewRef.current = { base, target: nz, timer };
     };
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      if (zoomPreviewRef.current) {
+        clearTimeout(zoomPreviewRef.current.timer);
+        zoomPreviewRef.current = null;
+      }
+      const w2 = imgWrapRef.current;
+      if (w2) { w2.style.transform = ''; w2.style.transformOrigin = ''; }
+    };
   }, [zoom]);
 
   useLayoutEffect(() => {
@@ -554,6 +691,16 @@ export default function PageEditor({
       });
     }
   }
+
+  // Canvas click → the Layers panel must REVEAL the matching row even when
+  // it sits outside the panel's scroll viewport (highlight alone isn't
+  // enough); 'nearest' never yanks the outer window.
+  useEffect(() => {
+    const i = selected ?? bubbleHi;
+    if (i == null) return;
+    const row = document.querySelector(`[data-layer-row="${i}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [selected, bubbleHi]);
 
   function toggleHidden(i: number) {
     setHidden((h) => {
@@ -677,11 +824,84 @@ export default function PageEditor({
     setDirty(true);
   }
 
-  // History entry: blocks snapshot + optional pre-op background bitmap URL
-  type HistorySnap = { blocks: Block[]; bg: string | null };
+  // History entry: blocks snapshot + optional pre-op background bitmap URL.
+  // manual: manual-layer snapshot for pixel ops — undefined = layer untouched
+  // by that op, '' = layer was empty, dataURL = pre-op pixels.
+  type HistorySnap = { blocks: Block[]; bg: string | null; manual?: string; sel?: string };
 
   function copyBlocks(bs: Block[]) {
     return bs.map((b) => JSON.parse(JSON.stringify(b)) as Block);
+  }
+
+  // ---- manual layer helpers -------------------------------------------------
+  function bmpToCanvas(bmp: ImageBitmap) {
+    const c = document.createElement('canvas');
+    c.width = bmp.width;
+    c.height = bmp.height;
+    c.getContext('2d')?.drawImage(bmp, 0, 0);
+    return c;
+  }
+
+  // flip the committed bitmap to a live canvas so strokes can land on it
+  function ensureManualLive(w: number, h: number): HTMLCanvasElement | null {
+    if (!manualLiveRef.current) {
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      if (!ctx) return null;
+      if (manualBmpRef.current) ctx.drawImage(manualBmpRef.current, 0, 0, w, h);
+      manualBmpRef.current = null;
+      manualLiveRef.current = c;
+    }
+    return manualLiveRef.current;
+  }
+
+  // PNG dataURL of the layer as it stands ('' = layer is empty)
+  function manualSnapshot(): string {
+    const live = manualLiveRef.current;
+    if (live) return live.toDataURL('image/png');
+    const bmp = manualBmpRef.current;
+    if (!bmp) return '';
+    const c = bmpToCanvas(bmp);
+    return c.toDataURL('image/png');
+  }
+
+  // restore a snapshot ('' = clear the layer); undo/redo carry these
+  async function restoreManual(snap: string) {
+    manualLiveRef.current = null;
+    strokeTempRef.current = null;
+    strokeKindRef.current = null;
+    if (!snap) {
+      manualBmpRef.current = null;
+      // If the server still holds a png for this page, clearing the layer IS
+      // a change: keep an empty live canvas so save() can overwrite the
+      // stale server copy with the now-empty layer.
+      const cv = compositeRef.current;
+      if (manualServerRef.current && cv && cv.width) ensureManualLive(cv.width, cv.height);
+      setManualDirty(manualServerRef.current);
+    } else {
+      const img = new Image();
+      img.src = snap;
+      try {
+        await img.decode();
+        manualBmpRef.current = await createImageBitmap(img);
+        setManualDirty(true);
+      } catch {
+        manualBmpRef.current = null;
+      }
+    }
+    schedulePaint();
+  }
+
+  // immediate repaint for live strokes (the 120 ms debounced effect only
+  // re-arms on React renders; pointer drags do not re-render)
+  function schedulePaint() {
+    if (paintRafRef.current) return;
+    paintRafRef.current = requestAnimationFrame(() => {
+      paintRafRef.current = 0;
+      paintComposite(selected ?? -1);
+    });
   }
 
   // current server background as an object URL, for history entries that
@@ -744,11 +964,21 @@ export default function PageEditor({
     setUndoN(undoStack.current.length);
     if (!prev) return;
     // the redo entry must be able to repaint the background too when this
-    // undo carries one
+    // undo carries one — same for the manual pixel layer
     const redoBg = prev.bg ? await snapshotBg() : null;
-    redoStack.current.push({ blocks: copyBlocks(blocks), bg: redoBg });
+    const manualNow = manualSnapshot();
+    const manualInvolved = prev.manual !== undefined || manualNow !== '';
+    const selNow = selSnapshot();
+    const selInvolved = prev.sel !== undefined || selNow !== '';
+    redoStack.current.push({
+      blocks: copyBlocks(blocks), bg: redoBg,
+      ...(manualInvolved ? { manual: manualNow } : {}),
+      ...(selInvolved ? { sel: selNow } : {}),
+    });
     setRedoN(redoStack.current.length);
     if (prev.bg) await restoreBg(prev.bg);
+    if (prev.manual !== undefined) await restoreManual(prev.manual);
+    if (prev.sel !== undefined) await restoreSel(prev.sel);
     setBlocks(prev.blocks);
     setDirty(true);
     setRendered([]);
@@ -759,9 +989,19 @@ export default function PageEditor({
     setRedoN(redoStack.current.length);
     if (!next) return;
     const undoBg = next.bg ? await snapshotBg() : null;
-    undoStack.current.push({ blocks: copyBlocks(blocks), bg: undoBg });
+    const manualNow = manualSnapshot();
+    const manualInvolved = next.manual !== undefined || manualNow !== '';
+    const selNow = selSnapshot();
+    const selInvolved = next.sel !== undefined || selNow !== '';
+    undoStack.current.push({
+      blocks: copyBlocks(blocks), bg: undoBg,
+      ...(manualInvolved ? { manual: manualNow } : {}),
+      ...(selInvolved ? { sel: selNow } : {}),
+    });
     setUndoN(undoStack.current.length);
     if (next.bg) await restoreBg(next.bg);
+    if (next.manual !== undefined) await restoreManual(next.manual);
+    if (next.sel !== undefined) await restoreSel(next.sel);
     setBlocks(next.blocks);
     setDirty(true);
     setRendered([]);
@@ -791,27 +1031,44 @@ export default function PageEditor({
         if (k === 'z') { e.preventDefault(); if (e.shiftKey) void redo(); else void undo(); return; }
         if (k === 'y') { e.preventDefault(); void redo(); return; }
         if (k === 's') { e.preventDefault(); if (!busy) void save(); return; }
+        if (k === 'd') { e.preventDefault(); clearSelOnly(); return; }
+        if (k === 'a') { e.preventDefault(); selectAllSel(); return; }
+        // clipboard ops act on the shared selection — any tool, any time
+        if (k === 'c') { if (hasSel) { e.preventDefault(); void copySelection(); } return; }
+        if (k === 'x') { if (hasSel) { e.preventDefault(); void cutSelection(); } return; }
+        if (k === 'v') { e.preventDefault(); void pasteToCanvas(); return; }
         return; // leave the rest (Ctrl+wheel zoom etc.) alone
       }
       switch (e.key) {
         case 'Delete':
         case 'Backspace':
+          // a selected TEXT BLOCK deletes as a block; otherwise Delete removes
+          // the CONTENT of the pixel selection (engine inpaint)
           if (selected != null) { e.preventDefault(); deleteBlock(selected); }
+          else if (hasSel) { e.preventDefault(); deleteSelected(); }
           break;
         case 'v': case 'V': setMode('edit'); dragPt.current = null; break;
         case 'b': case 'B': setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; break;
         case 'm': case 'M': setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; break;
         case 'w': case 'W': setMode(mode === 'wand' ? 'edit' : 'wand'); dragPt.current = null; break;
-        case 'o': case 'O': {
-          const on = mode !== 'ocr';
-          setMode(on ? 'ocr' : 'edit');
-          dragPt.current = null;
-          if (on && !showOrig && origName) setShowOrig(true); // OCR reads the original scan
+        case 'i': case 'I': setMode(mode === 'picker' ? 'edit' : 'picker'); dragPt.current = null; break;
+        case 'j': case 'J': setMode(mode === 'paint' ? 'edit' : 'paint'); dragPt.current = null; break;
+        case 'e': case 'E': setMode(mode === 'eraser' ? 'edit' : 'eraser'); dragPt.current = null; break;
+        case 'l': case 'L': setMode(mode === 'lasso' ? 'edit' : 'lasso'); dragPt.current = null; setLassoPath(null); lassoRef.current = []; break;
+        case 'p': case 'P': setMode(mode === 'poly' ? 'edit' : 'poly'); dragPt.current = null; setPolyPts([]); setCursorPt(null); break;
+        case 'q': case 'Q': setMode(mode === 'quick' ? 'edit' : 'quick'); dragPt.current = null; break;
+        case 't': case 'T': setMode(mode === 'tsel' ? 'edit' : 'tsel'); dragPt.current = null; break;
+        case 'r': case 'R': setMode(mode === 'rect' ? 'edit' : 'rect'); dragPt.current = null; break;
+        case 'u': case 'U': setMode(mode === 'ellipse' ? 'edit' : 'ellipse'); dragPt.current = null; break;
+        case 'Enter':
+          if (mode === 'poly' && polyPts.length >= 3) { e.preventDefault(); finishPoly(); }
           break;
-        }
+        case '[': setBrushSize((s) => Math.max(2, s - 3)); break;
+        case ']': setBrushSize((s) => Math.min(160, s + 3)); break;
         case 'Escape':
-          if (ctxMenu) { setCtxMenu(null); }
-          else if (ocrLines || ocrErr) { setOcrLines(null); setOcrErr(''); }
+          if (polyPts.length || lassoPath) { setPolyPts([]); setCursorPt(null); setLassoPath(null); lassoRef.current = []; }
+          else if (ctxMenu) { setCtxMenu(null); }
+          else if (genPanelOpen) { setGenPanelOpen(false); }
           else if (selected != null) setSelected(null);
           else if (mode !== 'edit') setMode('edit');
           break;
@@ -837,58 +1094,225 @@ export default function PageEditor({
     return () => window.removeEventListener('pointerdown', close, true);
   }, [ctxMenu]);
 
-  // paint one stroke segment on the visible brush layer AND the export mask
+  // paint one stroke segment on the visible brush layer AND the selection
+  // mask (the scribble IS a selection made by the brush tool — consumers see
+  // it exactly like a lasso/wand region)
   function strokeTo(x: number, y: number) {
     const from = dragPt.current ?? { x, y };
-    for (const [cv, style, alpha] of [
-      [brushCanvasRef.current, brushColor, 0.45],
-      [maskCanvasRef.current, '#ffffff', 1],
-    ] as [HTMLCanvasElement | null, string, number][]) {
-      if (!cv) continue;
+    const cv = brushCanvasRef.current;
+    if (cv) {
       const ctx = cv.getContext('2d');
-      if (!ctx) continue;
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = style;
-      ctx.lineWidth = brushSize;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(from.x, from.y);
-      ctx.lineTo(x, y);
-      ctx.stroke();
+      if (ctx) {
+        ctx.globalAlpha = 0.45;
+        ctx.strokeStyle = brushColor;
+        ctx.lineWidth = brushSize;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      }
     }
+    getSel()?.strokeSegment(from.x, from.y, x, y, brushSize);
     dragPt.current = { x, y };
-    setBrushDirty(true);
+    setHasSel(true); // cheap flag; ants recompute on stroke end (syncSel)
   }
 
   function clearBrush() {
-    for (const cv of [brushCanvasRef.current, maskCanvasRef.current]) {
-      if (!cv) continue;
-      cv.getContext('2d')?.clearRect(0, 0, cv.width, cv.height);
-    }
+    getSel()?.clear();
+    brushCanvasRef.current?.getContext('2d')?.clearRect(0, 0, brushCanvasRef.current.width, brushCanvasRef.current.height);
     dragPt.current = null;
-    setBrushDirty(false);
     setFillRects([]);
+    setPolyPts([]);
+    setCursorPt(null);
+    setLassoPath(null);
+    lassoRef.current = [];
+    syncSel();
   }
 
-  // Magic wand: flood-select the same-colored region around the click
-  // (Koharu-style). Selection paints the export mask (white) AND the
-  // visible tint layer (picked brush color); Shift+klik subtracts.
+  // ---- manual pixel strokes (brush/eraser on the manual layer) --------------
+  // A stroke accumulates OPAQUE on a temp canvas and is composited onto the
+  // manual layer once at commit with the chosen opacity — dragging never
+  // shows segment-joint seams, and the live preview in paintComposite uses
+  // the same temp (paint = source-over; erase = destination-out against a
+  // manual-layer copy, so the base shows through the preview hole).
+  function startManualStroke(pt: Pt, kind: 'paint' | 'erase') {
+    const cv = compositeRef.current;
+    if (!cv || !cv.width) return;
+    const w = cv.width;
+    const h = cv.height;
+    manualPreStrokeRef.current = manualSnapshot();
+    if (!ensureManualLive(w, h)) return;
+    let st = strokeTempRef.current;
+    if (!st || st.width !== w || st.height !== h) {
+      st = document.createElement('canvas');
+      st.width = w;
+      st.height = h;
+      strokeTempRef.current = st;
+    }
+    strokeKindRef.current = kind;
+    dragPt.current = pt;
+    strokeToTemp(pt);
+    schedulePaint();
+  }
+
+  function strokeToTemp(pt: Pt) {
+    const st = strokeTempRef.current;
+    const from = dragPt.current ?? pt;
+    dragPt.current = pt;
+    const ctx = st?.getContext('2d');
+    if (!st || !ctx) return;
+    const color = strokeKindRef.current === 'paint' ? brushColor : '#000000';
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = brushSize;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+    if (from.x === pt.x && from.y === pt.y) {
+      // single click = round dab, not a zero-length cap
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, brushSize / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function commitManualStroke() {
+    const st = strokeTempRef.current;
+    const kind = strokeKindRef.current;
+    strokeKindRef.current = null;
+    dragPt.current = null;
+    if (!st || !kind) return;
+    strokeTempRef.current = null;
+    const live = manualLiveRef.current;
+    const ctx = live?.getContext('2d');
+    if (!live || !ctx) {
+      schedulePaint();
+      return;
+    }
+    ctx.save();
+    ctx.globalAlpha = strokeOpacity;
+    ctx.globalCompositeOperation = kind === 'erase' ? 'destination-out' : 'source-over';
+    ctx.drawImage(st, 0, 0);
+    ctx.restore();
+    setManualDirty(true);
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: manualPreStrokeRef.current ?? '' });
+    schedulePaint();
+  }
+
+  // Eyedropper: sample the LIVE composite as displayed (base + manual + text)
+  // and make it the active brush color.
+  function pickColor(pt: Pt) {
+    const cv = compositeRef.current;
+    const ctx = cv?.getContext('2d');
+    if (!cv || !cv.width || !ctx) return;
+    const x = Math.min(cv.width - 1, Math.max(0, Math.round(pt.x)));
+    const y = Math.min(cv.height - 1, Math.max(0, Math.round(pt.y)));
+    let d: Uint8ClampedArray;
+    try {
+      d = ctx.getImageData(x, y, 1, 1).data;
+    } catch {
+      return; // tainted canvas (never happens with same-origin serving)
+    }
+    const hex = '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
+    setBrushColor(hex);
+    setToast({ text: 'Warna diambil: ' + hex, sub: 'dipakai sebagai warna kuas manual' });
+    setTimeout(() => setToast(null), 2500);
+  }
+
+  // Magic wand: flood-select the same-colored region around the click into
+  // the unified selection mask (tolerance = wandTol, Shift/Alt subtracts).
   function wandSelect(x: number, y: number, subtract: boolean) {
-    const base = compositeRef.current;
+    floodSelect(x, y, subtract ? 'sub' : selOp === 'replace' ? 'replace' : 'add', false);
+  }
+
+  // ---- shared selection machinery (SelectionManager does the mask math) --
+  // The manager is pure mask logic; this component adds the tint mirror, the
+  // marching-ants overlay and undo wiring around it. Every committed op
+  // pushes an undo snapshot carrying the pre-op mask so Ctrl+Z steps back
+  // selection operations one by one.
+  const selMgrRef = useRef<SelectionManager | null>(null);
+  function getSel(): SelectionManager | null {
+    const m = maskCanvasRef.current;
+    if (!m) return null;
+    if (!selMgrRef.current) selMgrRef.current = new SelectionManager(m);
+    else selMgrRef.current.attach(m);
+    return selMgrRef.current;
+  }
+  // re-derive hasSel + bump the marching-ants version after any mask change
+  function syncSel() {
+    setHasSel(getSel()?.hasContent() ?? false);
+    setSelV((v) => v + 1);
+  }
+  function selSnapshot(): string {
+    return getSel()?.snapshot() ?? '';
+  }
+  async function restoreSel(snap: string) {
+    await getSel()?.restore(snap);
+    rebuildTintFromMask();
+    syncSel();
+  }
+  function rebuildTintFromMask() {
     const mask = maskCanvasRef.current;
     const vis = brushCanvasRef.current;
-    if (!base || !mask || !vis) return;
+    const vctx = vis?.getContext('2d');
+    if (!mask || !vis || !vctx) return;
+    vctx.clearRect(0, 0, vis.width, vis.height);
+    vctx.save();
+    vctx.drawImage(mask, 0, 0);
+    vctx.globalCompositeOperation = 'source-in';
+    vctx.globalAlpha = 0.43;
+    vctx.fillStyle = brushColor;
+    vctx.fillRect(0, 0, vis.width, vis.height);
+    vctx.restore();
+  }
+  function applyShapeCanvas(sh: HTMLCanvasElement, op: SelOp) {
+    const s = getSel();
+    if (!s) return;
+    const before = selSnapshot();
+    s.applyShape(sh, op);
+    rebuildTintFromMask();
+    syncSel();
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, sel: before });
+  }
+  function fillPolygon(sctx: CanvasRenderingContext2D, pts: [number, number][] | Pt[]) {
+    if (pts.length < 3) return;
+    sctx.beginPath();
+    const p0 = pts[0];
+    const isTuple = Array.isArray(p0);
+    sctx.moveTo(isTuple ? (p0 as [number, number])[0] : (p0 as Pt).x, isTuple ? (p0 as [number, number])[1] : (p0 as Pt).y);
+    for (const p of pts.slice(1)) {
+      sctx.lineTo(Array.isArray(p) ? (p as [number, number])[0] : (p as Pt).x, Array.isArray(p) ? (p as [number, number])[1] : (p as Pt).y);
+    }
+    sctx.closePath();
+    sctx.fill();
+  }
+  function newShapeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] | null {
+    return getSel()?.newShape() ?? null;
+  }
+  // region-growing flood shared by the magic wand (quick=false) and the
+  // quick-selection tool (quick=true). Quick compares candidates against a
+  // RUNNING region average (auto tolerance) and refuses strong local gradients
+  // (edge stop), so dragging grows the shape until it hits an outline.
+  function floodSelect(x: number, y: number, op: SelOp, quick: boolean) {
+    const base = compositeRef.current;
+    const mask = maskCanvasRef.current;
+    if (!base || !mask || !mask.width) return;
     const w = base.width, h = base.height;
     const px = Math.round(x), py = Math.round(y);
     if (w === 0 || px < 0 || py < 0 || px >= w || py >= h) return;
     const bctx = base.getContext('2d');
-    const mctx = mask.getContext('2d');
-    const vctx = vis.getContext('2d');
-    if (!bctx || !mctx || !vctx) return;
+    if (!bctx) return;
     const sd = bctx.getImageData(0, 0, w, h).data;
     const si = (py * w + px) * 4;
-    const sr = sd[si], sg = sd[si + 1], sb = sd[si + 2];
-    const limit = wandTol * 3; // sum of |dr|+|dg|+|db|
+    let ar = sd[si], ag = sd[si + 1], ab = sd[si + 2];
+    let cnt = 1;
+    const tol = wandTol * 3; // sum of |dr|+|dg|+|db|
+    const edgeTol = wandTol * 4;
     const seen = new Uint8Array(w * h);
     const stack: number[] = [py * w + px];
     seen[py * w + px] = 1;
@@ -902,37 +1326,123 @@ export default function PageEditor({
         cy > 0 ? p - w : -1,
         cy < h - 1 ? p + w : -1,
       ];
+      const pi = p * 4;
       for (const np of cand) {
         if (np < 0 || seen[np]) continue;
         const i = np * 4;
-        if (Math.abs(sd[i] - sr) + Math.abs(sd[i + 1] - sg) + Math.abs(sd[i + 2] - sb) > limit) continue;
+        if (quick) {
+          // edge stop: never step across a strong local outline
+          if (Math.abs(sd[i] - sd[pi]) + Math.abs(sd[i + 1] - sd[pi + 1]) + Math.abs(sd[i + 2] - sd[pi + 2]) > edgeTol) continue;
+          if (Math.abs(sd[i] - ar) + Math.abs(sd[i + 1] - ag) + Math.abs(sd[i + 2] - ab) > tol) continue;
+          ar = (ar * cnt + sd[i]) / (cnt + 1);
+          ag = (ag * cnt + sd[i + 1]) / (cnt + 1);
+          ab = (ab * cnt + sd[i + 2]) / (cnt + 1);
+          cnt++;
+        } else if (Math.abs(sd[i] - ar) + Math.abs(sd[i + 1] - ag) + Math.abs(sd[i + 2] - ab) > tol) {
+          continue;
+        }
         seen[np] = 1;
         stack.push(np);
       }
     }
-    const mImg = mctx.getImageData(0, 0, w, h);
-    const vImg = vctx.getImageData(0, 0, w, h);
-    const md = mImg.data, vd = vImg.data;
-    const cr = parseInt(brushColor.slice(1, 3), 16) || 255;
-    const cg = parseInt(brushColor.slice(3, 5), 16) || 60;
-    const cb = parseInt(brushColor.slice(5, 7), 16) || 60;
+    const sh = document.createElement('canvas');
+    sh.width = w;
+    sh.height = h;
+    const sctx = sh.getContext('2d');
+    if (!sctx) return;
+    const img = sctx.createImageData(w, h);
+    const od = img.data;
     let touched = false;
     for (let p = 0; p < seen.length; p++) {
       if (!seen[p]) continue;
       touched = true;
       const i = p * 4;
-      if (subtract) {
-        md[i + 3] = 0;
-        vd[i + 3] = 0;
-      } else {
-        md[i] = 255; md[i + 1] = 255; md[i + 2] = 255; md[i + 3] = 255;
-        vd[i] = cr; vd[i + 1] = cg; vd[i + 2] = cb; vd[i + 3] = 110;
-      }
+      od[i] = 255; od[i + 1] = 255; od[i + 2] = 255; od[i + 3] = 255;
     }
     if (!touched) return;
-    mctx.putImageData(mImg, 0, 0);
-    vctx.putImageData(vImg, 0, 0);
-    setBrushDirty(true);
+    sctx.putImageData(img, 0, 0);
+    applyShapeCanvas(sh, op);
+  }
+  function commitLasso() {
+    const pts = lassoRef.current;
+    lassoRef.current = [];
+    setLassoPath(null);
+    if (pts.length < 3) return;
+    const sc = newShapeCanvas();
+    if (!sc) return;
+    const [sh, sctx] = sc;
+    fillPolygon(sctx, pts);
+    applyShapeCanvas(sh, selOp);
+  }
+  function finishPoly() {
+    const pts = polyPts;
+    setPolyPts([]);
+    setCursorPt(null);
+    if (pts.length < 3) return;
+    const sc = newShapeCanvas();
+    if (!sc) return;
+    const [sh, sctx] = sc;
+    fillPolygon(sctx, pts);
+    applyShapeCanvas(sh, selOp);
+  }
+  function pointInQuad(pt: Pt, quad: Pt[]): boolean {
+    if (quad.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = quad.length - 1; i < quad.length; j = i++) {
+      const pi = quad[i], pj = quad[j];
+      if ((pi.y > pt.y) !== (pj.y > pt.y) &&
+          pt.x < ((pj.x - pi.x) * (pt.y - pi.y)) / (pj.y - pi.y) + pi.x) inside = !inside;
+    }
+    return inside;
+  }
+  function blockHitPoint(pt: Pt): Block | null {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      for (const quad of blocks[i].lines) if (pointInQuad(pt, quad)) return blocks[i];
+    }
+    return null;
+  }
+  // text/bubble selection: the bubble outline when the engine computed one,
+  // otherwise the union of the textline quads
+  function selectBlocks(bs: Block[], op: SelOp) {
+    const sc = newShapeCanvas();
+    if (!sc || !bs.length) return;
+    const [sh, sctx] = sc;
+    for (const b of bs) {
+      const poly = b.bubble_polygon;
+      if (poly && poly.length >= 3) fillPolygon(sctx, poly);
+      else for (const quad of b.lines) fillPolygon(sctx, quad);
+    }
+    applyShapeCanvas(sh, op);
+  }
+  // ---- selection management ops (tool-agnostic) --------------------------
+  function invertSel() {
+    const s = getSel();
+    if (!s || !s.isReady()) return;
+    const before = selSnapshot();
+    s.invert();
+    rebuildTintFromMask();
+    syncSel();
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, sel: before });
+  }
+  function selectAllSel() {
+    const s = getSel();
+    if (!s || !s.isReady()) return;
+    const before = selSnapshot();
+    s.selectAll();
+    rebuildTintFromMask();
+    syncSel();
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, sel: before });
+  }
+  function clearSelOnly() {
+    const before = selSnapshot();
+    if (before === '' && !fillRects.length && !polyPts.length && !lassoPath) return;
+    clearBrush();
+    if (before !== '') pushSnap({ blocks: copyBlocks(blocks), bg: null, sel: before });
+  }
+  // export the selection mask with growth/feather baked in — the single
+  // entry point every pixel-consuming operation uses (see SelectionManager)
+  function bakeSelMask(): string | null {
+    return getSel()?.bake(Math.round(selGrow), Math.round(selFeather)) ?? null;
   }
 
   // fill-box dragging: body moves, corners resize (L-bracket handles)
@@ -971,27 +1481,44 @@ export default function PageEditor({
     rectDrag.current = null;
   }
 
-  async function applyBrush() {
-    const mask = maskCanvasRef.current;
-    if (!mask || !brushDirty) return;
+  // ---- operations that CONSUME the selection ------------------------------
+  // Each one is invoked explicitly (button / context menu / shortcut). None
+  // is implied by a tool being active: the selection says WHERE, the invoked
+  // operation says WHAT. Generative Fill is just one consumer among equals.
+  function toastNow(text: string, sub?: string) {
+    setToast({ text, sub });
+    setTimeout(() => setToast(null), 2500);
+  }
+
+  async function runInpaint(opts: {
+    model: string;
+    prompt?: string;
+    includeRects?: boolean; // generative-fill boxes join the mask at apply
+    gen?: boolean; // generative model → surface lazy model-download progress
+    label: string; // success toast text
+  }) {
+    const s = getSel();
+    if (!s || (!hasSel && !(opts.includeRects && fillRects.length))) {
+      toastNow('Seleksi kosong', 'buat seleksi dengan alat seleksi dulu');
+      return;
+    }
     setBusy(true);
     setError('');
     const t0 = Date.now();
-    const gen = mode === 'fill' || mode === 'wand';
-    const toastText = gen ? 'Generative fill berjalan…' : 'Inpaint LaMa berjalan…';
-    const toastFallback = gen ? 'model generatif — 5–30 detik per window' : 'patch cepat';
+    const toastText = opts.gen ? 'Generative fill berjalan…' : 'Inpaint berjalan…';
+    const toastFallback = opts.gen ? 'model generatif — 5–30 detik per window' : 'patch cepat';
     setToast({ text: toastText, sub: toastFallback });
     // First use of a generative model lazy-downloads several GB of weights;
     // the engine mirrors that progress onto the job view, so poll it here —
     // otherwise the user watches a frozen spinner through a ~20 min fetch.
     const stageIv = setInterval(() => {
-      void liveStage().then((s) => {
-        const dl = s?.stage === 'model_download';
+      void liveStage().then((st) => {
+        const dl = st?.stage === 'model_download';
         const el = Math.round((Date.now() - t0) / 1000);
         setToast({
           text: dl ? 'Menyiapkan model…' : toastText,
-          sub: s?.stage ? undefined : toastFallback,
-          ...liveBar(s, el),
+          sub: st?.stage ? undefined : toastFallback,
+          ...liveBar(st, el),
         });
       });
     }, 2500);
@@ -1000,25 +1527,26 @@ export default function PageEditor({
       // background server-side; undo must be able to push it back)
       const snap: HistorySnap = { blocks: copyBlocks(blocks), bg: await snapshotBg() };
       // fill boxes join the mask only at apply time (they are live
-      // drag/resize objects until then; brush strokes stay painted live)
-      if (mode === 'fill' && fillRects.length) {
-        const mctx = mask.getContext('2d');
+      // drag/resize objects until then; brush strokes are already in the mask)
+      if (opts.includeRects && fillRects.length) {
+        const mctx = s.canvas.getContext('2d');
         if (mctx) {
           mctx.globalAlpha = 1;
           mctx.fillStyle = '#ffffff';
           for (const r of fillRects) mctx.fillRect(r.x, r.y, r.w, r.h);
+          rebuildTintFromMask();
+          syncSel();
         }
       }
-      const data = mask.toDataURL('image/png');
+      const data = bakeSelMask();
+      if (!data) { setError('Seleksi kosong'); return; }
       const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           mask: data,
-          // brush strokes stay the cheap LaMa patch; rectangle selections in
-          // fill mode go to the generative model picked in the panel
-          model: gen ? fillModel : 'lama',
-          ...(fillPrompt.trim() ? { prompt: fillPrompt.trim() } : {}),
+          model: opts.model,
+          ...(opts.prompt ? { prompt: opts.prompt } : {}),
         }),
       });
       const body = await res.json().catch(() => null);
@@ -1029,7 +1557,7 @@ export default function PageEditor({
       clearBrush();
       pushSnap(snap);
       setToast({
-        text: gen ? 'Generative fill diterapkan' : 'Inpaint diterapkan',
+        text: opts.label,
         sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
       });
       setTimeout(() => setToast(null), 3000);
@@ -1043,21 +1571,258 @@ export default function PageEditor({
     }
   }
 
-  function finishMarquee(x: number, y: number) {
+  // brush scribble → fast LaMa patch on the scribbled region
+  function applyBrush() {
+    if (busy || !hasSel) return;
+    void runInpaint({ model: 'lama', label: 'Inpaint diterapkan' });
+  }
+  // Generative Fill: explicitly invoked; consumes the shared selection
+  // (plus any fill boxes drawn with the fill-box tool). The selection stays
+  // usable for other operations — it is not owned by the fill.
+  function generativeFill() {
+    if (busy || (!hasSel && !fillRects.length)) return;
+    void runInpaint({
+      model: fillModel,
+      prompt: fillPrompt.trim() || undefined,
+      includeRects: true,
+      gen: fillModel !== 'lama',
+      label: 'Generative fill diterapkan',
+    });
+  }
+  // "delete the selected content": the engine inpaints the region closed
+  function deleteSelected() {
+    if (busy || !hasSel) return;
+    void runInpaint({ model: 'lama', label: 'Isi seleksi dihapus (LaMa)' });
+  }
+
+  // ---- clipboard + manual-layer consumers of the same selection -----------
+  // The live composite is the source of truth for WYSIWYG pixels; the manual
+  // layer is where client-side pixel edits land (non-destructive, uploaded
+  // next to the composite on Save — see save()).
+
+  async function copySelection() {
+    const box = getSel()?.bbox();
+    if (!box) {
+      toastNow('Seleksi kosong', 'buat seleksi dulu (kotak, elips, lasso, wand…)');
+      return;
+    }
+    const comp = compositeRef.current;
+    if (!comp || !comp.width) return;
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(box.w));
+    c.height = Math.max(1, Math.round(box.h));
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(comp, Math.round(box.x), Math.round(box.y), c.width, c.height, 0, 0, c.width, c.height);
+    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/png'));
+    if (!blob) return;
+    clipboardSelRef.current = { blob, box };
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      toastNow('Seleksi disalin ke clipboard', `${box.w}×${box.h} px`);
+    } catch {
+      // clipboard API unavailable (webview permissions): export the crop
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `seleksi_p${page}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
+      toastNow('Seleksi diekspor sebagai PNG', 'clipboard tidak tersedia di webview ini');
+    }
+  }
+
+  async function cutSelection() {
+    await copySelection();
+    deleteSelected();
+  }
+
+  async function pasteToCanvas() {
+    // prefer our own last copy (exact pixels + original position),
+    // otherwise read an image off the system clipboard
+    let blob: Blob | null = clipboardSelRef.current?.blob ?? null;
+    let box: SelBox | null = clipboardSelRef.current?.box ?? null;
+    if (!blob) {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const it of items) {
+          const type = it.types.find((t) => t.startsWith('image/'));
+          if (type) {
+            blob = await it.getType(type);
+            box = null;
+            break;
+          }
+        }
+      } catch {
+        /* clipboard unreadable in this webview */
+      }
+    }
+    if (!blob) {
+      toastNow('Tidak ada gambar di clipboard');
+      return;
+    }
+    const comp = compositeRef.current;
+    if (!comp || !comp.width) return;
+    let bmp: ImageBitmap;
+    try {
+      bmp = await createImageBitmap(blob);
+    } catch {
+      toastNow('Gagal membaca gambar clipboard');
+      return;
+    }
+    const w = comp.width;
+    const h = comp.height;
+    const pre = manualSnapshot();
+    const live = ensureManualLive(w, h);
+    if (!live) return;
+    const s = getSel();
+    // own copies land back where they were cut; foreign images land centered
+    const px = box ? Math.round(box.x) : Math.round((w - bmp.width) / 2);
+    const py = box ? Math.round(box.y) : Math.round((h - bmp.height) / 2);
+    const t = document.createElement('canvas');
+    t.width = w;
+    t.height = h;
+    const tc = t.getContext('2d');
+    if (!tc) return;
+    tc.drawImage(bmp, px, py);
+    if (s?.hasContent()) {
+      // paste is clipped by the active selection, like Photoshop
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(s.canvas, 0, 0);
+    }
+    live.getContext('2d')?.drawImage(t, 0, 0);
+    setManualDirty(true);
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: pre });
+    schedulePaint();
+    toastNow('Ditempel ke layer manual', s?.hasContent() ? 'terpotong oleh seleksi' : 'tanpa seleksi = penuh');
+  }
+
+  // solid color fill of the selection — lands on the non-destructive manual
+  // layer, exactly like the manual paint brush but region-wide
+  function fillSelectionColor() {
+    const s = getSel();
+    if (!s || !hasSel) {
+      toastNow('Seleksi kosong', 'buat seleksi dulu; warna kuas aktif dipakai sebagai isian');
+      return;
+    }
+    const comp = compositeRef.current;
+    if (!comp || !comp.width) return;
+    const w = comp.width;
+    const h = comp.height;
+    const pre = manualSnapshot();
+    const live = ensureManualLive(w, h);
+    if (!live) return;
+    const t = document.createElement('canvas');
+    t.width = w;
+    t.height = h;
+    const tc = t.getContext('2d');
+    if (!tc) return;
+    tc.fillStyle = brushColor;
+    tc.fillRect(0, 0, w, h);
+    tc.globalCompositeOperation = 'destination-in';
+    tc.drawImage(s.canvas, 0, 0);
+    live.getContext('2d')?.drawImage(t, 0, 0);
+    setManualDirty(true);
+    pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: pre });
+    schedulePaint();
+    toastNow('Seleksi diisi warna', brushColor);
+  }
+
+  // export the selection mask as PNG — raw mask for debugging / external use
+  function exportSelMask() {
+    if (!hasSel) {
+      toastNow('Seleksi kosong');
+      return;
+    }
+    const data = getSel()?.bake(0, 0);
+    if (!data) return;
+    const a = document.createElement('a');
+    a.href = data;
+    a.download = `mask_p${page}.png`;
+    a.click();
+    toastNow('Mask seleksi disimpan', 'putih = area terseleksi');
+  }
+
+  // ---------------------------------------------------------------- P5 route overlay
+  // The engine persists one RouteReport per page after every stage inpaint
+  // (auto AND manual — manual just records the resolved path). The overlay
+  // draws what the ROUTER escalated/fallbacked per region; clicking a box
+  // opens details + a per-region model re-pick that reuses the existing
+  // /inpaint endpoint (manual stroke semantics: exact region mask, no
+  // cascade — the user's pick always wins).
+  useEffect(() => {
+    if (!routeOn) return;
+    let dead = false;
+    void (async () => {
+      try {
+        const r = await fetch(`${apiUrl}/routes/${encodeURIComponent(page)}`);
+        if (!r.ok) { setRoute(null); return; }
+        const j = (await r.json()) as RouteReport;
+        if (!dead) setRoute(j);
+      } catch {
+        if (!dead) setRoute(null);
+      }
+    })();
+    return () => { dead = true; };
+  }, [routeOn, page, apiUrl, imgV]);
+
+  const reinpaintRegion = useCallback(async (a: RouteAttempt) => {
+    if (!natural || busy) return;
+    const t0 = Date.now();
+    setBusy(true);
+    try {
+      const [x0, y0, x1, y1] = a.region;
+      const c = document.createElement('canvas');
+      c.width = natural.w; c.height = natural.h;
+      const cx = c.getContext('2d');
+      if (!cx) return;
+      cx.fillStyle = '#ffffff';
+      cx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+      const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mask: c.toDataURL('image/png'), model: routeModel }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError('Re-inpaint region gagal: ' + (body?.error || res.status));
+        return;
+      }
+      setToast({
+        text: 'Region di-reinpaint (' + routeModel + ')',
+        sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
+      });
+      setTimeout(() => setToast(null), 3000);
+      setImgV(Date.now());
+      await loadBases();
+    } finally {
+      setBusy(false);
+    }
+  }, [apiUrl, busy, natural, page, routeModel]);
+
+  function finishMarquee(x: number, y: number, shift = false, alt = false) {
     const start = dragPt.current;
     dragPt.current = null;
     setMarqueeRect(null);
     if (!start) return;
     const bx = Math.min(start.x, x), by = Math.min(start.y, y);
     const bw = Math.abs(x - start.x), bh = Math.abs(y - start.y);
-    if (bw < 20 || bh < 15) return;
-    if (mode === 'ocr') {
-      void runOcrRegion(bx, by, bw, bh);
+    // rectangular / elliptical MARQUEE: pure selection, nothing else fires
+    if (mode === 'rect' || mode === 'ellipse') {
+      if (bw < 2 || bh < 2) return;
+      const s = getSel();
+      if (!s) return;
+      const op: SelOp = alt ? 'sub' : shift ? 'add' : selOp;
+      const before = selSnapshot();
+      if (mode === 'rect') s.selectRect(bx, by, bw, bh, op);
+      else s.selectEllipse(bx, by, bw, bh, op);
+      rebuildTintFromMask();
+      syncSel();
+      pushSnap({ blocks: copyBlocks(blocks), bg: null, sel: before });
       return;
     }
+    if (bw < 20 || bh < 15) return;
     if (mode === 'fill') {
       setFillRects((rs) => [...rs, { x: bx, y: by, w: bw, h: bh }]);
-      setBrushDirty(true);
       // Dock the panel next to the newest box unless the user moved it.
       // Must be anchored in CANVAS-AREA coords (the panel's offset parent),
       // derived from the box's on-screen rect — image coords pushed the
@@ -1099,60 +1864,25 @@ export default function PageEditor({
     setDirty(true);
   }
 
-  // Region re-OCR (engine): select area on the original scan -> detector + OCR
-  // + translator run on just that crop; lines come back with page coordinates.
-  async function runOcrRegion(x: number, y: number, w: number, h: number) {
-    setOcrBusy(true);
-    setOcrErr('');
-    setOcrLines(null);
-    try {
-      const res = await fetch(`${apiUrl}/ocr/${encodeURIComponent(page)}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ x, y, w, h }),
-      });
-      const body = await res.json().catch(() => null);
-      if (!res.ok) {
-        setOcrErr(body?.error || `OCR gagal (${res.status})`);
-        return;
-      }
-      setOcrLines(Array.isArray(body?.lines) ? body.lines : []);
-    } catch (e) {
-      setOcrErr('OCR area gagal: ' + e);
-    } finally {
-      setOcrBusy(false);
-    }
-  }
-
-  function insertOcrLine(line: { x: number; y: number; w: number; h: number; src: string; trans: string }) {
-    pushUndo();
-    const bx = Math.round(line.x), by = Math.round(line.y);
-    const bw = Math.max(8, Math.round(line.w)), bh = Math.max(8, Math.round(line.h));
-    let idx = -1;
-    setBlocks((bs) => {
-      idx = bs.length;
-      return [
-        ...bs,
-        {
-          lines: [[
-            { x: bx, y: by }, { x: bx + bw, y: by },
-            { x: bx + bw, y: by + bh }, { x: bx, y: by + bh },
-          ]],
-          text: (line.trans || line.src || '').trim() || 'teks',
-          source_text: (line.src || '').trim() || undefined,
-          font_size: Math.max(12, Math.min(64, Math.round(bh / 2))),
-        },
-      ];
-    });
-    setDirty(true);
-    setRendered([]);
-    setSelected(idx);
-    setOcrLines((ls) => (ls || []).filter((l) => l !== line));
-  }
-
   function overlayPos(e: React.PointerEvent): { x: number; y: number } {
     const rect = (e.target as HTMLElement).getBoundingClientRect();
     return { x: (e.clientX - rect.left) / scale, y: (e.clientY - rect.top) / scale };
+  }
+
+  // live brush-size cursor ring for paint/eraser: DOM-positioned in display
+  // px (image-space size * scale), so it stays accurate under any zoom
+  function moveRing(e: React.PointerEvent) {
+    const ring = cursorRingRef.current;
+    if (!ring) return;
+    const rect = (e.target as HTMLElement).getBoundingClientRect();
+    const d = Math.max(8, brushSize * scale);
+    const dx = e.clientX - rect.left;
+    const dy = e.clientY - rect.top;
+    ring.style.left = `${dx - d / 2}px`;
+    ring.style.top = `${dy - d / 2}px`;
+    ring.style.width = `${d}px`;
+    ring.style.height = `${d}px`;
+    ring.style.display = 'block';
   }
 
   // re-translate THIS page end-to-end by the engine (OCR + inpaint + translate
@@ -1290,8 +2020,15 @@ export default function PageEditor({
   // re-translate edited source text, re-inpaint every text box. Scope can
   // be this page or every page (sequenced one page at a time).
   async function runStages() {
-    const stages = STAGES.filter((s) => stageSel[s]);
-    if (!stages.length || stageBusy || busy || retrying) return;
+    if (stageBusy || busy || retrying) return;
+    // Panel selections win. With NOTHING checked the ▶ button runs the job's
+    // own pipeline (all stages, submit-time settings) — no forced stage
+    // picking first. Panel model/lang/proofread overrides then ride ONLY on
+    // explicit panel runs; a default run stays pure job config
+    // (apply_job_options on the service re-attaches the job's snapshot).
+    const explicit = STAGES.some((s) => stageSel[s]);
+    const stages = explicit ? STAGES.filter((s) => stageSel[s]) : [...STAGES];
+    setStagePanel(false); // run started -> auto-close the Tahap popover
     // Model-pass batching (Koharu-style residency): run each stage group
     // over ALL pages before moving on, so the heavy model for a pass loads
     // ONCE for the whole project instead of thrashing llama<->TRT per page
@@ -1299,7 +2036,7 @@ export default function PageEditor({
     // detect → ocr → inpaint → translate; detect+ocr share TRT sessions.
     const passes: (typeof STAGES)[number][][] = [];
     for (const group of [['detect', 'ocr'] as const, ['inpaint'] as const, ['translate'] as const, ['render'] as const]) {
-      const sel = group.filter((s) => stageSel[s]);
+      const sel = group.filter((s) => stages.includes(s));
       if (sel.length) passes.push([...sel]);
     }
     const targets =
@@ -1364,16 +2101,21 @@ export default function PageEditor({
             ? { blocks: copyBlocks(blocks), bg: await snapshotBg() }
             : null;
           const body: Record<string, unknown> = { stages: pass };
-          if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
-          if (pass.includes('translate')) body.proofread = stageProofread;
-          if (pass.includes('translate')) body.sfxMode = stageSfxMode;
-          if (stageLang) body.targetLang = stageLang;
-          if (pass.includes('inpaint')) {
-            // explicit Tahap picker wins; empty = the job's stored inpainter.
-            // The fill panel's model must NOT hijack stage runs (a Tahap
-            // inpaint silently downloading FLUX is a support ticket).
-            if (stageInpaintModel) body.inpaintModel = stageInpaintModel;
-            if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
+          // Panel overrides ride ONLY on explicit (checkbox-driven) runs.
+          // A default run sends bare {stages} so the service's
+          // apply_job_options keeps the job's submit-time snapshot intact.
+          if (explicit) {
+            if (stageTranslator && pass.includes('translate')) body.translator = stageTranslator;
+            if (pass.includes('translate')) body.proofread = stageProofread;
+            if (pass.includes('translate')) body.sfxMode = stageSfxMode;
+            if (stageLang) body.targetLang = stageLang;
+            if (pass.includes('inpaint')) {
+              // explicit Tahap picker wins; empty = the job's stored inpainter.
+              // The fill panel's model must NOT hijack stage runs (a Tahap
+              // inpaint silently downloading FLUX is a support ticket).
+              if (stageInpaintModel) body.inpaintModel = stageInpaintModel;
+              if (fillPrompt.trim()) body.prompt = fillPrompt.trim();
+            }
           }
           try {
             const res = await fetch(`${apiUrl}/stage/${encodeURIComponent(targets[i])}`, {
@@ -1400,6 +2142,9 @@ export default function PageEditor({
           if (isCurrent) {
             await loadBases();
             setImgV(Date.now());
+            // stage runs (esp. render) rewrite the flat png without the
+            // manual layer — keep the layer flagged so the next save rebakes it
+            if (manualLiveRef.current || manualBmpRef.current) setManualDirty(true);
           }
         }
         if (failed) break;
@@ -1473,6 +2218,10 @@ export default function PageEditor({
       setImgV(Date.now());
       await loadBases();
       setDirty(false);
+      // the engine re-rendered translated/<page>.png WITHOUT the manual layer —
+      // if this page has one, keep it dirty so the next Simpan refreshes the
+      // flattened copy (proper engine compositing lands in phase 3)
+      if (manualLiveRef.current || manualBmpRef.current) setManualDirty(true);
       onSaved();
       // the engine may have rewritten the blocks file during render — re-arm
       // the version token so the next save isn't falsely rejected
@@ -1612,7 +2361,48 @@ export default function PageEditor({
     if (!ctx) return;
     ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.drawImage(base, 0, 0);
-    if (!orig) paintBlocks(ctx, skip); // original-scan view shows raw art only
+    if (!orig) {
+      // manual pixel layer sits ABOVE the base and BELOW the lettering —
+      // like a cleanup layer in Photoshop; the in-progress stroke previews
+      // through the same rules (erase previews against a manual-layer copy
+      // so the base shows through instead of a transparent hole)
+      const mb = manualBmpRef.current;
+      const ml = manualLiveRef.current;
+      if (mb && mb.width === cv.width && mb.height === cv.height) ctx.drawImage(mb, 0, 0);
+      if (ml && ml.width === cv.width && ml.height === cv.height) ctx.drawImage(ml, 0, 0);
+      const st = strokeTempRef.current;
+      const kind = strokeKindRef.current;
+      if (st && kind && st.width === cv.width && st.height === cv.height) {
+        if (kind === 'paint') {
+          ctx.save();
+          ctx.globalAlpha = strokeOpacity;
+          ctx.drawImage(st, 0, 0);
+          ctx.restore();
+        } else {
+          let pv = manualPrevRef.current;
+          if (!pv || pv.width !== cv.width || pv.height !== cv.height) {
+            pv = document.createElement('canvas');
+            pv.width = cv.width;
+            pv.height = cv.height;
+            manualPrevRef.current = pv;
+          }
+          const pctx = pv.getContext('2d');
+          if (pctx) {
+            pctx.clearRect(0, 0, pv.width, pv.height);
+            if (ml) pctx.drawImage(ml, 0, 0);
+            else if (mb && mb.width === cv.width && mb.height === cv.height) pctx.drawImage(mb, 0, 0);
+            pctx.save();
+            pctx.globalAlpha = strokeOpacity;
+            pctx.globalCompositeOperation = 'destination-out';
+            pctx.drawImage(st, 0, 0);
+            pctx.restore();
+            ctx.drawImage(pv, 0, 0);
+          }
+        }
+      }
+      paintBlocks(ctx, skip); // lettering on top
+    }
+    // (original-scan view shows raw art only)
   }
 
   // debounced repaint after any edit (no deps array: every render re-arms it).
@@ -1631,6 +2421,27 @@ export default function PageEditor({
     bgBmp.current = bg;
     const o = origName ? await loadBmp(`${apiUrl}/originals/${encodeURI(origName)}`) : null;
     origBmp.current = o;
+    // manual layer: (re)load ONLY when the page identity changes — imgV bumps
+    // after inpaint/stage runs must not wipe unsaved local strokes
+    const pageKey = String(page);
+    if (manualPageRef.current !== pageKey) {
+      manualPageRef.current = pageKey;
+      manualBmpRef.current = null;
+      manualLiveRef.current = null;
+      strokeTempRef.current = null;
+      strokeKindRef.current = null;
+      setManualDirty(false);
+      manualServerRef.current = false;
+      try {
+        const mr = await fetch(`${apiUrl}/manual/${encodeURIComponent(pageKey)}`, { cache: 'no-store' });
+        if (mr.ok) {
+          manualBmpRef.current = await createImageBitmap(await mr.blob());
+          manualServerRef.current = true;
+        }
+      } catch {
+        /* no manual layer on the server for this page yet */
+      }
+    }
     paintComposite();
   }
 
@@ -1638,7 +2449,13 @@ export default function PageEditor({
     let alive = true;
     (async () => {
       await loadBases();
-      if (alive) setBmpV((v) => v + 1);
+      if (alive) {
+        setBmpV((v) => v + 1);
+        // page/base reload may have resized the mask canvas (auto-cleared) —
+        // re-derive the shared selection state alongside the bitmaps
+        setHasSel(getSel()?.hasContent() ?? false);
+        setSelV((v) => v + 1);
+      }
     })();
     return () => {
       alive = false;
@@ -1653,6 +2470,84 @@ export default function PageEditor({
     if (el) setZoom(clampZoom(Math.min(1, (el.clientWidth - 28) / natural.w)));
   }, [natural, zoom]);
 
+  // marching ants: the selection boundary animates for as long as a
+  // selection exists — independent from which tool is active and from any
+  // editing operation. Pure visualization of the shared selection state.
+  useEffect(() => {
+    const ac = antsCanvasRef.current;
+    if (!ac) return;
+    const ctx = ac.getContext('2d');
+    if (!ctx) return;
+    if (!hasSel) {
+      ctx.clearRect(0, 0, ac.width, ac.height);
+      return;
+    }
+    const band = getSel()?.edgeBand();
+    if (!band) return;
+    // black underlay of the band: white-only ants vanish on white page
+    // fills; the 1px black fringe keeps the boundary visible on ANY canvas
+    // (white core still reads on dark art after the dash cut).
+    const black = document.createElement('canvas');
+    black.width = band.width;
+    black.height = band.height;
+    const bctx = black.getContext('2d');
+    if (bctx) {
+      bctx.drawImage(band, 0, 0);
+      bctx.globalCompositeOperation = 'source-in';
+      bctx.fillStyle = '#000';
+      bctx.fillRect(0, 0, black.width, black.height);
+    }
+    // Pre-build the 8 phase tiles once: regenerating the tile + pattern
+    // every tick burned main-thread time in the webview.
+    const tiles: HTMLCanvasElement[] = [];
+    for (let ph = 0; ph < 8; ph++) {
+      const tile = document.createElement('canvas');
+      tile.width = 8;
+      tile.height = 8;
+      const tctx = tile.getContext('2d');
+      if (tctx) {
+        tctx.strokeStyle = '#000';
+        tctx.lineWidth = 4;
+        for (let i = -8; i <= 16; i += 8) {
+          tctx.beginPath();
+          tctx.moveTo(i + ph, -2);
+          tctx.lineTo(i + ph - 8, 10);
+          tctx.stroke();
+        }
+      }
+      tiles.push(tile);
+    }
+    let phase = 0;
+    // bbox() scans the full mask — compute it once per selection change
+    // (the effect re-runs on selV), not on every tick.
+    const bb = getSel()?.bbox() ?? null;
+    const x0 = bb ? Math.max(0, bb.x - 2) : 0;
+    const y0 = bb ? Math.max(0, bb.y - 2) : 0;
+    const w = bb ? Math.min(ac.width, bb.x + bb.w + 3) - x0 : ac.width;
+    const h = bb ? Math.min(ac.height, bb.y + bb.h + 3) - y0 : ac.height;
+    const draw = () => {
+      if (w <= 0 || h <= 0) return;
+      ctx.clearRect(x0, y0, w, h);
+      for (const [dx, dy] of [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] as const) {
+        ctx.drawImage(black, x0, y0, w, h, x0 + dx, y0 + dy, w, h);
+      }
+      ctx.drawImage(band, x0, y0, w, h, x0, y0, w, h);
+      const pat = ctx.createPattern(tiles[phase % 8], 'repeat');
+      if (pat) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.fillStyle = pat;
+        ctx.translate(x0, y0);
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      }
+      phase++;
+    };
+    draw();
+    const iv = setInterval(draw, 140);
+    return () => clearInterval(iv);
+  }, [selV, hasSel, natural]);
+
   // Save = upload the live composite (WYSIWYG by construction)
   async function save(): Promise<boolean> {
     setBusy(true);
@@ -1664,6 +2559,15 @@ export default function PageEditor({
     const pageSnap = String(page);
     const blocksSnap = blocks;
     const tokSnap = blocksVersion.current;
+    // capture the manual layer NOW: a page switch while this runs would
+    // otherwise PUT the incoming page's (empty) layer under the old page
+    let manualBlob: Blob | null = null;
+    if (manualDirty) {
+      const src = manualLiveRef.current ?? (manualBmpRef.current ? bmpToCanvas(manualBmpRef.current) : null);
+      if (src && src.width) {
+        manualBlob = await new Promise<Blob | null>((res) => src.toBlob(res, 'image/png'));
+      }
+    }
     try {
       paintComposite();
       const cv = compositeRef.current;
@@ -1718,6 +2622,20 @@ export default function PageEditor({
         const data = await res.json().catch(() => null);
         setError('Simpan gagal: ' + (data?.error || res.status));
         return false;
+      }
+      // persist the manual pixel layer alongside the flattened composite —
+      // non-destructive: originals/ and the engine's background stay intact,
+      // and the strokes come back when this page is opened again
+      if (manualBlob) {
+        const mres = await fetch(`${apiUrl}/manual/${encodeURIComponent(pageSnap)}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'image/png' },
+          body: manualBlob,
+        });
+        if (mres.ok) {
+          manualServerRef.current = true;
+          if (livePageRef.current === pageSnap) setManualDirty(false);
+        }
       }
       if (livePageRef.current === pageSnap) {
         transBmp.current = await createImageBitmap(out);
@@ -1858,6 +2776,7 @@ export default function PageEditor({
               variant="outline"
               title="buang perubahan belum disimpan & muat ulang halaman dari server"
               onClick={() => {
+                manualPageRef.current = '\u0000';
                 setRendered([]);
                 setDirty(false);
                 setImgV(Date.now()); // bust the base-bitmap cache: reload result+background fresh
@@ -1876,15 +2795,20 @@ export default function PageEditor({
               <Wand2 className="size-3.5" />
             </Button>
             <div className="relative" ref={stageMenuRef}>
-              {/* run button lives OUTSIDE the popover: the checkbox/model
-                  selections persist, so repeat runs never reopen the submenu */}
+              {/* ▶ runs immediately: checked stages if any, otherwise the
+                  job's own pipeline (stored settings). Selections persist
+                  across runs; the popover auto-closes when a run starts. */}
               <Button
                 size="icon-sm"
                 variant="outline"
                 className="ml-1"
                 onClick={() => void runStages()}
-                disabled={stageBusy || busy || retrying || !(stageSel.detect || stageSel.ocr || stageSel.translate || stageSel.inpaint)}
-                title={"Jalankan tahap terpilih: " + (STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ') || 'centang tahap di menu Tahap')}
+                disabled={stageBusy || busy || retrying}
+                title={
+                  STAGES.some((s) => stageSel[s])
+                    ? 'Jalankan tahap terpilih: ' + STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
+                    : 'Jalankan pipeline job dengan setting tersimpan (semua tahap) — buka menu Tahap untuk menjalankan sebagian tahap saja'
+                }
               >
                 <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
               </Button>
@@ -2058,8 +2982,21 @@ export default function PageEditor({
                       )}
                     </div>
                   )}
-                  <div className="text-[10px] text-muted-foreground border-t border-border pt-2">
-                    Tekan tombol ▶ di toolbar (di luar menu ini) untuk menjalankan pilihan di atas.
+                  <div className="border-t border-border pt-2 space-y-1.5">
+                    <Button
+                      size="sm"
+                      className="w-full justify-center gap-1.5"
+                      onClick={() => void runStages()}
+                      disabled={stageBusy || busy || retrying}
+                    >
+                      <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
+                      Jalankan {STAGES.some((s) => stageSel[s])
+                        ? STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
+                        : 'pipeline job (semua tahap, setting job)'}
+                    </Button>
+                    <div className="text-[10px] text-muted-foreground">
+                      Tanpa centang = pipeline job dengan setting tersimpan. Menu ini tertutup otomatis saat tahap mulai jalan.
+                    </div>
                   </div>
                 </div>, document.body
               )}
@@ -2191,7 +3128,7 @@ export default function PageEditor({
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {toast && createPortal(
-          <div className="fixed bottom-5 right-5 z-[90] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none backdrop-blur">
+          <div className="fixed bottom-5 right-5 z-[90] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Aktivitas</span>
               {toast.pct !== undefined && <span className="text-[11px] font-medium text-foreground/80">{toast.pct}%</span>}
@@ -2217,6 +3154,49 @@ export default function PageEditor({
                 <div className="h-full rounded bg-primary transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
               </div>
             )}
+          </div>, document.body
+        )}
+        {routeOn && routeSel && createPortal(
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[95] w-[360px] rounded-xl border bg-popover/97 text-popover-foreground shadow-2xl px-4 py-3">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                Keputusan routing — {routeSel.action}
+              </span>
+              <button type="button" onClick={() => setRouteSel(null)} aria-label="tutup"><X className="size-3.5" /></button>
+            </div>
+            <p className="text-xs leading-snug">
+              wilayah [{routeSel.region.join(', ')}] · {routeSel.area}px · hasil:{' '}
+              <b className={routeSel.result === 'unresolved' ? 'text-red-500' : 'text-emerald-500'}>{routeSel.result}</b>
+              {typeof routeSel.ms === 'number' && ` · ${routeSel.ms} ms`}
+            </p>
+            {typeof routeSel.edge_ratio === 'number' && (
+              <p className="text-[11px] text-muted-foreground mt-1">
+                residu edge {routeSel.edge_mean?.toFixed?.(0)}×{routeSel.edge_ratio?.toFixed?.(1)} · dev {routeSel.dev_mean?.toFixed?.(0)}×{routeSel.dev_ratio?.toFixed?.(1)}
+                {routeSel.post && (
+                  <> → setelah: edge {routeSel.post.edge_mean?.toFixed?.(0)} (r {routeSel.post.edge_r?.toFixed?.(1)}) · dev {routeSel.post.dev_mean?.toFixed?.(0)} (r {routeSel.post.dev_r?.toFixed?.(1)})</>
+                )}
+              </p>
+            )}
+            <div className="mt-2 flex items-center gap-2">
+              <select
+                value={routeModel}
+                onChange={(e) => setRouteModel(e.target.value)}
+                className="h-8 rounded-md border bg-background text-xs px-2"
+              >
+                <option value="lama_large">LaMa Large</option>
+                <option value="auto">Auto (router)</option>
+                <option value="lama">LaMa (cepat)</option>
+                <option value="lama_mpe">LaMa MPE</option>
+                <option value="qwen_edit">Qwen Edit</option>
+                <option value="flux2_klein">FLUX.2 klein</option>
+              </select>
+              <Button size="sm" disabled={busy} onClick={() => void reinpaintRegion(routeSel)}>
+                {busy ? 'memproses…' : 'Re-inpaint region'}
+              </Button>
+            </div>
+            <p className="text-[10px] text-muted-foreground mt-1.5">
+              mask = persis kotak region (tanpa pelebaran); pilihan manual selalu menang atas router
+            </p>
           </div>, document.body
         )}
         {dirty && !busy && (
@@ -2250,41 +3230,84 @@ export default function PageEditor({
               </button>
             ))}
             <div className="my-1 border-t" />
-            {brushDirty && (
+            {/* operations that CONSUME the shared selection — available under
+                any tool; none of them is triggered by the tool itself */}
+            {hasSel && (
+              <>
+                {[
+                  { label: 'Salin seleksi', key: 'Ctrl+C', icon: <Copy className="size-3.5 text-sky-500" />, fn: () => void copySelection() },
+                  { label: 'Potong seleksi', key: 'Ctrl+X', icon: <Scissors className="size-3.5 text-sky-500" />, fn: () => void cutSelection() },
+                  { label: 'Hapus isi seleksi', key: 'Del', icon: <CircleOff className="size-3.5 text-rose-500" />, fn: deleteSelected },
+                  { label: 'Isi warna seleksi', key: '', icon: <PaintBucket className="size-3.5 text-amber-500" />, fn: fillSelectionColor },
+                  { label: 'Balik seleksi', key: '', icon: <RotateCcw className="size-3.5 text-neutral-400" />, fn: invertSel },
+                  { label: 'Simpan mask seleksi', key: '', icon: <Download className="size-3.5 text-neutral-400" />, fn: exportSelMask },
+                  { label: 'Generative Fill…', key: '', icon: <Wand2 className="size-3.5 text-violet-500" />, fn: () => setGenPanelOpen(true) },
+                ].map((it) => (
+                  <button
+                    key={it.label}
+                    type="button"
+                    onClick={() => { it.fn(); setCtxMenu(null); }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                  >
+                    {it.icon}
+                    {it.label}
+                    {it.key && <span className="ml-auto text-[10px] text-neutral-400">{it.key}</span>}
+                  </button>
+                ))}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => { void pasteToCanvas(); setCtxMenu(null); }}
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              <ClipboardPaste className="size-3.5 text-sky-500" />
+              Tempel ke kanvas
+              <span className="ml-auto text-[10px] text-neutral-400">Ctrl+V</span>
+            </button>
+            {mode === 'brush' && hasSel && (
               <button
                 type="button"
-                onClick={() => { setCtxMenu(null); void applyBrush(); }}
+                onClick={() => { setCtxMenu(null); applyBrush(); }}
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
-                <Wand2 className="size-3.5 text-violet-500" />
-                Terapkan inpaint / generative fill
+                <Check className="size-3.5 text-emerald-500" />
+                Terapkan coretan (tambal LaMa)
               </button>
             )}
-            {brushDirty && (
+            {(hasSel || fillRects.length > 0) && (
               <button
                 type="button"
                 onClick={() => { clearBrush(); setCtxMenu(null); }}
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
-                <CircleOff className="size-3.5 text-neutral-400" />
-                Hapus coretan / kotak
+                <X className="size-3.5 text-neutral-400" />
+                Bersihkan seleksi
+                <span className="ml-auto text-[10px] text-neutral-400">Ctrl+D</span>
               </button>
             )}
             <div className="my-1 border-t" />
             {[
-              { label: 'Mode edit teks', key: 'V', fn: () => setMode('edit') },
-              { label: 'Coretan inpaint', key: 'B', fn: () => setMode('brush') },
-              { label: 'Sihir seleksi warna', key: 'W', fn: () => setMode('wand') },
-              { label: 'Kotak generative fill', key: '', fn: () => setMode('fill') },
-              { label: 'Kotak teks baru', key: 'M', fn: () => setMode('marquee') },
-              { label: 'Re-OCR region', key: 'O', dis: !origName, fn: () => { if (origName) { setMode('ocr'); setShowOrig(true); } } },
+              { label: 'Mode edit teks', m: 'edit' as const, key: 'V', fn: () => setMode('edit') },
+              { label: 'Coretan inpaint', m: 'brush' as const, key: 'B', fn: () => setMode('brush') },
+              { label: 'Kuas manual (layer)', m: 'paint' as const, key: 'J', fn: () => setMode('paint') },
+              { label: 'Penghapus manual', m: 'eraser' as const, key: 'E', fn: () => setMode('eraser') },
+              { label: 'Ambil warna', m: 'picker' as const, key: 'I', fn: () => setMode('picker') },
+              { label: 'Seleksi kotak', m: 'rect' as const, key: 'R', fn: () => setMode('rect') },
+              { label: 'Seleksi elips', m: 'ellipse' as const, key: 'U', fn: () => setMode('ellipse') },
+              { label: 'Sihir seleksi warna', m: 'wand' as const, key: 'W', fn: () => setMode('wand') },
+              { label: 'Lasso bebas', m: 'lasso' as const, key: 'L', fn: () => setMode('lasso') },
+              { label: 'Lasso poligonal', m: 'poly' as const, key: 'P', fn: () => { setMode('poly'); setPolyPts([]); } },
+              { label: 'Seleksi cepat', m: 'quick' as const, key: 'Q', fn: () => setMode('quick') },
+              { label: 'Seleksi teks/gelembung', m: 'tsel' as const, key: 'T', fn: () => setMode('tsel') },
+              { label: 'Kotak generative fill', m: 'fill' as const, key: '', fn: () => setMode('fill') },
+              { label: 'Kotak teks baru', m: 'marquee' as const, key: 'M', fn: () => setMode('marquee') },
             ].map((it) => (
               <button
                 key={it.label}
                 type="button"
-                disabled={!!it.dis}
                 onClick={() => { it.fn(); setCtxMenu(null); }}
-                className={`w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 ${mode === (it.label.startsWith('Mode edit') ? 'edit' : it.label.startsWith('Coretan') ? 'brush' : it.label.startsWith('Kotak generative') ? 'fill' : it.label.startsWith('Kotak teks') ? 'marquee' : 'ocr') ? 'text-sky-600' : ''}`}
+                className={`w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 ${mode === it.m ? 'text-sky-600' : ''}`}
               >
                 {it.label}
                 {it.key && <span className="text-[10px] text-neutral-400">{it.key}</span>}
@@ -2353,17 +3376,53 @@ export default function PageEditor({
               onPointerDown={(e) => {
                 if (e.button !== 0) return; // right button = context menu, never paint
                 const pt = overlayPos(e);
+                moveRing(e);
                 dragPt.current = pt;
                 (e.target as HTMLElement).setPointerCapture(e.pointerId);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
                 else if (mode === 'wand') { dragPt.current = null; wandSelect(pt.x, pt.y, e.shiftKey); }
-                else if (mode === 'marquee' || mode === 'ocr' || mode === 'fill') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+                else if (mode === 'marquee' || mode === 'fill' || mode === 'rect' || mode === 'ellipse') setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+                else if (mode === 'picker') { dragPt.current = null; pickColor(pt); }
+                else if (mode === 'paint' || mode === 'eraser') startManualStroke(pt, mode === 'paint' ? 'paint' : 'erase');
+                else if (mode === 'lasso') { lassoRef.current = [pt]; setLassoPath([pt]); }
+                else if (mode === 'poly') {
+                  const first = polyPts[0];
+                  if (polyPts.length >= 3 && first && Math.hypot(pt.x - first.x, pt.y - first.y) * (scale || 1) < 12) finishPoly();
+                  else setPolyPts((ps) => [...ps, pt]);
+                } else if (mode === 'quick') {
+                  quickActiveRef.current = true;
+                  quickLastRef.current = pt;
+                  floodSelect(pt.x, pt.y, e.altKey ? 'sub' : e.shiftKey ? 'add' : selOp, true);
+                } else if (mode === 'tsel') {
+                  dragPt.current = null;
+                  const b = blockHitPoint(pt);
+                  if (b) selectBlocks([b], e.altKey ? 'sub' : e.shiftKey ? 'add' : selOp);
+                  else {
+                    setToast({ text: 'Tidak ada teks di titik itu', sub: 'klik kotak teks, atau tombol "Semua teks" di panel' });
+                    setTimeout(() => setToast(null), 2200);
+                  }
+                }
               }}
               onPointerMove={(e) => {
+                moveRing(e);
                 if (!dragPt.current) return;
                 const pt = overlayPos(e);
                 if (mode === 'brush') strokeTo(pt.x, pt.y);
-                else if (mode === 'marquee' || mode === 'ocr' || mode === 'fill') {
+                else if (mode === 'paint' || mode === 'eraser') strokeToTemp(pt);
+                else if (mode === 'lasso') {
+                  const pts = lassoRef.current;
+                  const last = pts[pts.length - 1];
+                  if (last && Math.hypot(pt.x - last.x, pt.y - last.y) > 1.5) { pts.push(pt); setLassoPath([...pts]); }
+                }
+                else if (mode === 'poly') setCursorPt(pt);
+                else if (mode === 'quick' && quickActiveRef.current) {
+                  const lp = quickLastRef.current;
+                  if (!lp || Math.hypot(pt.x - lp.x, pt.y - lp.y) >= 6) {
+                    quickLastRef.current = pt;
+                    floodSelect(pt.x, pt.y, e.altKey ? 'sub' : 'add', true);
+                  }
+                }
+                else if (mode === 'marquee' || mode === 'fill' || mode === 'rect' || mode === 'ellipse') {
                   const s = dragPt.current;
                   setMarqueeRect({
                     x: Math.min(s.x, pt.x), y: Math.min(s.y, pt.y),
@@ -2373,11 +3432,16 @@ export default function PageEditor({
               }}
               onPointerUp={(e) => {
                 const pt = overlayPos(e);
-                if (mode === 'brush' || mode === 'wand') dragPt.current = null;
-                else if (mode === 'marquee') finishMarquee(pt.x, pt.y);
-                else if (mode === 'ocr') finishMarquee(pt.x, pt.y);
-                else if (mode === 'fill') finishMarquee(pt.x, pt.y);
+                if (mode === 'brush') { dragPt.current = null; syncSel(); }
+                else if (mode === 'wand') dragPt.current = null;
+                else if (mode === 'lasso') { commitLasso(); dragPt.current = null; }
+                else if (mode === 'quick') { quickActiveRef.current = false; dragPt.current = null; }
+                else if (mode === 'poly') dragPt.current = null;
+                else if (mode === 'paint' || mode === 'eraser') commitManualStroke();
+                else if (mode === 'marquee' || mode === 'fill' || mode === 'rect' || mode === 'ellipse') finishMarquee(pt.x, pt.y, e.shiftKey, e.altKey);
               }}
+              onPointerEnter={() => { const r = cursorRingRef.current; if (r) r.style.display = 'block'; }}
+              onPointerLeave={() => { const r = cursorRingRef.current; if (r) r.style.display = 'none'; }}
             />
           )}
           <canvas
@@ -2386,9 +3450,35 @@ export default function PageEditor({
             height={natural?.h ?? 0}
             className="hidden"
           />
+          {/* marching-ants boundary of the shared selection (animated by the
+              selV effect; visible no matter which tool is active). Mounted
+              ONLY while a selection exists: a full-page transparent canvas
+              surface would otherwise sit above the composite and be
+              resampled on every pan/scroll in the WebView. */}
+          {natural && hasSel && (
+            <canvas
+              ref={antsCanvasRef}
+              width={natural.w}
+              height={natural.h}
+              className="absolute inset-0 w-full h-full pointer-events-none"
+              style={{ zIndex: 44 }}
+            />
+          )}
+          {(mode === 'paint' || mode === 'eraser' || mode === 'quick') && natural && (
+            <div
+              ref={cursorRingRef}
+              className={`absolute rounded-full pointer-events-none hidden ${mode === 'eraser' ? 'border-2 border-dashed border-white' : 'border border-white'}`}
+              style={{
+                zIndex: 48,
+                width: Math.max(8, brushSize * scale),
+                height: Math.max(8, brushSize * scale),
+                boxShadow: '0 0 0 1px rgba(0,0,0,.6), inset 0 0 0 1px rgba(0,0,0,.4)',
+              }}
+            />
+          )}
           {marqueeRect && scale > 0 && (
             <div
-              className={`absolute border-2 border-dashed pointer-events-none ${mode === 'ocr' ? 'border-emerald-400 bg-emerald-400/20' : mode === 'fill' ? 'border-violet-400 bg-violet-400/20' : 'border-sky-500 bg-sky-400/20'}`}
+              className={`absolute border-2 border-dashed pointer-events-none ${mode === 'fill' ? 'border-violet-400 bg-violet-400/20' : 'border-sky-500 bg-sky-400/20'} ${mode === 'ellipse' ? 'rounded-[50%]' : ''}`}
               style={{
                 left: marqueeRect.x * scale, top: marqueeRect.y * scale,
                 width: marqueeRect.w * scale, height: marqueeRect.h * scale,
@@ -2396,9 +3486,48 @@ export default function PageEditor({
               }}
             />
           )}
+          {natural && (lassoPath || polyPts.length > 0) && (
+            <svg
+              className="absolute inset-0 w-full h-full pointer-events-none"
+              viewBox={`0 0 ${natural.w} ${natural.h}`}
+              style={{ zIndex: 46 }}
+            >
+              {lassoPath && lassoPath.length > 1 && (
+                <polyline
+                  points={lassoPath.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="rgba(192,132,252,0.15)"
+                  stroke="#c084fc"
+                  strokeWidth={1.5 / (scale || 1)}
+                  strokeDasharray={`${5 / (scale || 1)} ${4 / (scale || 1)}`}
+                />
+              )}
+              {polyPts.length > 0 && (
+                <>
+                  <polyline
+                    points={[...polyPts, ...(mode === 'poly' && cursorPt ? [cursorPt] : [])].map((p) => `${p.x},${p.y}`).join(' ')}
+                    fill={polyPts.length > 2 ? 'rgba(192,132,252,0.15)' : 'none'}
+                    stroke="#c084fc"
+                    strokeWidth={1.5 / (scale || 1)}
+                    strokeDasharray={`${5 / (scale || 1)} ${4 / (scale || 1)}`}
+                  />
+                  {polyPts.map((p, i) => (
+                    <circle
+                      key={i}
+                      cx={p.x}
+                      cy={p.y}
+                      r={3.5 / (scale || 1)}
+                      fill={i === 0 ? '#f0abfc' : '#c084fc'}
+                      stroke="#1f2937"
+                      strokeWidth={1 / (scale || 1)}
+                    />
+                  ))}
+                </>
+              )}
+            </svg>
+          )}
           {/* live generative-fill boxes: drag body to move, L-brackets to
               resize, × to drop one; they join the mask only on Apply */}
-          {mode === 'fill' && natural && fillRects.map((r, ri) => (
+          {(mode === 'fill' || genPanelOpen) && natural && fillRects.map((r, ri) => (
             <div
               key={ri}
               className="absolute border border-violet-400 bg-violet-400/15"
@@ -2437,60 +3566,7 @@ export default function PageEditor({
               </button>
             </div>
           ))}
-          {(ocrBusy || ocrErr || ocrLines) && (
-            <div
-              className="absolute right-3 top-3 w-80 max-h-[70%] overflow-y-auto rounded-lg border border-neutral-700 bg-neutral-900/95 text-neutral-100 shadow-xl"
-              style={{ zIndex: 60 }}
-            >
-              <div className="flex items-center justify-between px-3 py-2 border-b border-neutral-700 sticky top-0 bg-neutral-900">
-                <span className="text-xs font-semibold flex items-center gap-1.5">
-                  <ScanText className="size-3.5" /> OCR area {ocrBusy ? '— memproses…' : ocrLines ? `— ${ocrLines.length} baris` : ''}
-                </span>
-                <button
-                  type="button"
-                  className="text-neutral-400 hover:text-white"
-                  title="tutup kartu OCR"
-                  onClick={() => { setOcrLines(null); setOcrErr(''); }}
-                >
-                  <X className="size-3.5" />
-                </button>
-              </div>
-              {ocrErr && <div className="px-3 py-2 text-xs text-rose-400">{ocrErr}</div>}
-              {ocrBusy && (
-                <div className="px-3 py-3 text-xs text-neutral-400">
-                  Engine membaca area (deteksi + OCR + translate)…
-                </div>
-              )}
-              {ocrLines && !ocrBusy && ocrLines.length === 0 && (
-                <div className="px-3 py-3 text-xs text-neutral-400">
-                  Tidak ada teks terdeteksi di area itu. Coba seleksi lebih pas mengikuti balon/teksnya.
-                </div>
-              )}
-              {ocrLines && ocrLines.map((l, i) => (
-                <div key={i} className="px-3 py-2 border-b border-neutral-800 last:border-0">
-                  <div className="text-[11px] text-neutral-400 break-words">{l.src || '(tanpa teks asli)'}</div>
-                  <div className="text-sm mt-0.5 break-words">{l.trans || '(tidak diterjemahkan)'}</div>
-                  <div className="mt-1.5 flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => insertOcrLine(l)}
-                      className="text-[11px] px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white"
-                    >
-                      <span className="flex items-center gap-1"><Plus className="size-3.5" /> jadikan layer</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOcrLines((ls) => (ls || []).filter((_, j) => j !== i))}
-                      className="text-[11px] px-2 py-0.5 rounded text-neutral-400 hover:text-white"
-                    >
-                      lewat
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-          {scale > 0 && mode !== 'ocr' &&
+          {scale > 0 &&
             blocks.map((b, i) =>
               hidden.has(i) ? null : (
                 <BlockBox
@@ -2553,6 +3629,56 @@ export default function PageEditor({
                 title="area yang benar-benar dirender engine"
               />
             ))}
+          {/* P5 route overlay: per-region escalation records from the engine's
+              routes/<page>.json. amber = model retry (dilated context),
+              orange = Telea local fill, red dashed = still failing. Click =
+              details + per-region model re-pick. */}
+          {routeOn && route?.evaluation?.attempts?.map((a, i) => {
+            const [x0, y0, x1, y1] = a.region;
+            const bad = a.result === 'unresolved';
+            const telea = a.action === 'telea';
+            return (
+              <div
+                key={'rt' + i}
+                className={`absolute cursor-pointer ${bad ? 'border-2 border-dashed border-red-500' : telea ? 'border-2 border-orange-400' : 'border-2 border-amber-300'}`}
+                style={{
+                  left: x0 * scale, top: y0 * scale,
+                  width: Math.max(1, (x1 - x0) * scale), height: Math.max(1, (y1 - y0) * scale),
+                  zIndex: 47, background: bad ? 'rgba(239,68,68,.12)' : 'rgba(251,191,36,.10)',
+                }}
+                title={`${a.action} → ${a.result}`}
+                onClick={() => setRouteSel(a)}
+              >
+                <span className="absolute -top-4 left-0 text-[10px] leading-none px-1 py-0.5 rounded bg-neutral-900/90 text-neutral-200 whitespace-nowrap">
+                  {a.action}
+                </span>
+              </div>
+            );
+          })}
+          {routeOn && route && scale > 0 && (
+            <div className="absolute right-2 top-2 z-40 max-w-[280px] rounded-md bg-neutral-900/92 px-2.5 py-2 text-[11px] leading-snug text-neutral-200 shadow-xl">
+              <div className="font-medium mb-1">
+                Routing: {route.requested} → {route.model}
+                <span className="text-neutral-400"> · {route.path}</span>
+              </div>
+              {route.tiered && (
+                <div className="text-neutral-400">
+                  model-free: {route.tiered.filled} region terisi, {route.tiered.left} ke model
+                </div>
+              )}
+              {route.evaluation ? (
+                <div className="text-neutral-400">
+                  evaluasi: {route.evaluation.checked} diperiksa, {route.evaluation.failed} residu → {route.evaluation.resolved} beres
+                  {route.evaluation.telea_filled > 0 && `, ${route.evaluation.telea_filled} Telea`}
+                </div>
+              ) : (
+                <div className="text-neutral-500">jalur manual — evaluasi residu hanya di mode auto</div>
+              )}
+              {!route.evaluation?.attempts?.length && (
+                <div className="text-neutral-500 mt-1">tidak ada wilayah yang di-escalate</div>
+              )}
+            </div>
+          )}
         </div>
         </div>
         </div>
@@ -2584,6 +3710,49 @@ export default function PageEditor({
           </button>
           <button
             type="button"
+            onClick={() => { setMode(mode === 'paint' ? 'edit' : 'paint'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'paint' ? 'bg-amber-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="kuas manual: cat di layer manual non-destruktif, di bawah teks (J)"
+          >
+            <Brush className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'eraser' ? 'edit' : 'eraser'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'eraser' ? 'bg-pink-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="penghapus manual: hapus coretan layer manual, piksel di bawahnya muncul lagi (E)"
+          >
+            <Eraser className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'picker' ? 'edit' : 'picker'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'picker' ? 'bg-cyan-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="eyedropper: ambil warna piksel gambar sebagai warna kuas (I)"
+          >
+            <Pipette className="size-4" />
+          </button>
+          <div className="h-px bg-neutral-700 my-0.5" />
+          {/* selection tool group: they ONLY manage the shared selection;
+              switching between them never clears it */}
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'rect' ? 'edit' : 'rect'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'rect' ? 'bg-indigo-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="seleksi kotak (marquee): tarik area; hanya menyeleksi (R)"
+          >
+            <Square className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'ellipse' ? 'edit' : 'ellipse'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'ellipse' ? 'bg-indigo-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="seleksi elips: tarik area; hanya menyeleksi (U)"
+          >
+            <Circle className="size-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
             title="tarik kotak untuk membuat kotak teks baru (M)"
@@ -2592,19 +3761,53 @@ export default function PageEditor({
           </button>
           <button
             type="button"
-            onClick={() => {
-              const on = mode !== 'ocr';
-              setMode(on ? 'ocr' : 'edit');
-              dragPt.current = null;
-              if (!on) { setOcrLines(null); setOcrErr(''); }
-              else if (!showOrig && origName) setShowOrig(true); // OCR reads the ORIGINAL scan
-            }}
-            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'ocr' ? 'bg-emerald-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi area di scan asli → deteksi + terjemahkan area itu saja (O)"
+            onClick={() => { setMode(mode === 'lasso' ? 'edit' : 'lasso'); dragPt.current = null; setLassoPath(null); lassoRef.current = []; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'lasso' ? 'bg-violet-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="lasso bebas: gambar bentuk mengelilingi area seleksi (L)"
           >
-            <ScanText className="size-4" />
+            <Lasso className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'poly' ? 'edit' : 'poly'); dragPt.current = null; setPolyPts([]); setCursorPt(null); }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'poly' ? 'bg-violet-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="lasso poligonal: klik titik kelilingi area; Enter atau klik titik pertama menutup (P)"
+          >
+            <Pentagon className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'quick' ? 'edit' : 'quick'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'quick' ? 'bg-fuchsia-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="seleksi cepat: tekan lalu geser di atas area; seleksi tumbuh berhenti di tepi kontras (Q)"
+          >
+            <WandSparkles className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'wand' ? 'edit' : 'wand'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'wand' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="tongkat sihir: klik warna untuk menyeleksi area sewarna (tekan Shift untuk menambah)"
+          >
+            <Sparkles className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode(mode === 'tsel' ? 'edit' : 'tsel'); dragPt.current = null; }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'tsel' ? 'bg-teal-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="seleksi teks: klik kotak/gelembung teks untuk menyeleksi areanya (T)"
+          >
+            <TextSelect className="size-4" />
           </button>
           <div className="h-px bg-neutral-700 my-0.5" />
+          <button
+            type="button"
+            onClick={() => { setRouteOn((v) => !v); setRouteSel(null); }}
+            className={`w-8 h-8 rounded-md flex items-center justify-center ${routeOn ? 'bg-amber-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title="tampilkan overlay keputusan routing inpaint (wilayah yang di-escalate/diperbaiki router)"
+          >
+            <RouteIcon className="size-4" />
+          </button>
           <button
             type="button"
             onClick={undo}
@@ -2623,22 +3826,26 @@ export default function PageEditor({
           >
             <Eye className="size-4" />
           </button>
-          {(mode === 'brush' || mode === 'fill' || mode === 'wand') && (
+          {/* tool-local scratch applies: brush scribble → LaMa patch, fill
+              boxes → the Generative panel's model. Selection tools have NO
+              apply button here — applying is an operation the user invokes
+              (context menu / panel / shortcut), not a tool side effect */}
+          {(mode === 'brush' || mode === 'fill') && (
             <>
               <div className="h-px bg-neutral-700 my-0.5" />
               <button
                 type="button"
-                onClick={applyBrush}
-                disabled={!brushDirty || busy}
+                onClick={mode === 'fill' ? generativeFill : applyBrush}
+                disabled={busy || (mode === 'fill' ? !hasSel && !fillRects.length : !hasSel)}
                 className="w-8 h-8 rounded-md flex items-center justify-center bg-emerald-600 text-white disabled:opacity-30"
-                title="terapkan isian (LaMa untuk coretan kuas; model generatif untuk kotak/area wand)"
+                title={mode === 'fill' ? 'jalankan generative fill pada kotak/seleksi' : 'tambal coretan dengan LaMa'}
               >
                 {busy ? '…' : <Check className="size-4" />}
               </button>
               <button
                 type="button"
                 onClick={clearBrush}
-                disabled={!brushDirty}
+                disabled={!hasSel && !fillRects.length}
                 className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
                 title="bersihkan coretan/kotak"
               >
@@ -2646,14 +3853,161 @@ export default function PageEditor({
               </button>
             </>
           )}
+          {hasSel && mode !== 'brush' && mode !== 'fill' && (
+            <>
+              <div className="h-px bg-neutral-700 my-0.5" />
+              <button
+                type="button"
+                onClick={clearBrush}
+                className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700"
+                title="bersihkan seleksi (Ctrl+D)"
+              >
+                <X className="size-4" />
+              </button>
+            </>
+          )}
         </div>
-        {(mode === 'fill' || mode === 'wand') && (
+        {/* ---- Selection options panel --------------------------------------
+            Pure selection management: boolean modes, flood tolerance, edge
+            treatment, invert/clear — plus a row of OPERATIONS that consume
+            the selection. Generative Fill settings are NOT here; they live
+            in their own panel that only opens when GenFill is invoked. */}
+        {SEL_TOOLS.includes(mode) && (
           <div
             className="absolute z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3"
-            style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 56, bottom: 12 }}
+            style={{ left: 56, bottom: 12 }}
+          >
+            <div className="flex items-baseline justify-between">
+              <span className="font-semibold text-[12px]">Seleksi</span>
+              <span className={hasSel ? 'text-indigo-600 dark:text-indigo-400' : 'text-neutral-500'}>
+                {hasSel ? 'area terpilih aktif' : 'belum ada seleksi'}
+              </span>
+            </div>
+            <span className="text-neutral-500">
+              {mode === 'rect'
+                ? 'Tarik kotak untuk menyeleksi; Shift/Alt saat lepas = tambah/kurangi. Seleksi bisa dipakai untuk banyak operasi — bukan hanya fill.'
+                : mode === 'ellipse'
+                ? 'Tarik elips untuk menyeleksi; Shift/Alt saat lepas = tambah/kurangi.'
+                : mode === 'wand'
+                ? 'Klik area untuk menyeleksi warna serupa; Shift/Alt+klik menambah/mengurangi.'
+                : mode === 'lasso'
+                ? 'Gambar bentuk bebas mengelilingi area; lepas pen untuk menutup bentuk.'
+                : mode === 'poly'
+                ? 'Klik titik-titik mengelilingi area. Enter atau klik titik pertama menutup bentuk; Escape membatalkan.'
+                : mode === 'quick'
+                ? 'Tekan lalu geser kuas di atas area — seleksi tumbuh otomatis sampai tepi kontras. Alt = kurangi.'
+                : 'Klik kotak atau gelembung teks untuk menyeleksi areanya; tombol "Semua teks" memilih seluruh lettering halaman.'}
+            </span>
+            {(mode === 'wand' || mode === 'quick') && (
+              <label className="flex items-center gap-2">
+                <span className="text-neutral-500 shrink-0">Toleransi {wandTol}</span>
+                <input
+                  type="range" min={5} max={90} value={wandTol}
+                  onChange={(e) => setWandTol(Number(e.target.value))}
+                  className="w-full accent-indigo-600"
+                />
+              </label>
+            )}
+            <div className="flex gap-1">
+              {([['replace', 'Ganti'], ['add', 'Tambah'], ['sub', 'Kurangi'], ['int', 'Iris']] as [SelOp, string][]).map(([k, l]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setSelOp(k)}
+                  className={`flex-1 rounded border px-1 py-0.5 ${selOp === k ? 'bg-indigo-600 text-white border-indigo-600' : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'}`}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+            <label className="flex items-center gap-2">
+              <span className="text-neutral-500 shrink-0 w-32">Pertumbuhan {selGrow > 0 ? '+' : ''}{selGrow}px</span>
+              <input
+                type="range" min={-16} max={16} value={selGrow}
+                onChange={(e) => setSelGrow(Number(e.target.value))}
+                className="w-full accent-indigo-600"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              <span className="text-neutral-500 shrink-0 w-32">Tepi {selFeather === 0 ? 'keras' : `lunak ${selFeather}px`}</span>
+              <input
+                type="range" min={0} max={16} value={selFeather}
+                onChange={(e) => setSelFeather(Number(e.target.value))}
+                className="w-full accent-indigo-600"
+              />
+            </label>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={invertSel}
+                disabled={!hasSel}
+                className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                Balik seleksi
+              </button>
+              <button
+                type="button"
+                onClick={clearBrush}
+                disabled={!hasSel && !fillRects.length}
+                className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                Bersihkan
+              </button>
+              {mode === 'tsel' && (
+                <button
+                  type="button"
+                  onClick={() => selectBlocks(blocks, selOp)}
+                  disabled={!blocks.length}
+                  className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                >
+                  Semua teks
+                </button>
+              )}
+            </div>
+            <div className="border-t my-0.5" />
+            <span className="text-neutral-500">Operasi pada seleksi:</span>
+            <div className="flex flex-wrap gap-1">
+              {[
+                ['Salin', () => void copySelection(), !hasSel],
+                ['Potong', () => void cutSelection(), !hasSel],
+                ['Tempel', () => void pasteToCanvas(), false],
+                ['Hapus isi', deleteSelected, !hasSel || busy],
+                ['Isi warna', fillSelectionColor, !hasSel],
+              ].map(([l, fn, dis]) => (
+                <button
+                  key={l as string}
+                  type="button"
+                  onClick={fn as () => void}
+                  disabled={dis as boolean}
+                  className="rounded border px-1.5 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                >
+                  {l as string}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setGenPanelOpen(true)}
+              disabled={(!hasSel && !fillRects.length) || busy}
+              className="rounded-md border border-violet-500 text-violet-600 dark:text-violet-400 px-2 py-1.5 font-medium disabled:opacity-30"
+            >
+              Generative Fill…
+            </button>
+            <span className="text-neutral-500">Shift = tambah, Alt = kurangi, Ctrl+D kosongkan, Ctrl+A semua. Pertumbuhan & tepi baked saat operasi dijalankan.</span>
+          </div>
+        )}
+        {/* ---- Generative Fill: operation panel ------------------------------
+            Only open while the fill-box tool is active or the user explicitly
+            invoked Generative Fill. It CONSUMES the shared selection (+ the
+            draggable boxes) as its mask; the selection stays available for
+            every other operation afterwards. */}
+        {(mode === 'fill' || genPanelOpen) && (
+          <div
+            className="absolute z-40 w-72 rounded-lg border bg-white/95 dark:bg-neutral-900/95 shadow-xl text-[11px] flex flex-col gap-2 p-3"
+            style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 56, top: 12 }}
           >
             <div
-              className="flex items-baseline justify-between cursor-move select-none"
+              className="flex items-center justify-between gap-2 cursor-move select-none"
               title="tarik untuk memindah panel"
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
@@ -2676,25 +4030,29 @@ export default function PageEditor({
               onPointerUp={() => { panelDrag.current = null; }}
             >
               <span className="font-semibold text-[12px]">Generative fill</span>
-              <span className={(mode === 'wand' ? brushDirty : fillRects.length) ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
-                {mode === 'wand' ? (brushDirty ? 'area terpilih' : 'belum ada area') : `${fillRects.length} kotak dipilih`}
+              <span className="flex items-center gap-1.5">
+                <span className={hasSel || fillRects.length ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
+                  {fillRects.length ? `${fillRects.length} kotak` : ''}
+                  {fillRects.length && hasSel ? ' + ' : ''}
+                  {hasSel ? 'seleksi aktif' : ''}
+                  {!fillRects.length && !hasSel ? 'belum ada seleksi' : ''}
+                </span>
+                <button
+                  type="button"
+                  title="tutup panel"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => { if (mode === 'fill') setMode('edit'); setGenPanelOpen(false); }}
+                  className="text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200"
+                >
+                  <X className="size-3.5" />
+                </button>
               </span>
             </div>
             <span className="text-neutral-500">
-              {mode === 'wand'
-                ? 'Klik area untuk menyeleksi warna serupa (Shift+klik mengurangi). Area tersimpan sampai kamu menekan Terapkan fill.'
-                : 'Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser, dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Boleh beberapa sekaligus.'}
+              {mode === 'fill'
+                ? 'Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser, dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Seleksi dari alat seleksi mana pun ikut dipakai sebagai mask.'
+                : 'Model generatif menggambar ulang AREA SELEKSI AKTIF — mask dari alat seleksi mana pun. Seleksi tetap bisa dipakai untuk operasi lain; fill tidak memilikinya.'}
             </span>
-            {mode === 'wand' && (
-              <label className="flex items-center gap-2">
-                <span className="text-neutral-500 shrink-0">Toleransi {wandTol}</span>
-                <input
-                  type="range" min={5} max={90} value={wandTol}
-                  onChange={(e) => setWandTol(Number(e.target.value))}
-                  className="w-full accent-violet-600"
-                />
-              </label>
-            )}
             <label className="flex flex-col gap-1">
               <span className="text-neutral-500">Model</span>
               <select
@@ -2720,23 +4078,46 @@ export default function PageEditor({
                 placeholder="kosong = default: hapus sensor, isi background"
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 placeholder:text-neutral-500 text-[11px] resize-none"
               />
+              {fillModel.startsWith('flux2') && (
+                <div className="flex flex-col gap-0.5 text-[10px] text-neutral-500">
+                  <span>
+                    Untuk Flux2-klein sebaiknya dikosongkan — prompt bebas bisa
+                    melemahkan LoRA penghapus bar.
+                  </span>
+                  <span
+                    title={
+                      'Folder data Suiren:\n' +
+                      'Linux: ~/.local/share/id.shemhazai.suiren-translate/models/inpainter/flux2_klein/\n' +
+                      'Windows: %APPDATA%\\id.shemhazai.suiren-translate\\models\\inpainter\\flux2_klein\\\n' +
+                      'Nama file harus diawali "flux_klein_nsfw" dan berakhiran .safetensors (contoh: flux_klein_nsfw_v2.safetensors). LoRA harus yang dilatih untuk Flux.2-Klein 9B.'
+                    }
+                  >
+                    LoRA anatomi (opsional, untuk menggambar ulang bagian yang
+                    tersensor): taruh file flux_klein_nsfw*.safetensors di
+                    folder data Suiren → models/inpainter/flux2_klein/. Jika
+                    ada, otomatis dipakai; tanpa file ini Suiren hanya
+                    menghapus bar.
+                  </span>
+                </div>
+              )}
             </label>
             <div className="flex gap-1.5 pt-0.5">
               <button
                 type="button"
-                onClick={applyBrush}
-                disabled={!brushDirty || busy}
+                onClick={generativeFill}
+                disabled={(!hasSel && !fillRects.length) || busy}
                 className="flex-1 rounded-md bg-emerald-600 text-white px-2 py-1.5 font-medium disabled:opacity-30"
               >
                 {busy ? 'Memproses…' : 'Terapkan fill'}
               </button>
               <button
                 type="button"
-                onClick={clearBrush}
-                disabled={!brushDirty}
+                onClick={() => setFillRects([])}
+                disabled={!fillRects.length}
+                title="hapus kotak fill saja — seleksi dari alat seleksi tetap utuh (Ctrl+D untuk kosongkan)"
                 className="rounded-md border px-2 py-1.5 disabled:opacity-30"
               >
-                Bersihkan
+                Hapus kotak
               </button>
             </div>
           </div>
@@ -2771,6 +4152,59 @@ export default function PageEditor({
                 className="w-full accent-violet-600"
               />
             </label>
+          </div>
+        )}
+        {(mode === 'paint' || mode === 'eraser') && (
+          <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500 flex flex-col gap-2">
+            <span>
+              {mode === 'paint'
+                ? 'Kuas manual: coretan masuk ke LAYER MANUAL di atas background, di bawah teks. Scan asli & background tidak tersentuh sampai kamu Simpan.'
+                : 'Penghapus manual: mengangkat coretan layer manual — piksel di bawahnya muncul lagi, bukan dicat putih.'}
+            </span>
+            {mode === 'paint' && (
+              <div className="flex items-center gap-1">
+                {['#000000', '#ffffff', '#c8c8c8', '#8b0000', '#1a4d8f', '#1e6b34'].map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    title={c}
+                    onClick={() => setBrushColor(c)}
+                    className={`size-5 rounded border ${brushColor.toLowerCase() === c ? 'ring-2 ring-sky-500' : ''}`}
+                    style={{ background: c }}
+                  />
+                ))}
+                <input
+                  type="color" value={brushColor} onChange={(e) => setBrushColor(e.target.value)}
+                  className="size-6 rounded cursor-pointer border-0 bg-transparent"
+                  title="warna kuas"
+                />
+                <span
+                  className="size-5 rounded border ml-auto"
+                  style={{ background: brushColor }}
+                  title="warna aktif — klik gambar dengan I (eyedropper) untuk mengambil dari piksel"
+                />
+              </div>
+            )}
+            <label className="flex items-center gap-2">
+              <span className="shrink-0">Ukuran {brushSize}</span>
+              <input
+                type="range" min={2} max={160} value={Math.min(160, brushSize)}
+                onChange={(e) => setBrushSize(Number(e.target.value))}
+                className="w-full accent-amber-600"
+              />
+              <span className="text-[10px] shrink-0">[ / ]</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <span className="shrink-0">Opasitas {Math.round(strokeOpacity * 100)}%</span>
+              <input
+                type="range" min={5} max={100} value={Math.round(strokeOpacity * 100)}
+                onChange={(e) => setStrokeOpacity(Number(e.target.value) / 100)}
+                className="w-full accent-amber-600"
+              />
+            </label>
+            <span className="text-[10px] text-neutral-400">
+              Ctrl+Z / Ctrl+Shift+Z membatalkan per coretan. Coretan ikut tersimpan saat Simpan (Ctrl+S) dan saat pindah halaman.
+            </span>
           </div>
         )}
         </div>
@@ -2997,6 +4431,7 @@ export default function PageEditor({
               {blocks.map((b, i) => (
                 <div
                   key={i}
+                  data-layer-row={i}
                   onClick={() => selectBlock(i)}
                   className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
                     selected === i
@@ -3103,6 +4538,7 @@ export default function PageEditor({
                     return (
                       <div
                         key={`b${i}`}
+                        data-layer-row={i}
                         onClick={() => setBubbleHi(bubbleHi === i ? null : i)}
                         className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
                           bubbleHi === i

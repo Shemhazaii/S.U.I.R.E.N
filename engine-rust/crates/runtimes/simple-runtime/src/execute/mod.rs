@@ -10,6 +10,7 @@ mod seg_mosaic;
 mod seg_white_bars;
 pub(crate) mod sfx;
 mod sfx_style;
+pub(crate) mod route;
 pub(crate) mod textline_merge;
 mod tiered_fill;
 mod translator;
@@ -70,7 +71,7 @@ impl Models {
         // in-process GGUF occupies back to the GPU so the refined-mask +
         // windowed inpaint stages below run at native scale.
         local_llama::release();
-        let exp = self.execute_post(page, config, debug_path).await?;
+        let exp = self.execute_post(page, config, debug_path, None).await?;
         Ok(Some(exp))
     }
 
@@ -271,6 +272,7 @@ impl Models {
         page: PageState,
         config: &Settings,
         debug_path: Option<PathBuf>,
+        route_out: Option<PathBuf>,
     ) -> anyhow::Result<Export> {
         let ip = Arc::new(CpuImageProcessor::default()) as ImageProcessor;
         let PageState {
@@ -867,9 +869,22 @@ impl Models {
 
         let upscaled_img = Arc::new(upscaled_img);
 
-        let (inpainted, mask) = self
+        let (inpainted, mask, route_report) = self
             .run_inpainter(&upscaled_img, mask, mask_refined, &config.inpainter, &ip, &bubble_instances, &panel_instances)
             .await?;
+
+        if let Some(debug_path) = &debug_path {
+            crate::debug::save_json(&route_report, &debug_path.join("6_route.json"))?;
+        }
+        // P5: batch/editor path has no debug dir — persist the report at the
+        // caller-chosen path so the editor overlay (GET /routes/<page>) works
+        // for real jobs. Best-effort; diagnostics never fail a page.
+        if let Some(p) = &route_out {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, serde_json::to_vec(&route_report).unwrap_or_default());
+        }
 
         let inpainted = inpainted.add_a(mask.data);
         if let Some(debug_path) = &debug_path {
