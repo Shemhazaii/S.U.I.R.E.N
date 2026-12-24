@@ -3990,10 +3990,26 @@ export default function PageEditor({
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 placeholder:text-neutral-500 text-[11px] resize-none"
               />
               {fillModel.startsWith('flux2') && (
-                <span className="text-[10px] text-neutral-500">
-                  Untuk Flux2-klein sebaiknya dikosongkan — prompt bebas bisa
-                  melemahkan LoRA penghapus bar.
-                </span>
+                <div className="flex flex-col gap-0.5 text-[10px] text-neutral-500">
+                  <span>
+                    Untuk Flux2-klein sebaiknya dikosongkan — prompt bebas bisa
+                    melemahkan LoRA penghapus bar.
+                  </span>
+                  <span
+                    title={
+                      'Folder data Suiren:\n' +
+                      'Linux: ~/.local/share/id.shemhazai.suiren-translate/models/inpainter/flux2_klein/\n' +
+                      'Windows: %APPDATA%\\id.shemhazai.suiren-translate\\models\\inpainter\\flux2_klein\\\n' +
+                      'Nama file harus diawali "flux_klein_nsfw" dan berakhiran .safetensors (contoh: flux_klein_nsfw_v2.safetensors). LoRA harus yang dilatih untuk Flux.2-Klein 9B.'
+                    }
+                  >
+                    LoRA anatomi (opsional, untuk menggambar ulang bagian yang
+                    tersensor): taruh file flux_klein_nsfw*.safetensors di
+                    folder data Suiren → models/inpainter/flux2_klein/. Jika
+                    ada, otomatis dipakai; tanpa file ini Suiren hanya
+                    menghapus bar.
+                  </span>
+                </div>
               )}
             </label>
             <div className="flex gap-1.5 pt-0.5">
