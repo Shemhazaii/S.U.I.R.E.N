@@ -768,6 +768,57 @@ impl Inpainter for Flux2KleinInpainter {
             if let Some(neg) = &negative {
                 params = params.negative_prompt(neg.clone());
             }
+            // Optional second LoRA (anatomy): auto-detected as any
+            // flux_klein_nsfw*.safetensors next to the bar LoRA, chained at
+            // 0.75 — A/B on real bars (20261224) showed @0.75 draws the most
+            // anatomical ink lines while keeping manga-ink fidelity (0.9
+            // washes out to photoreal smoothness). Overrides:
+            // SUIREN_FLUX_LORA2=<path|filename> pins a specific file,
+            // =off disables, SUIREN_FLUX_LORA2_MULT changes the weight.
+            let lora2_spec = std::env::var("SUIREN_FLUX_LORA2").ok();
+            let lora2_path = match &lora2_spec {
+                Some(v) if v.eq_ignore_ascii_case("off") => None,
+                Some(v) => {
+                    let p = std::path::PathBuf::from(v);
+                    if p.is_absolute() {
+                        Some(p)
+                    } else {
+                        lora.parent().map(|d| d.join(v))
+                    }
+                }
+                None => lora.parent().and_then(|dir| {
+                    std::fs::read_dir(dir).ok().and_then(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|n| {
+                                        n.starts_with("flux_klein_nsfw")
+                                            && n.ends_with(".safetensors")
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .min()
+                    })
+                }),
+            };
+            if let Some(path) = lora2_path {
+                if path.is_file() {
+                    let mult = std::env::var("SUIREN_FLUX_LORA2_MULT")
+                        .ok()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(if lora2_spec.is_some() { 0.6 } else { 0.75 });
+                    log::info!("flux2 extra lora: {} @ {mult}", path.display());
+                    params = params.lora(Lora {
+                        path,
+                        multiplier: mult,
+                        is_high_noise: false,
+                    });
+                } else {
+                    log::warn!("flux2 extra lora missing: {}", path.display());
+                }
+            }
             let started = std::time::Instant::now();
             log::info!(
                 "diffusion generate {}/{}: {}x{} (crop {}x{} @ {},{}) seed={}",
