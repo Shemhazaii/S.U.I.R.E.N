@@ -443,6 +443,16 @@ export default function PageEditor({
   // must check whether it still belongs to the visible page
   const livePageRef = useRef(String(page));
   livePageRef.current = String(page);
+  // the page rail must show the ACTIVE page: when the editor opens (resume)
+  // or the page changes from outside the rail, scroll the active button into
+  // view — 'nearest' is a no-op when it's already visible.
+  const railRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = railRef.current;
+    if (!el) return;
+    const btn = el.querySelector(`[data-rail-page="${CSS.escape(String(page))}"]`);
+    btn?.scrollIntoView({ block: 'nearest' });
+  }, [page, pageList]);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   // Space held = temporary pan, also left-drag on empty canvas
   const spaceRef = useRef(false);
@@ -3095,11 +3105,12 @@ export default function PageEditor({
         <div className="flex-1 min-h-0 flex">
         {/* page rail (thumbnails + active accent) */}
         {pageList && pageList.length > 1 && onSwitch && (
-          <div className="w-24 shrink-0 border-r overflow-y-auto p-1.5 flex flex-col gap-1.5 bg-neutral-50 dark:bg-neutral-950">
+          <div ref={railRef} className="w-24 shrink-0 border-r overflow-y-auto p-1.5 flex flex-col gap-1.5 bg-neutral-50 dark:bg-neutral-950">
             {pageList.map((p) => (
               <button
                 key={p.key}
                 type="button"
+                data-rail-page={p.key}
                 onClick={() => switchPage(p)}
                 title={p.name}
                 className={`text-left rounded border p-1 ${
@@ -3114,7 +3125,7 @@ export default function PageEditor({
                   alt={p.key}
                   loading="lazy"
                   draggable={false}
-                  className="w-full rounded pointer-events-none"
+                  className="w-full aspect-[2/3] object-contain rounded pointer-events-none"
                 />
                 <div className="text-[9px] text-center text-neutral-500 truncate">{p.key}</div>
               </button>
