@@ -3613,21 +3613,24 @@ export default function PageEditor({
                   onEditStart={() => pushUndo()}
                   onDelete={() => deleteBlock(i)}
                   dashed={selDashed}
+                  clickToEdit={mode === 'edit'}
                 />
               )
             )}
           {scale > 0 && natural && (() => {
-            /* bubble outlines (engine-computed polygons): active highlight
-               for the selected/pinned bubble, thin solid when pinned-on via
-               the Layers panel or the global show-all switch */
+            /* bubble outlines (engine-computed polygons): HIDDEN by default —
+               even for the selected layer. They appear only when pinned per
+               layer (eye button on the row) or globally via the 'outline'
+               switch; a pinned outline that matches the current selection
+               still gets the thicker active styling. */
             const polys: { i: number; pts: string; active: boolean }[] = [];
             blocks.forEach((b, i) => {
               if (b.onomatopoeia) return; // SFX lettering has no balloon; an outline here traces bodies/panels
               const poly = b.bubble_polygon;
               if (!Array.isArray(poly) || poly.length < 3) return;
-              const active = selected === i || bubbleHi === i;
               const passive = showBubbles || bubblesOn.has(i);
-              if (!active && !passive) return;
+              if (!passive) return;
+              const active = selected === i || bubbleHi === i;
               polys.push({ i, pts: poly.map((p) => `${p[0]},${p[1]}`).join(' '), active });
             });
             if (!polys.length) return null;
@@ -4660,6 +4663,7 @@ function BlockBox({
   onEditStart,
   onDelete,
   dashed,
+  clickToEdit,
 }: {
   block: Block;
   box: Box;
@@ -4673,6 +4677,7 @@ function BlockBox({
   onEditStart: () => void; // push ONE undo snapshot before a gesture/typing burst
   onDelete: () => void;
   dashed: boolean; // dashed selection outlines (opt-in preference)
+  clickToEdit: boolean; // full-block click target for the inline editor
 }) {
   const left = box.x * scale;
   const top = box.y * scale;
@@ -4715,11 +4720,14 @@ function BlockBox({
   // drag = one Ctrl+Z step and typing = one step per focus — not per pixel
   const snapText = useRef(true);
   const snapSize = useRef(true);
-  // textarea/number inputs STAY MOUNTED across re-selection (ref survives),
-  // so arm a fresh snapshot every time this block becomes selected; autoFocus
-  // alone is unreliable for firing React's onFocus on mount
+  const edRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
-    if (selected) { snapText.current = false; snapSize.current = false; }
+    if (selected) {
+      snapText.current = false; snapSize.current = false;
+      // explicit focus: autoFocus on mount is unreliable in WebKitGTK,
+      // which left users without the blinking caret after selecting
+      requestAnimationFrame(() => edRef.current?.focus({ preventScroll: true }));
+    }
   }, [selected]);
 
   // while the inline editor holds focus but NO text changed yet (the common
@@ -4970,6 +4978,16 @@ function BlockBox({
           </div>
         )}
         <div className="absolute inset-0" style={brTransform}>
+        {/* whole-block click-to-edit hit layer (edit-ish tools only): the
+            inset band alone was a tiny target — clicking anywhere on the
+            block's text now opens the inline editor */}
+        {!selected && clickToEdit && (
+          <div
+            className="absolute inset-0 pointer-events-auto cursor-text"
+            title="klik untuk edit teks blok ini"
+            onPointerDown={(e) => { e.stopPropagation(); onSelect(); }}
+          />
+        )}
         {/* safe text band (engine inset padding); click to select+edit inline */}
         <div
           className={
@@ -4984,6 +5002,7 @@ function BlockBox({
             canvas-painted text for the selected block (skip in paintComposite) */}
         {selected && (
           <textarea
+            ref={edRef}
             autoFocus
             value={block.text ?? ''}
             onFocus={() => { snapText.current = false; }}
