@@ -698,8 +698,7 @@ export default function PageEditor({
   useEffect(() => {
     const i = selected ?? bubbleHi;
     if (i == null) return;
-    const row = document.querySelector(`[data-layer-row="${i}"]`);
-    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    document.querySelectorAll(`[data-layer-row="${i}"]`).forEach((row) => row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
   }, [selected, bubbleHi]);
 
   function toggleHidden(i: number) {
@@ -1724,6 +1723,8 @@ export default function PageEditor({
     setManualDirty(true);
     pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: pre });
     schedulePaint();
+    // the operation consumed the selection — ants clear automatically
+    clearBrush();
     toastNow('Seleksi diisi warna', brushColor);
   }
 
@@ -2756,6 +2757,16 @@ export default function PageEditor({
             >
               fit
             </button>
+            {/* eyedropper mode → always show which color is currently active */}
+            {mode === 'picker' && (
+              <span
+                className="ml-2 flex items-center gap-1.5 px-1.5 py-0.5 border rounded text-[11px] tabular-nums"
+                title="warna aktif hasil eyedropper — akan dipakai kuas manual; klik piksel gambar untuk mengganti"
+              >
+                <span className="size-3.5 rounded border border-black/30" style={{ background: brushColor }} />
+                {brushColor}
+              </span>
+            )}
           </div>
           {/* one tidy action cluster on the right: [edit] · [engine ops] ·
               [download] · [save] — icon-only where the icon is unambiguous
@@ -3727,10 +3738,15 @@ export default function PageEditor({
           <button
             type="button"
             onClick={() => { setMode(mode === 'picker' ? 'edit' : 'picker'); dragPt.current = null; }}
-            className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'picker' ? 'bg-cyan-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="eyedropper: ambil warna piksel gambar sebagai warna kuas (I)"
+            className={`relative w-8 h-8 rounded-md flex items-center justify-center ${mode === 'picker' ? 'bg-cyan-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
+            title={`eyedropper: ambil warna piksel gambar sebagai warna kuas (I) — warna aktif: ${brushColor}`}
           >
             <Pipette className="size-4" />
+            {/* live swatch: the color the eyedropper last picked */}
+            <span
+              className="absolute right-0.5 bottom-0.5 size-2.5 rounded-full border border-black/40 shadow"
+              style={{ background: brushColor }}
+            />
           </button>
           <div className="h-px bg-neutral-700 my-0.5" />
           {/* selection tool group: they ONLY manage the shared selection;
@@ -4443,7 +4459,7 @@ export default function PageEditor({
                   <span className="flex-1 min-w-0">
                     <input
                       value={b.text ?? ''}
-                      onFocus={() => { selectBlock(i); pushUndo(); }}
+                      onFocus={() => { setSelected(i); pushUndo(); }}
                       onChange={(e) => {
                         const v = e.target.value;
                         setBlocks((bs) => bs.map((x, j) => (j === i ? { ...x, text: v } : x)));
