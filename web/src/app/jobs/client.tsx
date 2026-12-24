@@ -44,6 +44,10 @@ function fmtBytes(n?: number | null): string {
   return Math.max(1, Math.round(n / 1e6)) + ' MB';
 }
 
+// last-viewed page per project, so leaving the editor (back to menu or app
+// quit) and re-opening the project resumes where the user left off.
+const lastPageKey = (id: string) => `suiren.lastPage.${id}`;
+
 export default function JobDetailClient() {
   const { t } = useI18n();
   const router = useRouter();
@@ -169,16 +173,27 @@ export default function JobDetailClient() {
 
   // batch flow has no page grid anymore: when the job is done, this route
   // renders the editor directly (all per-page actions — edit, retry, compare
-  // original — live inside it).
+  // original — live inside it). Re-opens on the LAST VIEWED page when it is
+  // still present in the project (per-jobId localStorage, survives back-nav
+  // and app restarts); otherwise falls back to the first page.
   useEffect(() => {
     if (editing || running) return;
     // DRAFT projects have no translated results yet: open on the first
     // untouched scan so the user can drive stages from the editor.
-    const first = status?.status === 'DRAFT'
-      ? pages.find((p) => p.original)
-      : pages.find((p) => p.result);
-    if (first) setEditing(first);
-  }, [pages, editing, running, status?.status]);
+    const candidates = (status?.status === 'DRAFT'
+      ? pages.filter((p) => p.original)
+      : pages.filter((p) => p.result));
+    if (candidates.length === 0) return;
+    let target = candidates[0];
+    try {
+      const saved = localStorage.getItem(lastPageKey(id));
+      if (saved) {
+        const hit = candidates.find((p) => p.key === saved);
+        if (hit) target = hit;
+      }
+    } catch { /* ignore */ }
+    setEditing(target);
+  }, [pages, editing, running, status?.status, id]);
 
   // toasts fade out on their own so failures don't linger forever
   useEffect(() => {
@@ -210,7 +225,10 @@ export default function JobDetailClient() {
           .map((p) => ({ key: p.key, name: p.result?.name ?? `originals/${p.original!.name}` }))}
         onSwitch={(item) => {
           const pg = pages.find((p) => p.key === item.key);
-          if (pg) setEditing(pg);
+          if (pg) {
+            setEditing(pg);
+            try { localStorage.setItem(lastPageKey(id), item.key); } catch { /* ignore */ }
+          }
         }}
         kind={kind === 'batch' ? 'batch' : 'single'}
         onDownload={download}
