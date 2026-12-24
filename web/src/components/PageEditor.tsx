@@ -613,26 +613,53 @@ export default function PageEditor({
   // re-commits (scrollbar appear/displace oscillation) shift the canvas AFTER
   // the first commit, and a single rAF correction then drifts toward a corner.
   const zoomAnchorRef = useRef<{ t0: number; ix: number; iy: number; x: number; y: number } | null>(null);
+  // Smooth zoom: during the wheel gesture the canvas wrapper only gets a CSS
+  // transform preview (no relayout/raster per event — THAT was the jank);
+  // the real zoom state commits 150 ms after the gesture settles.
+  const zoomPreviewRef = useRef<{ base: number; target: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      const cur = zoom || 1;
-      const nz = clampZoom(cur * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
-      if (nz === cur) return;
+      const committed = zoom || 1;
+      const p = zoomPreviewRef.current && zoomPreviewRef.current.base === committed
+        ? zoomPreviewRef.current : null;
+      if (p) clearTimeout(p.timer);
+      const prev = p ? p.target : committed;
+      // continuous multiplicative step: trackpads glide, wheels step ~1.15x
+      const nz = clampZoom(prev * Math.exp(-e.deltaY * 0.0015));
+      if (nz === prev) return;
       const wrap = imgWrapRef.current;
       if (!wrap) { setZoom(nz); return; }
       const wr = wrap.getBoundingClientRect();
-      // image-space point under the cursor (wrap spans exactly the image)
-      const ix = (e.clientX - wr.left) / cur;
-      const iy = (e.clientY - wr.top) / cur;
+      const eff = committed * (prev / committed); // current VISUAL scale
+      const ix = (e.clientX - wr.left) / eff;
+      const iy = (e.clientY - wr.top) / eff;
       zoomAnchorRef.current = { t0: performance.now(), ix, iy, x: e.clientX, y: e.clientY };
-      setZoom(nz);
+      const base = p ? p.base : committed;
+      wrap.style.transformOrigin = `${ix * base}px ${iy * base}px`;
+      wrap.style.transform = `scale(${nz / base})`;
+      const timer = setTimeout(() => {
+        zoomPreviewRef.current = null;
+        const w2 = imgWrapRef.current;
+        if (w2) { w2.style.transform = ''; w2.style.transformOrigin = ''; }
+        if (zoomAnchorRef.current) zoomAnchorRef.current.t0 = performance.now();
+        setZoom(nz);
+      }, 150);
+      zoomPreviewRef.current = { base, target: nz, timer };
     };
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      if (zoomPreviewRef.current) {
+        clearTimeout(zoomPreviewRef.current.timer);
+        zoomPreviewRef.current = null;
+      }
+      const w2 = imgWrapRef.current;
+      if (w2) { w2.style.transform = ''; w2.style.transformOrigin = ''; }
+    };
   }, [zoom]);
 
   useLayoutEffect(() => {
@@ -664,6 +691,16 @@ export default function PageEditor({
       });
     }
   }
+
+  // Canvas click → the Layers panel must REVEAL the matching row even when
+  // it sits outside the panel's scroll viewport (highlight alone isn't
+  // enough); 'nearest' never yanks the outer window.
+  useEffect(() => {
+    const i = selected ?? bubbleHi;
+    if (i == null) return;
+    const row = document.querySelector(`[data-layer-row="${i}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [selected, bubbleHi]);
 
   function toggleHidden(i: number) {
     setHidden((h) => {
@@ -2447,6 +2484,19 @@ export default function PageEditor({
     }
     const band = getSel()?.edgeBand();
     if (!band) return;
+    // black underlay of the band: white-only ants vanish on white page
+    // fills; the 1px black fringe keeps the boundary visible on ANY canvas
+    // (white core still reads on dark art after the dash cut).
+    const black = document.createElement('canvas');
+    black.width = band.width;
+    black.height = band.height;
+    const bctx = black.getContext('2d');
+    if (bctx) {
+      bctx.drawImage(band, 0, 0);
+      bctx.globalCompositeOperation = 'source-in';
+      bctx.fillStyle = '#000';
+      bctx.fillRect(0, 0, black.width, black.height);
+    }
     // Pre-build the 8 phase tiles once: regenerating the tile + pattern
     // every tick burned main-thread time in the webview.
     const tiles: HTMLCanvasElement[] = [];
@@ -2478,6 +2528,9 @@ export default function PageEditor({
     const draw = () => {
       if (w <= 0 || h <= 0) return;
       ctx.clearRect(x0, y0, w, h);
+      for (const [dx, dy] of [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] as const) {
+        ctx.drawImage(black, x0, y0, w, h, x0 + dx, y0 + dy, w, h);
+      }
       ctx.drawImage(band, x0, y0, w, h, x0, y0, w, h);
       const pat = ctx.createPattern(tiles[phase % 8], 'repeat');
       if (pat) {
@@ -4378,6 +4431,7 @@ export default function PageEditor({
               {blocks.map((b, i) => (
                 <div
                   key={i}
+                  data-layer-row={i}
                   onClick={() => selectBlock(i)}
                   className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
                     selected === i
@@ -4484,6 +4538,7 @@ export default function PageEditor({
                     return (
                       <div
                         key={`b${i}`}
+                        data-layer-row={i}
                         onClick={() => setBubbleHi(bubbleHi === i ? null : i)}
                         className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
                           bubbleHi === i
