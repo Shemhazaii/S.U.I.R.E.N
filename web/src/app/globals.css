@@ -347,3 +347,11 @@ html {
     background-attachment: fixed;
   }
 }
+
+/* pan/scroll perf: while the canvas scroll container is in motion, draw
+   rasters nearest-neighbour so WebKit's software path skips the costly
+   bilinear resample of the 1280x1791 composite (snaps back 160 ms after
+   the last scroll event). */
+.coarse-scaling canvas {
+  image-rendering: pixelated;
+}

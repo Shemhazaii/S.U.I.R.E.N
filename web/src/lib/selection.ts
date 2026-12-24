@@ -29,6 +29,10 @@ export class SelectionManager {
   /** re-bind when the canvas element identity changes (page reload etc.) */
   attach(mask: HTMLCanvasElement) {
     this.mask = mask;
+    // force the CPU-backed context from the first touch: the selection
+    // mask is read back constantly (wand, bbox, edgeBand) and per-read
+    // GPU sync stalls show up as editor jank in WebViewGTK
+    if (mask.width) mask.getContext('2d', { willReadFrequently: true });
   }
 
   get canvas(): HTMLCanvasElement {
@@ -37,7 +41,7 @@ export class SelectionManager {
 
   private mctx(): CanvasRenderingContext2D | null {
     if (!this.mask || !this.mask.width) return null;
-    return this.mask.getContext('2d');
+    return this.mask.getContext('2d', { willReadFrequently: true });
   }
 
   isReady(): boolean {

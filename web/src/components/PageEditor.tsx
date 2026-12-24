@@ -586,6 +586,26 @@ export default function PageEditor({
     load();
   }, [load]);
 
+  // While the canvas is being scrolled/panned, resampling the huge raster
+  // with smoothing dominates paint time in the WebView. Swap the visible
+  // rasters to nearest-neighbour for the duration of the scroll (160 ms
+  // after the last scroll event it snaps back to smooth).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let t: ReturnType<typeof setTimeout>;
+    const onScroll = () => {
+      el.classList.add('coarse-scaling');
+      clearTimeout(t);
+      t = setTimeout(() => el.classList.remove('coarse-scaling'), 160);
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      clearTimeout(t);
+    };
+  }, []);
+
   // Ctrl/⌘+wheel zoom anchored at the CURSOR on BOTH axes (native listener:
   // React's onWheel is passive and cannot preventDefault browser zoom).
   // The anchor (image-space point under the cursor) is stored and re-applied
@@ -2427,12 +2447,10 @@ export default function PageEditor({
     }
     const band = getSel()?.edgeBand();
     if (!band) return;
-    let phase = 0;
-    const draw = () => {
-      ctx.clearRect(0, 0, ac.width, ac.height);
-      ctx.drawImage(band, 0, 0);
-      // bite diagonal transparent stripes out of the white band: the gaps
-      // march along the border = classic marching ants
+    // Pre-build the 8 phase tiles once: regenerating the tile + pattern
+    // every tick burned main-thread time in the webview.
+    const tiles: HTMLCanvasElement[] = [];
+    for (let ph = 0; ph < 8; ph++) {
       const tile = document.createElement('canvas');
       tile.width = 8;
       tile.height = 8;
@@ -2440,7 +2458,6 @@ export default function PageEditor({
       if (tctx) {
         tctx.strokeStyle = '#000';
         tctx.lineWidth = 4;
-        const ph = phase % 8;
         for (let i = -8; i <= 16; i += 8) {
           tctx.beginPath();
           tctx.moveTo(i + ph, -2);
@@ -2448,12 +2465,28 @@ export default function PageEditor({
           tctx.stroke();
         }
       }
-      const pat = ctx.createPattern(tile, 'repeat');
+      tiles.push(tile);
+    }
+    let phase = 0;
+    // bbox() scans the full mask — compute it once per selection change
+    // (the effect re-runs on selV), not on every tick.
+    const bb = getSel()?.bbox() ?? null;
+    const x0 = bb ? Math.max(0, bb.x - 2) : 0;
+    const y0 = bb ? Math.max(0, bb.y - 2) : 0;
+    const w = bb ? Math.min(ac.width, bb.x + bb.w + 3) - x0 : ac.width;
+    const h = bb ? Math.min(ac.height, bb.y + bb.h + 3) - y0 : ac.height;
+    const draw = () => {
+      if (w <= 0 || h <= 0) return;
+      ctx.clearRect(x0, y0, w, h);
+      ctx.drawImage(band, x0, y0, w, h, x0, y0, w, h);
+      const pat = ctx.createPattern(tiles[phase % 8], 'repeat');
       if (pat) {
+        ctx.save();
         ctx.globalCompositeOperation = 'destination-out';
         ctx.fillStyle = pat;
-        ctx.fillRect(0, 0, ac.width, ac.height);
-        ctx.globalCompositeOperation = 'source-over';
+        ctx.translate(x0, y0);
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
       }
       phase++;
     };
@@ -3042,7 +3075,7 @@ export default function PageEditor({
         }}>
         {error && <p className="text-sm text-red-500">{error}</p>}
         {toast && createPortal(
-          <div className="fixed bottom-5 right-5 z-[90] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none backdrop-blur">
+          <div className="fixed bottom-5 right-5 z-[90] w-[300px] rounded-xl border bg-popover/95 text-popover-foreground shadow-2xl px-4 py-3 pointer-events-none">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Aktivitas</span>
               {toast.pct !== undefined && <span className="text-[11px] font-medium text-foreground/80">{toast.pct}%</span>}
@@ -3071,7 +3104,7 @@ export default function PageEditor({
           </div>, document.body
         )}
         {routeOn && routeSel && createPortal(
-          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[95] w-[360px] rounded-xl border bg-popover/97 text-popover-foreground shadow-2xl px-4 py-3 backdrop-blur">
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[95] w-[360px] rounded-xl border bg-popover/97 text-popover-foreground shadow-2xl px-4 py-3">
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                 Keputusan routing — {routeSel.action}
@@ -3365,8 +3398,11 @@ export default function PageEditor({
             className="hidden"
           />
           {/* marching-ants boundary of the shared selection (animated by the
-              selV effect; visible no matter which tool is active) */}
-          {natural && (
+              selV effect; visible no matter which tool is active). Mounted
+              ONLY while a selection exists: a full-page transparent canvas
+              surface would otherwise sit above the composite and be
+              resampled on every pan/scroll in the WebView. */}
+          {natural && hasSel && (
             <canvas
               ref={antsCanvasRef}
               width={natural.w}
