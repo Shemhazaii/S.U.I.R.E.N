@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import PageEditor from '@/components/PageEditor';
 import { useI18n } from '@/lib/i18n';
-import { ArrowLeft, Download, Pencil } from 'lucide-react';
+import { ArrowLeft, Download } from 'lucide-react';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { saveBinaryFile } from '@/lib/native';
 import { listJobs } from '@/lib/jobs';

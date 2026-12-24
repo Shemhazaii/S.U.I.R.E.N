@@ -387,7 +387,6 @@ export default function PageEditor({
   }
   const [stageScope, setStageScope] = useState<'page' | 'all'>('page');
   const [stageBusy, setStageBusy] = useState(false);
-  const [stageProg, setStageProg] = useState('');
   // Tahap-panel model picks ('' = keep the job's stored pipeline config)
   const [stageTranslator, setStageTranslator] = useState('');
   const [stageInpaintModel, setStageInpaintModel] = useState('');
@@ -820,7 +819,6 @@ export default function PageEditor({
   // When zoomed past the viewport, pad the canvas so panning can go past the
   // image edge (content always reachable to the center) instead of hitting
   // the scroller edge at the image border.
-  const contentH = natural && dispW ? dispW * (natural.h / natural.w) : 0;
   const padX = dNow && viewSize.w && dNow + 24 > viewSize.w ? Math.round((dNow - viewSize.w) / 2 + 120) : 12;
   const padY = hNow && viewSize.h && hNow + 24 > viewSize.h ? Math.round((hNow - viewSize.h) / 2 + 120) : 12;
 
@@ -1918,7 +1916,6 @@ export default function PageEditor({
   // re-translate THIS page end-to-end by the engine (OCR + inpaint + translate
   // + render). Dispatch is queued; we poll the page file's mtime until the
   // engine rewrites it, then refresh base images + blocks.
-  const [retrying, setRetrying] = useState(false);
   // Corner toast with live stage feedback for long editor actions (page
   // retranslate, generative fill, engine render) — a silent busy spinner
   // used to be the only signal during multi-minute GPU runs.
@@ -2050,7 +2047,7 @@ export default function PageEditor({
   // re-translate edited source text, re-inpaint every text box. Scope can
   // be this page or every page (sequenced one page at a time).
   async function runStages() {
-    if (stageBusy || busy || retrying) return;
+    if (stageBusy || busy) return;
     // Panel selections win. With NOTHING checked the ▶ button runs the job's
     // own pipeline (all stages, submit-time settings) — no forced stage
     // picking first. Panel model/lang/proofread overrides then ride ONLY on
@@ -2085,8 +2082,6 @@ export default function PageEditor({
     try {
       for (const pass of passes) {
         for (let i = 0; i < targets.length; i++) {
-          const base = `${pass.map(stageLabel).join(' → ')} · ${i + 1}/${targets.length}`;
-          setStageProg(base);
           setToast({
             text: `${pass.map(stageLabel).join(' → ')}`,
             barL: `halaman ${i + 1}/${targets.length}`,
@@ -2102,9 +2097,6 @@ export default function PageEditor({
                 const st: string = j?.currentStage || '';
                 const el = Math.round((Date.now() - t0) / 1000);
                 if (st === 'model_download') {
-                  const mb = (n: unknown) => Math.round((Number(n) || 0) / 1048576);
-                  const frac = j.currentTotalSteps ? ` ${mb(j.currentStep)}/${mb(j.currentTotalSteps)} MB` : '';
-                  setStageProg(`${base} · unduh model${frac}${j.progressDetail ? ` (${String(j.progressDetail).slice(0, 42)})` : ''}`);
                   setToast({
                     text: 'Menyiapkan model…',
                     ...liveBar(
@@ -2113,7 +2105,6 @@ export default function PageEditor({
                     ),
                   });
                 } else if (st) {
-                  setStageProg(`${base} · ${st}`);
                   setToast({
                     text: `${pass.map(stageLabel).join(' → ')}`,
                     barL: `${stageLabel(st)} · halaman ${i + 1}/${targets.length}`,
@@ -2182,7 +2173,6 @@ export default function PageEditor({
     } finally {
       if (stagePoll) clearInterval(stagePoll);
       setStageBusy(false);
-      setStageProg('');
       await load(true);
       onSaved();
     }
@@ -2843,7 +2833,7 @@ export default function PageEditor({
                 variant="outline"
                 className="ml-1"
                 onClick={() => void runStages()}
-                disabled={stageBusy || busy || retrying}
+                disabled={stageBusy || busy}
                 title={
                   STAGES.some((s) => stageSel[s])
                     ? 'Jalankan tahap terpilih: ' + STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
@@ -2857,7 +2847,7 @@ export default function PageEditor({
                 variant="outline"
                 className="ml-1"
                 onClick={() => setStagePanel((v) => !v)}
-                disabled={busy || retrying || stageBusy}
+                disabled={busy || stageBusy}
                 title="pengaturan tahap (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
               >
                 <ListChecks className="size-3.5" />
@@ -3018,7 +3008,7 @@ export default function PageEditor({
                         </span>
                       )}
                       {fillPrompt.trim() && (
-                        <span className="text-muted-foreground">· prompt: "{fillPrompt.trim().slice(0, 40)}"</span>
+                        <span className="text-muted-foreground">· prompt: &quot;{fillPrompt.trim().slice(0, 40)}&quot;</span>
                       )}
                     </div>
                   )}
@@ -3027,7 +3017,7 @@ export default function PageEditor({
                       size="sm"
                       className="w-full justify-center gap-1.5"
                       onClick={() => void runStages()}
-                      disabled={stageBusy || busy || retrying}
+                      disabled={stageBusy || busy}
                     >
                       <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
                       Jalankan {STAGES.some((s) => stageSel[s])
@@ -4474,7 +4464,7 @@ export default function PageEditor({
               <p className="text-xs text-neutral-400 text-center mt-8">
                 Tidak ada layer di halaman ini.
                 <br />
-                pakai tool "kotak teks" (kotak putus-putus) di palet kiri untuk menambah kotak teks.
+                pakai tool &quot;kotak teks&quot; (kotak putus-putus) di palet kiri untuk menambah kotak teks.
               </p>
             )}
             <div className="flex flex-col gap-1">
