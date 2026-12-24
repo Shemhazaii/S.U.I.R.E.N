@@ -27,3 +27,8 @@ engine-rust/ort-libs/
 
 # GPU runtime pack build artifacts (libggml-cuda.so, stage/, tar.gz)
 desktop/gpu-pack/
+engine-rust/smoke_out*/
+engine-rust/test_in/
+engine-rust/debug/
+engine-rust/dbgout*/
+engine-rust/crates/runtimes/simple-runtime/in/
