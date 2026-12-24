@@ -475,6 +475,15 @@ export default function PageEditor({
   const [bubbleHi, setBubbleHi] = useState<number | null>(null);
   const [bubblesOn, setBubblesOn] = useState<Set<number>>(new Set());
   const [showBubbles, setShowBubbles] = useState(false);
+  // dashed selection outlines (bubble contour + safe text band) are opt-in:
+  // by default a highlighted layer gets a SOLID outline, which reads cleaner
+  // on top of artwork; the dashed look stays available via the Layers panel.
+  const [selDashed, setSelDashed] = useState(() => {
+    try { return localStorage.getItem('suiren.selDashed') === '1'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('suiren.selDashed', selDashed ? '1' : '0'); } catch { /* ignore */ }
+  }, [selDashed]);
   // pan UX: Space-held grab cursor + active-pan grabbing cursor
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [panning, setPanning] = useState(false);
@@ -682,11 +691,17 @@ export default function PageEditor({
   function selectBlock(i: number) {
     setSelected(i);
     const el = scrollRef.current;
-    if (el && scale > 0 && boxes[i]) {
+    const wrap = imgWrapRef.current;
+    if (el && wrap && scale > 0 && boxes[i]) {
       const b = boxes[i];
+      // center the block using LIVE geometry: the wrapper may be centered
+      // (margin) inside the scroller when the page is smaller than the
+      // viewport, so the naive b*scale formula lands above/below center
+      const er = el.getBoundingClientRect();
+      const wr = wrap.getBoundingClientRect();
       el.scrollTo({
-        left: (b.x + b.w / 2) * scale - el.clientWidth / 2,
-        top: (b.y + b.h / 2) * scale - el.clientHeight / 2,
+        left: el.scrollLeft + (wr.left - er.left) + (b.x + b.w / 2) * scale - el.clientWidth / 2,
+        top: el.scrollTop + (wr.top - er.top) + (b.y + b.h / 2) * scale - el.clientHeight / 2,
         behavior: 'smooth',
       });
     }
@@ -3597,6 +3612,7 @@ export default function PageEditor({
                   onChange={(next) => patch(i, next)}
                   onEditStart={() => pushUndo()}
                   onDelete={() => deleteBlock(i)}
+                  dashed={selDashed}
                 />
               )
             )}
@@ -3629,7 +3645,7 @@ export default function PageEditor({
                     fill={active ? 'rgba(244,63,94,0.06)' : 'none'}
                     stroke={active ? '#f43f5e' : '#38bdf8'}
                     strokeWidth={active ? Math.max(1.5, natural.w / 700) : Math.max(1, natural.w / 1100)}
-                    strokeDasharray={active ? '10 7' : undefined}
+                    strokeDasharray={active && selDashed ? '10 7' : undefined}
                   />
                 ))}
               </svg>
@@ -4541,9 +4557,21 @@ export default function PageEditor({
                   </span>
                   <button
                     type="button"
+                    onClick={() => setSelDashed((v) => !v)}
+                    title={selDashed
+                      ? 'outline seleksi pakai garis putus-putus — klik untuk kembali ke garis utuh'
+                      : 'outline seleksi pakai garis utuh — klik untuk mode putus-putus'}
+                    className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 ${
+                      selDashed ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
+                    }`}
+                  >
+                    putus-putus
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setShowBubbles((v) => !v)}
                     title="tampilkan semua outline balon di kanvas"
-                    className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 flex items-center gap-1 ${
+                    className={`text-[10px] rounded border px-1.5 py-0.5 flex items-center gap-1 ${
                       showBubbles ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
                     }`}
                   >
@@ -4631,6 +4659,7 @@ function BlockBox({
   onChange,
   onEditStart,
   onDelete,
+  dashed,
 }: {
   block: Block;
   box: Box;
@@ -4643,6 +4672,7 @@ function BlockBox({
   onChange: (b: Block) => void;
   onEditStart: () => void; // push ONE undo snapshot before a gesture/typing burst
   onDelete: () => void;
+  dashed: boolean; // dashed selection outlines (opt-in preference)
 }) {
   const left = box.x * scale;
   const top = box.y * scale;
@@ -4943,7 +4973,7 @@ function BlockBox({
         {/* safe text band (engine inset padding); click to select+edit inline */}
         <div
           className={
-            'absolute border border-dashed border-sky-400/70 ' +
+            (dashed ? 'absolute border border-dashed border-sky-400/70 ' : 'absolute border border-transparent ') +
             (selected ? '' : 'pointer-events-auto cursor-text')
           }
           style={{ left: insetPx, top: insetPx, right: insetPx, bottom: insetPx }}
