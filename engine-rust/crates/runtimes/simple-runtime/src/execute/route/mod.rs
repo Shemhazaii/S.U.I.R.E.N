@@ -7,6 +7,7 @@
 //! cascade first); P2/P3 grow this module (auto mode, RouteReport diagnostics,
 //! evaluation + escalation) without touching the model crates.
 
+pub mod deghost;
 pub mod evaluator;
 pub mod selector;
 pub mod strategies;
@@ -53,6 +54,8 @@ pub struct RouteReport {
     pub why: Vec<String>,
     /// P3: evaluator pass result (auto mode; None on manual paths).
     pub evaluation: Option<EvalSummary>,
+    /// P3.5: per-cell flat-fill de-ghost pass (auto mode; None on manual).
+    pub deghost: Option<deghost::DeghostStats>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +95,10 @@ pub struct RouteConfig {
     /// re-reconstruct what fails. Off for manual paths (identity contract);
     /// on for `for_auto()`.
     pub evaluate: bool,
+    /// P3.5: per-CELL flat-fill de-ghost after the model pass (auto only;
+    /// SUIREN_FLATFILL=0 disables). Repairs ghosts the component-averaged
+    /// evaluator dilutes away — see `deghost` module docs.
+    pub flatfill: bool,
     /// Evaluator thresholds.
     pub eval: evaluator::EvalConfig,
     /// Escalation budget: total failed area beyond this fraction of the page
@@ -114,6 +121,7 @@ impl Default for RouteConfig {
             lama_window_cap: 512,
             page_pass_cap: 1024,
             evaluate: false,
+            flatfill: false,
             eval: evaluator::EvalConfig::default(),
             escalation_max_page_factor: 0.08,
             texture_mode: 0,
@@ -145,6 +153,8 @@ impl RouteConfig {
         Self {
             max_model_windows: 150,
             evaluate: true,
+            // De-ghost flat-fill on by default in auto; kill switch for A/B.
+            flatfill: std::env::var("SUIREN_FLATFILL").as_deref() != Ok("0"),
             texture_mode,
             ..Default::default()
         }

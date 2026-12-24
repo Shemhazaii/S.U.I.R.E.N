@@ -125,6 +125,7 @@ impl Models {
                         windows: None,
                         why,
                         evaluation: None,
+                        deghost: None,
                     };
                     info!(
                         "Route: {}",
@@ -324,6 +325,26 @@ impl Models {
             None
         };
 
+        // P3.5 flat-fill de-ghost (auto only, LaMa family only): the
+        // component-averaged evaluator dilutes small ghosts inside big flat
+        // components ("checked:33 no residuals" while a visible wedge sat at
+        // x1229 y320 — measured 2026-12-24). Per-cell dominant-colour fill
+        // repairs them without widening the erase footprint. Diffusion models
+        // redraw whole windows from their own prior; not their problem to own.
+        let deghost = if route_cfg.flatfill && !diffusion {
+            let st =
+                spawn_blocking!(|| route::deghost::flat_fill_residue(&mut base, &model_mask))?;
+            if st.filled_px > 0 {
+                why.push(format!(
+                    "de-ghost: {} cell(s), {} px repainted to local flat colour",
+                    st.cells_filled, st.filled_px
+                ));
+            }
+            Some(st)
+        } else {
+            None
+        };
+
         // Hand VRAM back the moment inpaint is done. A resident sd.cpp
         // context (Qwen-Image ~6.5 GB / FLUX ~5 GB) starves every later
         // TRT/ORT session on an 8 GB card — observed as bfc_arena 276 MB
@@ -349,6 +370,7 @@ impl Models {
             windows: win_plan,
             why,
             evaluation,
+            deghost,
         };
         info!(
             "Route: {}",
