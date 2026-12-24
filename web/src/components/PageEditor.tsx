@@ -694,11 +694,15 @@ export default function PageEditor({
 
   // Canvas click → the Layers panel must REVEAL the matching row even when
   // it sits outside the panel's scroll viewport (highlight alone isn't
-  // enough); 'nearest' never yanks the outer window.
+  // enough); 'nearest' never yanks the outer window. Only the text-layer
+  // rows carry data-layer-row — the bubble section lives at the BOTTOM of
+  // the panel, and revealing those rows on every selection made the panel
+  // jump to its bottom instead of the selected row.
   useEffect(() => {
     const i = selected ?? bubbleHi;
     if (i == null) return;
-    document.querySelectorAll(`[data-layer-row="${i}"]`).forEach((row) => row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+    const row = document.querySelector(`[data-layer-row="${i}"]`);
+    if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [selected, bubbleHi]);
 
   function toggleHidden(i: number) {
@@ -4554,7 +4558,7 @@ export default function PageEditor({
                     return (
                       <div
                         key={`b${i}`}
-                        data-layer-row={i}
+                        data-bubble-row={i}
                         onClick={() => setBubbleHi(bubbleHi === i ? null : i)}
                         className={`flex items-center gap-1 text-[11px] rounded border px-1.5 py-1 cursor-pointer ${
                           bubbleHi === i
