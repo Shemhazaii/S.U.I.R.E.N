@@ -19,6 +19,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/lib/i18n';
+import { ExperimentalBadge } from '@/components/ui/experimental';
+import { ExperimentalCard } from '@/components/ExperimentalCard';
 import { apiUrl, isDesktop } from '@/lib/api';
 import type { ModelInfo } from '@/lib/models';
 import { useSystemStats } from '@/lib/models';
@@ -326,6 +328,26 @@ export function SettingsDialog({
               </label>
             </div>
           </div>
+
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
+            <div className="text-sm mb-0.5 flex items-center gap-1.5">
+              <Palette className="size-4 text-muted-foreground" /> {t('settings.colorizeCard')}
+              <ExperimentalBadge />
+            </div>
+            <p className="text-xs text-muted-foreground mb-2">{t('settings.colorizeCardHint')}</p>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={pipe.colorize}
+                onChange={(e) => patchPipe({ colorize: e.target.checked })}
+              />
+              {t('settings.colorize')}
+            </label>
+            <p className="mt-1.5 text-[11px] text-muted-foreground">{t('settings.colorizeHint')}</p>
+            <p className="text-[11px] text-muted-foreground">{t('settings.costWhole')}</p>
+          </div>
+
+          <ExperimentalCard />
 
           <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
             <div className="text-sm mb-0.5 flex items-center gap-1.5">

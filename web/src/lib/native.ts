@@ -1,6 +1,17 @@
 // Desktop-only helpers. All Tauri imports are dynamic so the browser build
 // never touches them at runtime (the chunks are simply never requested).
 
+/**
+ * True inside a Tauri webview, false in a plain browser. Both globals are
+ * checked: `__TAURI_INTERNALS__` is always injected, `__TAURI__` only when
+ * globalTauri is enabled. Feature detection beats a build-time flag here
+ * because the same static export also gets served to a browser tab.
+ */
+function inTauri(): boolean {
+  if (typeof window === 'undefined') return false;
+  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+}
+
 /** Native OS file dialog (GTK on Linux) instead of the WebKit file input. */
 export async function pickNativeFile(): Promise<File | null> {
   const { open } = await import('@tauri-apps/plugin-dialog');
@@ -36,6 +47,37 @@ export async function saveBinaryFile(url: string, suggestedName: string): Promis
   return true;
 }
 
+
+/**
+ * Modal yes/no that actually blocks the action.
+ *
+ * `window.confirm()` is NOT a blocking modal inside the Tauri webview: on
+ * WebKitGTK the GTK dialog is presented asynchronously, so the code after the
+ * guard kept running and the project was already deleted when the popup
+ * finally appeared (user report 2026-12-29). Desktop builds therefore go
+ * through the dialog plugin's async confirm and every call site awaits it.
+ *
+ * A pending confirm with the same message is shared, so a double click opens
+ * one dialog instead of two (and cannot queue a second destructive action).
+ */
+const pendingConfirms = new Map<string, Promise<boolean>>();
+export async function confirmAction(message: string): Promise<boolean> {
+  const queued = pendingConfirms.get(message);
+  if (queued) return queued;
+  const p = (async () => {
+    if (inTauri()) {
+      const { confirm } = await import('@tauri-apps/plugin-dialog');
+      return confirm(message, { kind: 'warning' });
+    }
+    return window.confirm(message);
+  })();
+  pendingConfirms.set(message, p);
+  try {
+    return await p;
+  } finally {
+    pendingConfirms.delete(message);
+  }
+}
 
 /** Engine ONNX inference device: true = CUDA GPU for detect/OCR/inpaint. */
 export async function getEngineGpu(): Promise<boolean> {

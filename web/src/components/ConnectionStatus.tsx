@@ -41,7 +41,7 @@ export function ConnectionStatus() {
   ];
 
   return (
-    <div className="flex items-center gap-2" aria-label="Koneksi backend" role="status">
+    <div className="flex items-center gap-2" role="status" aria-live="polite" aria-label={t('conn.aria')}>
       {items.map((it) => (
         <span
           key={it.label}

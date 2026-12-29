@@ -17,7 +17,7 @@ use image::imageops::FilterType;
 use interface_image::{Mask, RawImage};
 use interface_inpainter::{Inpainter, InpainterOptions};
 use interface_model::{Model, ModelSource};
-use koharu_diffusion::{ContextParams, ImageParams, SampleMethod};
+use suiren_diffusion::{ContextParams, ImageParams, SampleMethod};
 use tokio::sync::Mutex;
 use util::spawn_blocking;
 
@@ -83,7 +83,7 @@ pub struct QwenEditInpainter {
     loaded: Arc<Mutex<bool>>,
     /// Cleared by release_weights to hand VRAM back (sd_ctx_free runs when
     /// the last clone drops); the next inpaint call reloads it (~seconds).
-    ctx: Arc<Mutex<Option<koharu_diffusion::Context>>>,
+    ctx: Arc<Mutex<Option<suiren_diffusion::Context>>>,
     /// Which transformer the context actually loaded.
     uncensored: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -552,7 +552,7 @@ impl Inpainter for QwenEditInpainter {
                 self.uncensored
                     .store(want_uncensored, std::sync::atomic::Ordering::Relaxed);
 
-                koharu_diffusion_sys::load(&[&lib])
+                suiren_diffusion_sys::load(&[&lib])
                     .map_err(|e| anyhow!("cannot load stable-diffusion library {lib:?}: {e}"))?;
 
                 let open = |dev: Option<String>,
@@ -560,7 +560,7 @@ impl Inpainter for QwenEditInpainter {
                             llm: std::path::PathBuf,
                             vision: std::path::PathBuf,
                             vae: std::path::PathBuf|
-                 -> anyhow::Result<koharu_diffusion::Context> {
+                 -> anyhow::Result<suiren_diffusion::Context> {
                     let mut opts = ContextParams::new(model)
                         .llm(llm)
                         .llm_vision(vision)
@@ -572,7 +572,7 @@ impl Inpainter for QwenEditInpainter {
                     if let Some(d) = dev {
                         opts = opts.device(d);
                     }
-                    koharu_diffusion::Context::load(&opts)
+                    suiren_diffusion::Context::load(&opts)
                         .map_err(|e| anyhow!("sd.cpp context open failed: {e}"))
                 };
                 let dev = device();
@@ -669,12 +669,12 @@ impl Inpainter for QwenEditInpainter {
             );
             let ctx = ctx.clone();
             let edited = tokio::task::spawn_blocking(move || -> anyhow::Result<image::RgbImage> {
-                // NOTE: no Turn here — koharu-diffusion's Context::generate
+                // NOTE: no Turn here — suiren-diffusion's Context::generate
                 // takes the process-wide ggml turn itself, and that mutex is
                 // NOT reentrant: taking it here deadlocked every generation.
                 let out = ctx
                     .generate(&params)
-                    .map_err(|e| anyhow!("sd.cpp generation failed: {e}"))?;
+                    .map_err(|e| anyhow!("sd.cpp generation failed: {e:#}"))?;
                 let edited = out
                     .into_iter()
                     .next()

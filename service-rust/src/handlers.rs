@@ -33,7 +33,7 @@ pub(crate) fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     json_response(status, json!({ "error": msg.into() }))
 }
 
-fn serve_file(path: &Path, cache: Option<&str>) -> Response {
+pub(crate) fn serve_file(path: &Path, cache: Option<&str>) -> Response {
     if !path.is_file() {
         return error(StatusCode::NOT_FOUND, "Not Found");
     }
@@ -46,7 +46,7 @@ fn serve_file(path: &Path, cache: Option<&str>) -> Response {
 
 // ---------------------------------------------------------------- helpers
 
-fn is_safe_name(name: &str) -> bool {
+pub(crate) fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -208,6 +208,9 @@ pub struct BatchForm {
     /// Decensor edit model: "flux2_klein", "flux3_klein" or "qwen_edit";
     /// empty/unknown = engine default backend.
     pub decensorBackend: Option<String>,
+    /// Page colorization: "1"/"on" paints black-and-white pages in color
+    /// after the inpainter; empty/off = off.
+    pub colorize: Option<String>,
     /// Pipeline subset for "edit only" runs: comma list of "translate" and
     /// "finish" (finish = inpaint + render). Detection/OCR always run.
     /// Empty or both = full pipeline.
@@ -257,6 +260,9 @@ pub struct SingleForm {
     /// Decensor edit model: "flux2_klein", "flux3_klein" or "qwen_edit";
     /// empty/unknown = engine default backend.
     pub decensorBackend: Option<String>,
+    /// Page colorization: "1"/"on" paints black-and-white pages in color
+    /// after the inpainter; empty/off = off.
+    pub colorize: Option<String>,
 }
 
 /// Parse the review-gate form field into a detector-confidence bar; None or
@@ -447,6 +453,7 @@ pub async fn submit_single(
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
         decensor: onomatopoeia_choice(form.decensor),
+        colorize: onomatopoeia_choice(form.colorize),
         decensor_backend: decensor_backend_choice(form.decensorBackend),
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
@@ -650,6 +657,7 @@ pub async fn create_project(
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
         decensor: onomatopoeia_choice(form.decensor),
+        colorize: onomatopoeia_choice(form.colorize),
         decensor_backend: decensor_backend_choice(form.decensorBackend),
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
@@ -814,6 +822,7 @@ pub async fn submit_batch(
         onomatopoeia_threshold: onomatopoeia_threshold_choice(form.onomatopoeiaThreshold),
         sfx_style: onomatopoeia_choice(form.sfxStyle),
         decensor: onomatopoeia_choice(form.decensor),
+        colorize: onomatopoeia_choice(form.colorize),
         decensor_backend: decensor_backend_choice(form.decensorBackend),
         decensor_uncensored: onomatopoeia_choice(form.decensorUncensored),
         decensor_prompt: form.decensorPrompt.filter(|s| !s.trim().is_empty()),
@@ -1558,6 +1567,61 @@ pub async fn inpaint_page(
     }
 }
 
+/// Editor "Colorize page": paints the current lettering-free background in
+/// place with the Manga Light colorizer. Body is optional:
+/// {size?: int, keep_ink?: bool}. Pages that already carry color come back
+/// as status "already_color" without touching the file.
+pub async fn colorize_page(
+    suiren: Inject<Suiren>,
+    storage: Inject<Storage>,
+    Params((job_id, page)): Params<(String, String)>,
+    body: Bytes,
+) -> laravel::Result<Response> {
+    if !is_safe_name(&job_id) || !is_safe_name(&page) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid job id or page"));
+    }
+    let form: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let out_root = storage.results(&job_id);
+    if !out_root.is_dir() {
+        return Ok(error(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let rx = suiren.begin_render(&job_id, &page);
+    let mut cmd = json!({ "type": "colorize_page", "job_id": job_id, "page": page });
+    if let Some(s) = form.get("size").and_then(|x| x.as_u64()) {
+        cmd["size"] = json!(s);
+    }
+    if let Some(k) = form.get("keep_ink").and_then(|x| x.as_bool()) {
+        cmd["keep_ink"] = json!(k);
+    }
+    if let Err(e) = suiren.send(cmd) {
+        suiren.abandon_render(&job_id, &page);
+        warn!("colorize dispatch failed: {e}");
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            format!("Failed to dispatch colorize: {e}"),
+        ));
+    }
+    // Manga Light is a single one-pass ONNX run (~1 s/page warm); the long
+    // budget only covers lazy weight fetch (~300 MB) on first use.
+    match timeout(Duration::from_secs(600), rx).await {
+        Ok(Ok(result)) => {
+            if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+                return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            Ok(ok_json(json!({
+                "jobId": job_id,
+                "page": page,
+                "status": result.get("status").cloned().unwrap_or(json!("colored")),
+            })))
+        }
+        Ok(Err(_)) => Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "interrupted")),
+        Err(_) => {
+            suiren.abandon_render(&job_id, &page);
+            Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "Engine colorize timed out"))
+        }
+    }
+}
+
 /// Run a subset of pipeline stages on an already-processed page, in place:
 /// detect / ocr / translate / inpaint (editor stage panel). The engine
 /// reads the page's own artifacts (blocks JSON, background PNG) so this
@@ -1753,6 +1817,7 @@ fn apply_retry_overrides(cmd: &mut Value, form: &Value) {
     for (fk, ck) in [
         ("proofread", "proofread"),
         ("decensor", "decensor"),
+        ("colorize", "colorize"),
         ("decensorUncensored", "decensor_uncensored"),
         ("decensorSeg", "decensor_seg"),
         ("decensorMosaic", "decensor_mosaic"),
@@ -1991,6 +2056,9 @@ fn apply_job_options(cmd: &mut Value, job: &JobView) {
     }
     if let Some(d) = job.decensor {
         cmd["decensor"] = json!(d);
+    }
+    if let Some(c) = job.colorize {
+        cmd["colorize"] = json!(c);
     }
     if let Some(b) = &job.decensor_backend {
         cmd["decensor_backend"] = json!(b);

@@ -1,4 +1,5 @@
 import { retryOverrideBody } from './pipeline';
+import type { TKey } from './i18n';
 
 export type BatchStatus = {
   jobId: string;
@@ -246,6 +247,26 @@ export const TRANSLATORS = [
   { code: 'offline', label: 'Offline (model lama)' },
   { code: 'byok', label: 'Cloud (BYOK)' },
 ];
+
+// The service reports the live stage as a raw id ("detect", "model_download",
+// ...). Both the dashboard queue and the project header used to print that id
+// verbatim, which reads like a stack trace to anyone not in the codebase.
+export const STAGE_KEYS: Record<string, TKey> = {
+  preprocess: 'jobs.runningPreprocess',
+  detect: 'jobs.runningDetect',
+  ocr: 'jobs.runningOcr',
+  proofread: 'jobs.runningProofread',
+  inpaint: 'jobs.runningInpaint',
+  translate: 'jobs.runningTranslate',
+  render: 'jobs.runningRender',
+  letter: 'jobs.runningRender',
+  lettering: 'jobs.runningRender',
+};
+
+export function stageLabelKey(stage?: string | null): TKey | undefined {
+  if (!stage || stage === 'model_download') return undefined;
+  return STAGE_KEYS[stage];
+}
 
 export function isDone(s: string) {
   return s === 'COMPLETED' || s === 'FAILED';

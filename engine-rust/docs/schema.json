@@ -4,6 +4,15 @@
   "description": "Settings for the simple runtime",
   "type": "object",
   "properties": {
+    "colorization": {
+      "description": "Paint black-and-white pages in color (off by default)",
+      "$ref": "#/$defs/ColorizationSettings",
+      "default": {
+        "colorizer": null,
+        "keep_ink": null,
+        "size": null
+      }
+    },
     "decensor": {
       "description": "Pre-pipeline censor-bar removal",
       "$ref": "#/$defs/DecensorSettings",
@@ -27,7 +36,7 @@
       "description": "Settings for the detector module",
       "$ref": "#/$defs/DetectorSettings",
       "default": {
-        "detector": "DBNet",
+        "detector": "RfDetr",
         "options": {
           "box_threshold": 0.7,
           "detect_size": 2048,
@@ -57,7 +66,7 @@
           255,
           255
         ],
-        "inpainter": "LamaAot",
+        "inpainter": "LamaLarge",
         "inpainting_size": 2048,
         "mask": "RefinedMask",
         "prompt": null,
@@ -83,7 +92,7 @@
       "default": {
         "filter_text": [],
         "min_text_length": 1,
-        "ocr": "Ocr48px",
+        "ocr": "Hayai",
         "prob": 0.2,
         "use_mocr_merge": false
       }
@@ -122,6 +131,47 @@
     }
   },
   "$defs": {
+    "ColorizationSettings": {
+      "type": "object",
+      "properties": {
+        "colorizer": {
+          "description": "Paint black-and-white pages in color. None = off; the colorizer runs\nafter the inpainter, on the cleaned lettering-free page, before the\ntranslated text is drawn.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Colorizer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "keep_ink": {
+          "description": "Keep the page's solid ink over the color.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "size": {
+          "description": "Working size in pixels, as the side of a square of the same area as\nthe page. The model learned at 512; colors drift as it grows.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        }
+      }
+    },
+    "Colorizer": {
+      "type": "string",
+      "enum": [
+        "MangaLight"
+      ]
+    },
     "DecensorSettings": {
       "description": "Pre-pipeline censor-bar removal (decensor): heuristic detection of stacked\nsolid black bars, then a diffusion edit-model pass that redraws what they\ncover. Runs before detection so OCR/inpaint never see bar pixels.",
       "type": "object",
@@ -257,9 +307,9 @@
         {
           "type": "string",
           "enum": [
-            "DBNet",
             "Paddle",
-            "Ctd"
+            "Ctd",
+            "DBNet"
           ]
         },
         {
@@ -275,7 +325,7 @@
         "detector": {
           "description": "Text detector used for creating a text mask from an image, DO NOT use craft for manga, it\\'s not designed for it",
           "$ref": "#/$defs/Detector",
-          "default": "DBNet"
+          "default": "RfDetr"
         },
         "options": {
           "description": "Detector specific options",
@@ -323,9 +373,18 @@
           "type": "string",
           "enum": [
             "LamaAot",
-            "LamaLarge",
             "LamaMpe"
           ]
+        },
+        {
+          "description": "Adaptive routing (docs/adaptive-inpaint-routing.md): the router\nresolves the model + cascade per call and records why it chose them\n(`6_route.json` on the pipeline path). P2 policy = LaMa Large with the\nfull model-free cascade; per-region classification and evaluation-\ndriven escalation land in P3+. Manual picks below always win.",
+          "type": "string",
+          "const": "Auto"
+        },
+        {
+          "description": "LaMa Large — quality pick, user default since 2026-12.",
+          "type": "string",
+          "const": "LamaLarge"
         },
         {
           "description": "Diffusion edit model via external ComfyUI sidecar (Qwen-Image-2.1)",
@@ -372,7 +431,7 @@
         "inpainter": {
           "description": "Inpainting model to use",
           "$ref": "#/$defs/Inpainter",
-          "default": "LamaAot"
+          "default": "LamaLarge"
         },
         "inpainting_size": {
           "description": "Size of image used for inpainting (too large will result in OOM)",
@@ -2601,16 +2660,24 @@
       ]
     },
     "OCR": {
-      "type": "string",
-      "enum": [
-        "MangaOcr",
-        "Native",
-        "Tesseract",
-        "Master",
-        "Ctc48px",
-        "Baberu",
-        "Hayai",
-        "Ocr48px"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "MangaOcr",
+            "Native",
+            "Tesseract",
+            "Master",
+            "Ctc48px",
+            "Baberu",
+            "Ocr48px"
+          ]
+        },
+        {
+          "description": "HayaiOCR — best lettering reader on this stack (2026-12 user default).",
+          "type": "string",
+          "const": "Hayai"
+        }
       ]
     },
     "OCRSettings": {
@@ -2634,7 +2701,7 @@
         "ocr": {
           "description": "Optical character recognition (OCR) model to use",
           "$ref": "#/$defs/OCR",
-          "default": "Ocr48px"
+          "default": "Hayai"
         },
         "prob": {
           "description": "Minimum probability of a text region to be considered valid. If None, uses the model default",

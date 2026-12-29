@@ -1,5 +1,5 @@
 use image::imageops::FilterType;
-use koharu_diffusion::{ContextParams, ImageParams, SampleMethod};
+use suiren_diffusion::{ContextParams, ImageParams, SampleMethod};
 
 const SIGMAS: [f32; 8] = [1.0, 0.84623112, 0.75270081, 0.67449503, 0.58189548, 0.44359053, 0.24747601, 0.0];
 
@@ -12,6 +12,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inpainter/qwen_edit");
+    let klein = args.iter().any(|a| a == "--klein");
+    let kdir = std::path::Path::new("/home/shemhazai/.local/share/id.shemhazai.suiren-translate/models/inpainter/flux2_klein");
 
     // Load the translator GGUF in-process, exactly like the engine does when
     // translator=local_llama, so both ggml runtimes are live on the GPU.
@@ -29,13 +31,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("llama translated: {:?}", out.text);
     }
 
-    let lib = dir.join("libstable-diffusion.so");
-    koharu_diffusion_sys::load(&[&lib]).expect("dlopen");
+    let lib = if klein { kdir.join("libstable-diffusion.so") } else { dir.join("libstable-diffusion.so") };
+    suiren_diffusion_sys::load(&[&lib]).expect("dlopen");
 
     // SD1.5 (or any plain checkpoint) mode: --ckpt replaces the Qwen stack.
     let plain = get("--ckpt");
     let p = match plain.as_deref() {
         Some(ckpt) => ContextParams::new(ckpt).device("CUDA0").plain_checkpoint(),
+        None if klein => ContextParams::new(get("--model")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| kdir.join("flux-2-klein-9b-Q4_K_M.gguf")))
+            .llm(kdir.join("Qwen3-8B-Q4_K_M.gguf"))
+            .vae(kdir.join("flux2-vae.safetensors"))
+            .device("CUDA0")
+            .int8(true),
         None => {
             let transformer = get("--model")
                 .map(std::path::PathBuf::from)
@@ -48,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .int8(true)
         }
     };
-    let ctx = koharu_diffusion::Context::load(&p)?;
+    let ctx = suiren_diffusion::Context::load(&p)?;
 
     let (w, h, src) = match get("--src") {
         Some(path) => {
@@ -76,17 +85,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mask = get("--mask").map(|p| image::open(p).map(|i| i.to_rgb8())).transpose()?;
     let mut params = ImageParams::new(prompt)
         .size(w, h)
-        .cfg(get("--cfg").and_then(|s| s.parse().ok()).unwrap_or(if plain.is_some() { 7.0 } else { 1.0 }))
+        .cfg(get("--cfg").and_then(|s| s.parse().ok()).unwrap_or(if plain.is_some() { 7.0 } else if klein { 4.0 } else { 1.0 }))
         .sample_method(SampleMethod::Euler)
-        .steps(get("--steps").and_then(|s| s.parse().ok()).unwrap_or(if plain.is_some() { 20 } else { 8 }))
+        .steps(get("--steps").and_then(|s| s.parse().ok()).unwrap_or(if plain.is_some() { 20 } else if klein { 28 } else { 8 }))
         .vae_tile(512)
         .seed(get("--seed").and_then(|s| s.parse().ok()).unwrap_or(42))
         .count(1);
-    if plain.is_none() {
+    if plain.is_none() && !klein {
         params = params.sigmas(&SIGMAS);
     }
     if init.is_none() {
-        params = params.references(vec![src]);
+        let mut refs_ = vec![src];
+        for i in 0..args.len() {
+            if args[i] == "--ref" {
+                if let Some(p) = args.get(i + 1) {
+                    refs_.push(image::open(p)?.to_rgb8());
+                }
+            }
+        }
+        params = params.references(refs_);
+    }
+    if let Some(lp) = get("--lora") {
+        let mult = get("--lora-scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        params = params.lora(suiren_diffusion::Lora {
+            path: std::path::PathBuf::from(lp),
+            multiplier: mult,
+            is_high_noise: false,
+        });
     }
     if let Some(init) = init {
         params = params.init_image(init);

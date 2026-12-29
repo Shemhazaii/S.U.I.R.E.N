@@ -40,7 +40,7 @@ use image::imageops::FilterType;
 use interface_image::{Mask, RawImage};
 use interface_inpainter::{Inpainter, InpainterOptions};
 use interface_model::{Model, ModelSource};
-use koharu_diffusion::{ContextParams, ImageParams, Lora, SampleMethod, VaeFormat};
+use suiren_diffusion::{ContextParams, ImageParams, Lora, SampleMethod, VaeFormat};
 use tokio::sync::Mutex;
 use util::spawn_blocking;
 
@@ -110,7 +110,7 @@ pub struct Flux2KleinInpainter {
     /// the last clone drops); the next inpaint call reloads it (~seconds).
     /// One sd.cpp context at a time, same as qwen_edit — the two modules
     /// must never hold contexts side by side.
-    ctx: Arc<Mutex<Option<koharu_diffusion::Context>>>,
+    ctx: Arc<Mutex<Option<suiren_diffusion::Context>>>,
     /// ModelDb path of the bar LoRA, set alongside the context. ImageParams
     /// takes it per window, like sd-server's per-request `lora`.
     lora: Arc<Mutex<Option<PathBuf>>>,
@@ -663,14 +663,14 @@ impl Inpainter for Flux2KleinInpainter {
                         })??
                     };
 
-                    koharu_diffusion_sys::load(&[&lib])
+                    suiren_diffusion_sys::load(&[&lib])
                         .map_err(|e| anyhow!("cannot load stable-diffusion library {lib:?}: {e}"))?;
 
                     let open = |dev: Option<String>,
                                 model: PathBuf,
                                 llm: PathBuf,
                                 vae: PathBuf|
-                     -> anyhow::Result<koharu_diffusion::Context> {
+                     -> anyhow::Result<suiren_diffusion::Context> {
                         let mut opts = ContextParams::new(model)
                             .llm(llm)
                             // The public flux2-vae with its Flux2 latent
@@ -688,7 +688,7 @@ impl Inpainter for Flux2KleinInpainter {
                         if let Some(d) = dev {
                             opts = opts.device(d);
                         }
-                        koharu_diffusion::Context::load(&opts)
+                        suiren_diffusion::Context::load(&opts)
                             .map_err(|e| anyhow!("sd.cpp context open failed: {e}"))
                     };
                     let dev = device();
@@ -834,12 +834,12 @@ impl Inpainter for Flux2KleinInpainter {
             );
             let ctx = ctx.clone();
             let edited = tokio::task::spawn_blocking(move || -> anyhow::Result<image::RgbImage> {
-                // NOTE: no Turn here — koharu-diffusion's Context::generate
+                // NOTE: no Turn here — suiren-diffusion's Context::generate
                 // takes the process-wide ggml turn itself, and that mutex is
                 // NOT reentrant: taking it here deadlocked every generation.
                 let out = ctx
                     .generate(&params)
-                    .map_err(|e| anyhow!("sd.cpp generation failed: {e}"))?;
+                    .map_err(|e| anyhow!("sd.cpp generation failed: {e:#}"))?;
                 let edited = out
                     .into_iter()
                     .next()

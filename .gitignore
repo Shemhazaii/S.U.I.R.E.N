@@ -32,3 +32,4 @@ engine-rust/test_in/
 engine-rust/debug/
 engine-rust/dbgout*/
 engine-rust/crates/runtimes/simple-runtime/in/
+.openidea/

@@ -9,7 +9,8 @@ import { useI18n } from '@/lib/i18n';
 import { ArrowLeft, Download } from 'lucide-react';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { saveBinaryFile } from '@/lib/native';
-import { listJobs } from '@/lib/jobs';
+import { listJobs, stageLabelKey } from '@/lib/jobs';
+import { ConnectionStatus } from '@/components/ConnectionStatus';
 
 type PageEntry = { name: string; size: number; modifiedAt: number };
 
@@ -307,10 +308,20 @@ export default function JobDetailClient() {
                 {' · '}{fmtBytes(status.currentStep)}/{fmtBytes(status.currentTotalSteps)}
               </span>
             ) : running && status.currentStage ? (
-              <span className="truncate">{status.currentStage}</span>
+              <span className="truncate">
+                {(() => {
+                  const k = stageLabelKey(status.currentStage);
+                  return k ? t(k) : status.currentStage;
+                })()}
+              </span>
             ) : null}
             {status.currentImagePath && running ? <span className="truncate">{status.currentImagePath}</span> : null}
-            {status.errorMessage && <span className="text-red-500 truncate">{status.errorMessage}</span>}
+            {status.errorMessage && (
+              <span role="alert" className="text-destructive truncate" title={status.errorMessage}>
+                {t('jobs.failedLabel')}
+                {status.errorMessage}
+              </span>
+            )}
           </div>
           {toast && <p className="text-xs text-amber-500">{toast}</p>}
         </div>
@@ -319,13 +330,18 @@ export default function JobDetailClient() {
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
         <div className="h-full grid place-items-center">
           <p className="text-sm text-muted-foreground">
-            {running ? t('detail.loading') : status?.status === 'FAILED' ? 'proyek gagal — tidak ada hasil untuk diedit' : 'menyiapkan editor…'}
+            {running
+              ? t('detail.loading')
+              : status?.status === 'FAILED'
+                ? t('detail.failedNoResult')
+                : t('detail.preparing')}
           </p>
         </div>
       </div>
 
       {/* bottom status bar */}
       <footer className="h-7 shrink-0 border-t bg-card/50 px-3 flex items-center gap-4 text-xs text-muted-foreground">
+        <ConnectionStatus />
         <span className="tabular-nums">{pages.length} {t('detail.pages')}</span>
         {status && <span>· {status.status === 'DRAFT' ? 'Project' : status.status}</span>}
         <span className="ml-auto tabular-nums">{id.slice(0, 8)}</span>

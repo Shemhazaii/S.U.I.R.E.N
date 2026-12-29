@@ -1674,10 +1674,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b05b61dc5112cbb17e4b6cd61790d9845d13888356391624cbe7e41efeac1e75"
 
 [[package]]
-name = "colorizer"
-version = "0.12.2"
-
-[[package]]
 name = "combine"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2931,10 +2927,28 @@ dependencies = [
  "interface-image",
  "interface-inpainter",
  "interface-model 0.12.2",
- "koharu-diffusion",
- "koharu-diffusion-sys",
  "libloading 0.9.1",
  "log",
+ "suiren-diffusion",
+ "suiren-diffusion-sys",
+ "tokio",
+ "util",
+]
+
+[[package]]
+name = "flux2_klein_colorizer"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "image",
+ "interface-colorizer",
+ "interface-image",
+ "interface-model 0.12.2",
+ "libloading 0.9.1",
+ "log",
+ "suiren-diffusion",
+ "suiren-diffusion-sys",
  "tokio",
  "util",
 ]
@@ -2949,10 +2963,10 @@ dependencies = [
  "interface-image",
  "interface-inpainter",
  "interface-model 0.12.2",
- "koharu-diffusion",
- "koharu-diffusion-sys",
  "libloading 0.9.1",
  "log",
+ "suiren-diffusion",
+ "suiren-diffusion-sys",
  "tokio",
  "util",
 ]
@@ -4065,6 +4079,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "interface-colorizer"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "interface-image",
+ "interface-model 0.12.2",
+]
+
+[[package]]
 name = "interface-detector"
 version = "0.12.2"
 dependencies = [
@@ -4383,46 +4407,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
-name = "koharu-bindgen"
-version = "0.1.0"
-dependencies = [
- "bindgen 0.73.2",
- "fs-err",
- "prettyplease 0.3.0",
- "proc-macro2 1.0.107",
- "quote 1.0.47",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "koharu-diffusion"
-version = "0.1.0"
-dependencies = [
- "image",
- "koharu-diffusion-sys",
- "thiserror 2.0.17",
- "tracing",
-]
-
-[[package]]
-name = "koharu-diffusion-sys"
-version = "0.1.0"
-dependencies = [
- "koharu-bindgen",
- "libloading 0.9.1",
-]
-
-[[package]]
-name = "kumiko"
-version = "0.12.2"
-dependencies = [
- "image",
- "itertools 0.14.0",
- "opencv",
- "ordered-float",
-]
-
-[[package]]
 name = "lama_aot"
 version = "0.12.2"
 dependencies = [
@@ -4713,6 +4697,25 @@ name = "mac"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
+
+[[package]]
+name = "manga-light"
+version = "0.12.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base-util 0.12.2",
+ "image",
+ "interface-colorizer",
+ "interface-image",
+ "interface-model 0.12.2",
+ "maplit",
+ "ndarray",
+ "ort",
+ "ort-parallel",
+ "tokio",
+ "util",
+]
 
 [[package]]
 name = "manga-ocr"
@@ -6302,10 +6305,10 @@ dependencies = [
  "interface-image",
  "interface-inpainter",
  "interface-model 0.12.2",
- "koharu-diffusion",
- "koharu-diffusion-sys",
  "libloading 0.9.1",
  "log",
+ "suiren-diffusion",
+ "suiren-diffusion-sys",
  "tokio",
  "util",
 ]
@@ -7022,9 +7025,9 @@ version = "0.1.0"
 dependencies = [
  "image",
  "interface-translator",
- "koharu-diffusion",
- "koharu-diffusion-sys",
  "local-llama",
+ "suiren-diffusion",
+ "suiren-diffusion-sys",
  "tokio",
 ]
 
@@ -7298,6 +7301,7 @@ dependencies = [
  "anime4k",
  "anyhow",
  "async-scoped",
+ "async-trait",
  "baberu-ocr",
  "base-util 0.12.2",
  "base64 0.22.1",
@@ -7313,6 +7317,7 @@ dependencies = [
  "esrgan",
  "export",
  "flux2_klein",
+ "flux2_klein_colorizer",
  "flux3_klein",
  "font-style",
  "futures-util",
@@ -7320,6 +7325,7 @@ dependencies = [
  "html",
  "image",
  "imageproc",
+ "interface-colorizer",
  "interface-detector",
  "interface-image",
  "interface-inpainter",
@@ -7332,6 +7338,7 @@ dependencies = [
  "lama_mpe",
  "local-llama",
  "log",
+ "manga-light",
  "manga-ocr",
  "mask-refinement",
  "master-ocr",
@@ -7340,6 +7347,7 @@ dependencies = [
  "ocr-48px",
  "opencv",
  "ort",
+ "ort-parallel",
  "paddle",
  "parking_lot",
  "png 0.12.2",
@@ -7646,6 +7654,46 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "suiren-bindgen"
+version = "0.1.0"
+dependencies = [
+ "bindgen 0.73.2",
+ "fs-err",
+ "prettyplease 0.3.0",
+ "proc-macro2 1.0.107",
+ "quote 1.0.47",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "suiren-diffusion"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "suiren-diffusion-sys",
+ "thiserror 2.0.17",
+ "tracing",
+]
+
+[[package]]
+name = "suiren-diffusion-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.9.1",
+ "suiren-bindgen",
+]
+
+[[package]]
+name = "suiren-panel"
+version = "0.12.2"
+dependencies = [
+ "image",
+ "itertools 0.14.0",
+ "opencv",
+ "ordered-float",
+]
 
 [[package]]
 name = "swash"

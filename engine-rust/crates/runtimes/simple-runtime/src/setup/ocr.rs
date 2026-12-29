@@ -12,6 +12,9 @@ impl OCRs {
     pub fn get(&self, ocr: OCR) -> &OcrType {
         self.0.get(&ocr).expect("OCR not registered")
     }
+    pub fn all(&self) -> impl Iterator<Item = &OcrType> {
+        self.0.values()
+    }
     pub fn new(max_batch_size: usize) -> Self {
         let mut items = HashMap::new();
         let providers = Arc::new(all_providers());

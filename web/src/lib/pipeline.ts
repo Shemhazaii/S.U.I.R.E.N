@@ -24,6 +24,7 @@ export type Pipeline = {
   decensorWhitePrompt: string; // '' = engine default white-stroke wording
   decensorBarGroup: string; // '' = engine default bar-stack grouping gap (px)
   decensorBackend: string; // decensor edit model: qwen_edit | flux2_klein | flux3_klein
+  colorize: boolean; // paint black-and-white pages after inpaint (Manga Light Colorizer)
   stageTranslate: boolean; // false = skip the translate stage (edit-only prep)
   stageFinish: boolean; // false = skip the inpaint + render pass
   tagLibraryUrl: string; // manga-library base ('' = tag library lane off)
@@ -51,6 +52,7 @@ export const DEFAULT_PIPELINE: Pipeline = {
   decensorWhitePrompt: '',
   decensorBarGroup: '',
   decensorBackend: 'flux2_klein',
+  colorize: false,
   stageTranslate: true,
   stageFinish: true,
   tagLibraryUrl: '',

@@ -1,7 +1,10 @@
 pub(crate) mod bubbles;
+pub(crate) mod colorizer;
 mod decensor;
 mod detector;
 mod dict;
+pub(crate) mod faces;
+pub(crate) mod garments;
 pub(crate) mod inpainter;
 mod mask_refinement;
 mod ocr;
@@ -71,7 +74,7 @@ impl Models {
         // in-process GGUF occupies back to the GPU so the refined-mask +
         // windowed inpaint stages below run at native scale.
         local_llama::release();
-        let exp = self.execute_post(page, config, debug_path, None).await?;
+        let exp = self.execute_post(page, config, debug_path, None, None).await?;
         Ok(Some(exp))
     }
 
@@ -273,6 +276,7 @@ impl Models {
         config: &Settings,
         debug_path: Option<PathBuf>,
         route_out: Option<PathBuf>,
+        color_reference: Option<&RawImage>,
     ) -> anyhow::Result<Export> {
         let ip = Arc::new(CpuImageProcessor::default()) as ImageProcessor;
         let PageState {
@@ -897,12 +901,47 @@ impl Models {
             save_img(&img, &debug_path.join("5_inpainted.png"))?;
         }
 
-        Ok(Export::new(
-            match alpha {
-                Some(a) => upscaled_img.as_ref().clone().add_a(a),
-                None => upscaled_img.as_ref().clone(),
+        // Colorization: paint the cleaned, lettering-free page after the
+        // inpainter and before the translated text goes on. The colored page
+        // replaces both base and overlay (the overlay keeps the inpaint
+        // alpha), so the renderer and the page editor work on the painted
+        // page. Pages that already carry color are left alone.
+        let (base, inpainted) = if config.colorization.colorizer.is_some() {
+            let mut merged = upscaled_img.as_ref().clone();
+            merged.apply_filter(&inpainted, |a, b| unsafe {
+                if *b.get_unchecked(3) > 128 {
+                    ptr::copy_nonoverlapping(b.as_ptr(), a.as_mut_ptr(), 3);
+                }
+            });
+            match self
+                .run_colorizer(&merged, &config.colorization, &ip, color_reference)
+                .await?
+            {
+                Some(colored) => {
+                    let new_alpha: Vec<u8> =
+                        inpainted.data.chunks_exact(4).map(|p| p[3]).collect();
+                    (colored.clone(), colored.add_a(new_alpha))
+                }
+                None => (
+                    match alpha {
+                        Some(a) => upscaled_img.as_ref().clone().add_a(a),
+                        None => upscaled_img.as_ref().clone(),
+                    },
+                    inpainted,
+                ),
             }
-            .to_image()?,
+        } else {
+            (
+                match alpha {
+                    Some(a) => upscaled_img.as_ref().clone().add_a(a),
+                    None => upscaled_img.as_ref().clone(),
+                },
+                inpainted,
+            )
+        };
+
+        Ok(Export::new(
+            base.to_image()?,
             inpainted.to_image()?,
             textblocks,
             None,

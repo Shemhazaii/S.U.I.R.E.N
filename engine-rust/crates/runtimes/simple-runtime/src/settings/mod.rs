@@ -1,3 +1,4 @@
+mod colorizer;
 mod decensor;
 mod detector;
 mod inpainter;
@@ -11,11 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::settings::{
-    decensor::DecensorSettings, detector::Detector, detector::DetectorSettings,
-    inpainter::Inpainter, inpainter::InpainterSettings, inpainter::Mask,
-    mask_refinement::MaskRefinementSettings, ocr::OCRSettings, ocr::OCR, render::RenderSettings,
-    render::Renderer, translator::Target, translator::Translation, translator::Translator,
-    translator::TranslatorSettings, upscaler::Upscaler, upscaler::UpscalerSettings,
+    colorizer::ColorizationSettings, colorizer::Colorizer, decensor::DecensorSettings,
+    detector::Detector, detector::DetectorSettings, inpainter::Inpainter,
+    inpainter::InpainterSettings, inpainter::Mask, mask_refinement::MaskRefinementSettings,
+    ocr::OCRSettings, ocr::OCR, render::RenderSettings, render::Renderer, translator::Target,
+    translator::Translation, translator::Translator, translator::TranslatorSettings,
+    upscaler::Upscaler, upscaler::UpscalerSettings,
 };
 
 #[derive(Serialize, Deserialize, Default, JsonSchema)]
@@ -39,6 +41,9 @@ pub struct Settings {
 
     /// Settings for the inpainter module
     pub inpainter: InpainterSettings,
+
+    /// Paint black-and-white pages in color (off by default)
+    pub colorization: ColorizationSettings,
 
     /// Settings for the translator module
     pub translator: TranslatorSettings,

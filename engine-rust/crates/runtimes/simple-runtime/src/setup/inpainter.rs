@@ -11,6 +11,9 @@ impl Inpainters {
     pub fn get(&self, inpainter: Inpainter) -> &InpainterType {
         self.0.get(&inpainter).expect("Inpainter not registered")
     }
+    pub fn all(&self) -> impl Iterator<Item = &InpainterType> {
+        self.0.values()
+    }
     pub fn new() -> Self {
         let mut items = HashMap::new();
         let providers = Arc::new(all_providers());

@@ -5,7 +5,7 @@ SEARCH_DIR="./crates"
 # Find all .rs files except benches and kumiko directories
 find "$SEARCH_DIR" -type f -name "*.rs" \
     ! -path "*/benches/*" \
-    ! -path "*/kumiko/*" | while read -r file; do
+    ! -path "*/suiren-panel/*" | while read -r file; do
 
     line_number=0
     while IFS= read -r line; do

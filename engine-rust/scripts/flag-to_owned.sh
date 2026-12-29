@@ -1,7 +1,7 @@
 #!/bin/bash
 
 SEARCH_DIR="./crates"
-find "$SEARCH_DIR" -type f -name "*.rs" ! -path "*/benches/*" ! -path "*/kumiko/*" | while read -r file; do
+find "$SEARCH_DIR" -type f -name "*.rs" ! -path "*/benches/*" ! -path "*/suiren-panel/*" | while read -r file; do
     prev_line=""
     line_number=0
     while IFS= read -r line; do

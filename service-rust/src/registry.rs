@@ -71,6 +71,10 @@ pub struct JobView {
     /// for retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decensor: Option<bool>,
+    /// Page colorization pass (Manga Light Colorizer) applied after the
+    /// inpainter, before lettering (None = off). Persisted for retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colorize: Option<bool>,
     /// Use the uncensored Qwen-Image fine-tune for the decensor pass
     /// (None = engine default on).
     #[serde(default, skip_serializing_if = "Option::is_none")]

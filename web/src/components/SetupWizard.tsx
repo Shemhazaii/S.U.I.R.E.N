@@ -113,6 +113,7 @@ export function SetupWizard({
   // GPU runtime pack (desktop only): lazy-installed CUDA stack, optional.
   const [gpu, setGpu] = useState<GpuRuntimeStatus | null>(null);
   const [gpuBusy, setGpuBusy] = useState(false);
+  const [gpuErr, setGpuErr] = useState('');
   useEffect(() => {
     if (!isDesktop) return;
     let alive = true;
@@ -259,7 +260,11 @@ export function SetupWizard({
                     disabled={gpuBusy}
                     onClick={() => {
                       setGpuBusy(true);
-                      installGpuRuntime().catch(() => setGpuBusy(false));
+                      setGpuErr('');
+                      installGpuRuntime().catch((e: unknown) => {
+                        setGpuBusy(false);
+                        setGpuErr(e instanceof Error ? e.message : String(e));
+                      });
                     }}
                   >
                     <Download className="size-3.5" /> {t('wizard.gpuInstall')}
@@ -267,6 +272,12 @@ export function SetupWizard({
                   {gpuLive?.status === 'error' && (
                     <span className="text-xs text-red-500 break-all">
                       {t('wizard.gpuError')}: {gpuLive.error}
+                    </span>
+                  )}
+                  {gpuErr && (
+                    <span className="text-xs text-destructive break-all">
+                      {t('setup.failedLabel')}
+                      {gpuErr}
                     </span>
                   )}
                 </div>
@@ -278,18 +289,30 @@ export function SetupWizard({
 
       {/* step 4 — status after files land */}
       <div className="grid gap-1.5">
-        <p className="text-xs font-medium text-muted-foreground">{t('wizard.step3')}</p>
+        {/* the engine status IS step 4 (the dots highlight it) — this used to
+            read "3 · GPU runtime" while step 3 was the upload page */}
+        <p className="text-xs font-medium text-muted-foreground">{t('wizard.step4')}</p>
         {queue.length === 0 ? (
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className="flex items-center gap-1.5">
-              <span className={`size-2 rounded-full ${health?.engine ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
-              {t('status.engine')}: {health?.engine ? t('status.ok') : t('wizard.waitingStart')}
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className={`size-2 rounded-full ${health?.translator ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
-              {t('status.mt')}: {health?.translator ? t('status.ok') : t('wizard.waitingStart')}
-            </span>
-          </div>
+          <>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="flex items-center gap-1.5">
+                <span className={`size-2 rounded-full ${health?.engine ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
+                {t('status.engine')}: {health?.engine ? t('status.ok') : t('wizard.waitingStart')}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className={`size-2 rounded-full ${health?.translator ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
+                {t('status.mt')}: {health?.translator ? t('status.ok') : t('wizard.waitingStart')}
+              </span>
+            </div>
+            {/* files are down but the sidecar isn't answering: name the state
+                instead of leaving two grey dots + "waiting to start" */}
+            {!health?.engine && (
+              <p className="text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">{t('setup.engineTitle')}</span> —{' '}
+                {t('setup.engineHint')}
+              </p>
+            )}
+          </>
         ) : (
           <p className="text-xs text-muted-foreground">{isDesktop ? t('wizard.autostart') : t('wizard.autostartWeb')}</p>
         )}

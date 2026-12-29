@@ -3,9 +3,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { apiUrl as svcUrl } from '@/lib/api';import { Button } from '@/components/ui/button';
+import { apiUrl as svcUrl, isDesktop } from '@/lib/api';
+import { confirmAction } from '@/lib/native';
+import { TITLEBAR_H } from '@/components/TitleBar';
+import { Button } from '@/components/ui/button';
 import { FONTS } from '@/lib/fonts';
 import { SelectionManager, type SelBox, type SelOp } from '@/lib/selection';
+import { useI18n } from '@/lib/i18n';
+import VisualLibrary from '@/components/VisualLibrary';
+import CharacterStudio from '@/components/CharacterStudio';
+import ColorWorkspace from '@/components/ColorWorkspace';
+import { ExperimentalBadge, useExperimentalHidden } from '@/components/ui/experimental';
+import { visualApi, type Workspace } from '@/lib/visual';
 
 // extra lettering fonts beyond the two classic choices; codes are the exact
 // engine-registered families ('Comic Shanns Regular' aliases to 'Comic Shanns'
@@ -14,12 +23,29 @@ const EXTRA_FONTS = FONTS.filter(
   (f) => !['none', 'Anime Ace v05', 'Comic Shanns Regular'].includes(f.code),
 );
 import {
-  ArrowLeft, Brush, Check, ChevronDown, ChevronUp, Circle, CircleOff, ClipboardPaste, Copy, Download, Eraser, Eye, EyeOff,
+  ArrowLeft, Brush, Check, ChevronDown, ChevronUp, Circle, CircleOff, ClipboardPaste, Copy, Eraser, Eye, EyeOff,
   ListChecks, MousePointer2, PaintBucket, Paintbrush, Pipette, Play, Plus, Redo2, RotateCcw, Route as RouteIcon, Save, Square, SquareDashed,
-  Lasso, Pentagon, Scissors, Sparkles, TextSelect, Trash2, Undo2, Wand2, WandSparkles, X,
+  FileImage, History, Lasso, Layers, MousePointerClick, Octagon, Pentagon, ScanText, Scissors, Sparkles, TextSelect, Trash2, Undo2, Wand2, X,
 } from 'lucide-react';
 
+// The experimental visual workspace is ONE surface with three tabs
+// (references / characters+outfits / colouring). The editor toolbar only
+// carries a single button for it, so the tab id is also the open target.
+type VisualTab = 'library' | 'studio' | 'color';
+const VISUAL_TAB_KEY = 'suiren.visual.tab';
+
 type Pt = { x: number; y: number };
+
+// Strip only a real image extension. Page keys are already stems, and those
+// stems may themselves contain dots (e.g. "001_pg_001_863.37_KB" from scans
+// exported with file sizes in their names). The old /\.[^.]+$/ chop turned
+// such a key into "001_pg_001_863" and silently broke stem matching against
+// originals/results — compare-to-original vanished and re-renders fell back
+// to stale names for those jobs.
+const IMG_EXT_RE = /\.(?:png|jpe?g|webp|bmp)$/i;
+function stemOf(name: string): string {
+  return name.replace(IMG_EXT_RE, '');
+}
 
 // The shared selection system lives in lib/selection.ts: selection tools ONLY
 // build/manage the selection (boolean ops on one mask); editing operations
@@ -280,9 +306,18 @@ export default function PageEditor({
   // panel shows "Default" and the first save silently drops the font
   initialFont?: string;
 }) {
+  const { t } = useI18n();
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
   const [imgV, setImgV] = useState(() => Date.now());
+  // Experimental visual workspace (Part 2/10): one full-screen overlay over
+  // the editor with three tabs (references, characters/outfits, colouring),
+  // all sharing this page's context and one fetched Workspace.
+  const [visualMode, setVisualMode] = useState<null | VisualTab>(null);
+  // All three tabs are labelled experimental; the Settings switch hides the
+  // single entry point entirely for people who do not want it in the way.
+  const expHidden = useExperimentalHidden();
+  const [ws, setWs] = useState<Workspace | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [dirty, setDirty] = useState(false);
@@ -444,13 +479,24 @@ export default function PageEditor({
   livePageRef.current = String(page);
   // the page rail must show the ACTIVE page: when the editor opens (resume)
   // or the page changes from outside the rail, scroll the active button into
-  // view — 'nearest' is a no-op when it's already visible.
+  // view — 'nearest' is a no-op when it's already visible. Guarded by the
+  // last page we positioned for: the job poll regenerates the pageList array
+  // every 3 s, and re-running scrollIntoView on every list refresh yanked
+  // the rail back to the active thumbnail whenever the user had scrolled
+  // away (visible as "fast scroll snaps back to the start").
   const railRef = useRef<HTMLDivElement>(null);
+  const railPagedFor = useRef<string | null>(null);
   useEffect(() => {
     const el = railRef.current;
     if (!el) return;
-    const btn = el.querySelector(`[data-rail-page="${CSS.escape(String(page))}"]`);
-    btn?.scrollIntoView({ block: 'nearest' });
+    const key = String(page);
+    if (railPagedFor.current === key) return;
+    const btn = el.querySelector(`[data-rail-page="${CSS.escape(key)}"]`);
+    // not rendered yet (page list still loading) — retry on the next list
+    // change without marking, so the resume scroll still lands once
+    if (!btn) return;
+    btn.scrollIntoView({ block: 'nearest' });
+    railPagedFor.current = key;
   }, [page, pageList]);
   const panRef = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   // Space held = temporary pan, also left-drag on empty canvas
@@ -460,6 +506,9 @@ export default function PageEditor({
       if (e.code !== 'Space') return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+      // a focused button/link/menuitem owns Space (it activates on keyup) —
+      // swallowing keydown here leaves the button visually stuck
+      if (t && t.closest('button, a, [role="menuitem"], [role="combobox"]')) return;
       spaceRef.current = true;
       setSpaceHeld(true);
       e.preventDefault(); // never page-scroll while the editor owns Space
@@ -574,7 +623,7 @@ export default function PageEditor({
     const res = await fetch(`${apiUrl}/blocks/${encodeURIComponent(page)}?v=${Date.now()}`, { cache: 'no-store' });
     blocksVersion.current = res.headers.get('x-blocks-version') || '';
     if (!res.ok) {
-      setError('Gagal memuat blocks: ' + res.status);
+      setError(t('editor.blocksLoadFail') + res.status);
       setBlocks([]);
       return;
     }
@@ -785,8 +834,7 @@ export default function PageEditor({
       .then((d) => {
         if (!alive) return;
         const list: { name: string }[] = d?.originals ?? [];
-        const stem = page.replace(/\.[^.]+$/, '');
-        const hit = list.find((o) => o.name.replace(/\.[^.]+$/, '') === stem);
+        const hit = list.find((o) => stemOf(o.name) === stemOf(String(page)));
         if (hit) setOrigName(hit.name);
       })
       .catch(() => {});
@@ -843,7 +891,7 @@ export default function PageEditor({
         lines: [[
           { x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h },
         ]],
-        text: 'teks baru',
+        text: t('editor.newText'),
         font_size: 20,
       },
     ]);
@@ -973,14 +1021,14 @@ export default function PageEditor({
         body: blob,
       });
       if (!res.ok) {
-        setError('Undo background gagal: ' + res.status);
+        setError(t('editor.undoBgFail') + res.status);
         return false;
       }
       setImgV(Date.now());
       await loadBases();
       return true;
     } catch (e) {
-      setError('Undo background gagal: ' + String(e));
+      setError(t('editor.undoBgFail') + String(e));
       return false;
     }
   }
@@ -1050,7 +1098,19 @@ export default function PageEditor({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return;
+      if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      // The colouring / studio / library workspace is a full-screen portal on
+      // top of the canvas: while it is open, no canvas hotkey may fire behind
+      // it (Delete, tool letters, Ctrl+S). Escape closes the overlay.
+      if (visualMode) {
+        // a nested Radix dialog (page picker, outfit confirm, …) owns Escape —
+        // only close the whole workspace when nothing smaller is open
+        if (e.key === 'Escape' && !document.querySelector('[data-slot="dialog-content"]')) {
+          e.preventDefault();
+          setVisualMode(null);
+        }
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && !e.altKey) {
         const k = e.key.toLowerCase();
@@ -1246,7 +1306,7 @@ export default function PageEditor({
     }
     const hex = '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
     setBrushColor(hex);
-    setToast({ text: 'Warna diambil: ' + hex, sub: 'dipakai sebagai warna kuas manual' });
+    setToast({ text: t('editor.toast.colorTaken').replace('{hex}', hex), sub: t('editor.toast.colorTakenSub') });
     setTimeout(() => setToast(null), 2500);
   }
 
@@ -1525,14 +1585,14 @@ export default function PageEditor({
   }) {
     const s = getSel();
     if (!s || (!hasSel && !(opts.includeRects && fillRects.length))) {
-      toastNow('Seleksi kosong', 'buat seleksi dengan alat seleksi dulu');
+      toastNow(t('editor.toast.selEmpty'), t('editor.toast.selEmptyGen'));
       return;
     }
     setBusy(true);
     setError('');
     const t0 = Date.now();
-    const toastText = opts.gen ? 'Generative fill berjalan…' : 'Inpaint berjalan…';
-    const toastFallback = opts.gen ? 'model generatif — 5–30 detik per window' : 'patch cepat';
+    const toastText = opts.gen ? t('editor.inpRunningGen') : t('editor.inpRunning');
+    const toastFallback = opts.gen ? t('editor.inpGenHint') : t('editor.inpFastHint');
     setToast({ text: toastText, sub: toastFallback });
     // First use of a generative model lazy-downloads several GB of weights;
     // the engine mirrors that progress onto the job view, so poll it here —
@@ -1542,7 +1602,7 @@ export default function PageEditor({
         const dl = st?.stage === 'model_download';
         const el = Math.round((Date.now() - t0) / 1000);
         setToast({
-          text: dl ? 'Menyiapkan model…' : toastText,
+          text: dl ? t('editor.stagePrep') : toastText,
           sub: st?.stage ? undefined : toastFallback,
           ...liveBar(st, el),
         });
@@ -1565,7 +1625,7 @@ export default function PageEditor({
         }
       }
       const data = bakeSelMask();
-      if (!data) { setError('Seleksi kosong'); return; }
+      if (!data) { setError(t('editor.toast.selEmpty')); return; }
       const res = await fetch(`${apiUrl}/inpaint/${encodeURIComponent(page)}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1577,14 +1637,14 @@ export default function PageEditor({
       });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
-        setError('Inpaint gagal: ' + (body?.error || res.status));
+        setError(t('editor.inpaintFail') + (body?.error || res.status));
         return;
       }
       clearBrush();
       pushSnap(snap);
       setToast({
         text: opts.label,
-        sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
+        sub: t('editor.toast.secs').replace('{n}', String(Math.round((Date.now() - t0) / 1000))),
       });
       setTimeout(() => setToast(null), 3000);
       setImgV(Date.now()); // refetch background bitmap (engine repainted it)
@@ -1600,7 +1660,7 @@ export default function PageEditor({
   // brush scribble → fast LaMa patch on the scribbled region
   function applyBrush() {
     if (busy || !hasSel) return;
-    void runInpaint({ model: 'lama', label: 'Inpaint diterapkan' });
+    void runInpaint({ model: 'lama', label: t('editor.toast.inpaintApplied') });
   }
   // Generative Fill: explicitly invoked; consumes the shared selection
   // (plus any fill boxes drawn with the fill-box tool). The selection stays
@@ -1618,7 +1678,41 @@ export default function PageEditor({
   // "delete the selected content": the engine inpaints the region closed
   function deleteSelected() {
     if (busy || !hasSel) return;
-    void runInpaint({ model: 'lama', label: 'Isi seleksi dihapus (LaMa)' });
+    void runInpaint({ model: 'lama', label: t('editor.toast.fillDeleted') });
+  }
+
+  // Project reference library + FLUX coloring workspace data. One fetch
+  // backs all three tabs of the experimental workspace; every mutation
+  // calls refreshWs().
+  const refreshWs = useCallback(async () => {
+    try {
+      setWs(await visualApi.workspace(jobId));
+    } catch (e) {
+      setError(t('visual.loadFail') + (e instanceof Error ? e.message : String(e)));
+    }
+  }, [jobId, t]);
+
+  // Single entry point for the workspace: reopen where the user left off.
+  function openVisual() {
+    let tab: VisualTab = 'library';
+    try {
+      const saved = localStorage.getItem(VISUAL_TAB_KEY);
+      if (saved === 'studio' || saved === 'color') tab = saved;
+    } catch {
+      /* private-mode storage: open the default tab */
+    }
+    setVisualMode(tab);
+    void refreshWs();
+  }
+
+  function selectVisualTab(m: VisualTab) {
+    setVisualMode(m);
+    try {
+      localStorage.setItem(VISUAL_TAB_KEY, m);
+    } catch {
+      /* not persisting the remembered tab is fine */
+    }
+    void refreshWs();
   }
 
   // ---- clipboard + manual-layer consumers of the same selection -----------
@@ -1629,7 +1723,7 @@ export default function PageEditor({
   async function copySelection() {
     const box = getSel()?.bbox();
     if (!box) {
-      toastNow('Seleksi kosong', 'buat seleksi dulu (kotak, elips, lasso, wand…)');
+      toastNow(t('editor.toast.selEmpty'), t('editor.toast.selEmptyCopy'));
       return;
     }
     const comp = compositeRef.current;
@@ -1645,7 +1739,7 @@ export default function PageEditor({
     clipboardSelRef.current = { blob, box };
     try {
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      toastNow('Seleksi disalin ke clipboard', `${box.w}×${box.h} px`);
+      toastNow(t('editor.toast.copied'), `${box.w}×${box.h} px`);
     } catch {
       // clipboard API unavailable (webview permissions): export the crop
       const a = document.createElement('a');
@@ -1653,7 +1747,7 @@ export default function PageEditor({
       a.download = `seleksi_p${page}.png`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
-      toastNow('Seleksi diekspor sebagai PNG', 'clipboard tidak tersedia di webview ini');
+      toastNow(t('editor.toast.exportedPng'), t('editor.toast.clipboardUnavailable'));
     }
   }
 
@@ -1683,7 +1777,7 @@ export default function PageEditor({
       }
     }
     if (!blob) {
-      toastNow('Tidak ada gambar di clipboard');
+      toastNow(t('editor.toast.clipNoImg'));
       return;
     }
     const comp = compositeRef.current;
@@ -1692,7 +1786,7 @@ export default function PageEditor({
     try {
       bmp = await createImageBitmap(blob);
     } catch {
-      toastNow('Gagal membaca gambar clipboard');
+      toastNow(t('editor.toast.clipReadFail'));
       return;
     }
     const w = comp.width;
@@ -1704,10 +1798,10 @@ export default function PageEditor({
     // own copies land back where they were cut; foreign images land centered
     const px = box ? Math.round(box.x) : Math.round((w - bmp.width) / 2);
     const py = box ? Math.round(box.y) : Math.round((h - bmp.height) / 2);
-    const t = document.createElement('canvas');
-    t.width = w;
-    t.height = h;
-    const tc = t.getContext('2d');
+    const pcv = document.createElement('canvas');
+    pcv.width = w;
+    pcv.height = h;
+    const tc = pcv.getContext('2d');
     if (!tc) return;
     tc.drawImage(bmp, px, py);
     if (s?.hasContent()) {
@@ -1715,11 +1809,11 @@ export default function PageEditor({
       tc.globalCompositeOperation = 'destination-in';
       tc.drawImage(s.canvas, 0, 0);
     }
-    live.getContext('2d')?.drawImage(t, 0, 0);
+    live.getContext('2d')?.drawImage(pcv, 0, 0);
     setManualDirty(true);
     pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: pre });
     schedulePaint();
-    toastNow('Ditempel ke layer manual', s?.hasContent() ? 'terpotong oleh seleksi' : 'tanpa seleksi = penuh');
+    toastNow(t('editor.toast.pastedManual'), s?.hasContent() ? t('editor.toast.pastedClip') : t('editor.toast.pastedFull'));
   }
 
   // solid color fill of the selection — lands on the non-destructive manual
@@ -1727,7 +1821,7 @@ export default function PageEditor({
   function fillSelectionColor() {
     const s = getSel();
     if (!s || !hasSel) {
-      toastNow('Seleksi kosong', 'buat seleksi dulu; warna kuas aktif dipakai sebagai isian');
+      toastNow(t('editor.toast.selEmpty'), t('editor.toast.selEmptyFill'));
       return;
     }
     const comp = compositeRef.current;
@@ -1737,28 +1831,28 @@ export default function PageEditor({
     const pre = manualSnapshot();
     const live = ensureManualLive(w, h);
     if (!live) return;
-    const t = document.createElement('canvas');
-    t.width = w;
-    t.height = h;
-    const tc = t.getContext('2d');
+    const fcv = document.createElement('canvas');
+    fcv.width = w;
+    fcv.height = h;
+    const tc = fcv.getContext('2d');
     if (!tc) return;
     tc.fillStyle = brushColor;
     tc.fillRect(0, 0, w, h);
     tc.globalCompositeOperation = 'destination-in';
     tc.drawImage(s.canvas, 0, 0);
-    live.getContext('2d')?.drawImage(t, 0, 0);
+    live.getContext('2d')?.drawImage(fcv, 0, 0);
     setManualDirty(true);
     pushSnap({ blocks: copyBlocks(blocks), bg: null, manual: pre });
     schedulePaint();
     // the operation consumed the selection — ants clear automatically
     clearBrush();
-    toastNow('Seleksi diisi warna', brushColor);
+    toastNow(t('editor.toast.filled'), brushColor);
   }
 
   // export the selection mask as PNG — raw mask for debugging / external use
   function exportSelMask() {
     if (!hasSel) {
-      toastNow('Seleksi kosong');
+      toastNow(t('editor.toast.selEmpty'));
       return;
     }
     const data = getSel()?.bake(0, 0);
@@ -1767,7 +1861,7 @@ export default function PageEditor({
     a.href = data;
     a.download = `mask_p${page}.png`;
     a.click();
-    toastNow('Mask seleksi disimpan', 'putih = area terseleksi');
+    toastNow(t('editor.toast.maskSaved'), t('editor.toast.maskSavedSub'));
   }
 
   // ---------------------------------------------------------------- P5 route overlay
@@ -1812,12 +1906,12 @@ export default function PageEditor({
       });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
-        setError('Re-inpaint region gagal: ' + (body?.error || res.status));
+        setError(t('editor.reinpaintFail') + (body?.error || res.status));
         return;
       }
       setToast({
-        text: 'Region di-reinpaint (' + routeModel + ')',
-        sub: `${Math.round((Date.now() - t0) / 1000)} detik`,
+        text: t('editor.toast.reinpaintDone').replace('{model}', routeModel),
+        sub: t('editor.toast.secs').replace('{n}', String(Math.round((Date.now() - t0) / 1000))),
       });
       setTimeout(() => setToast(null), 3000);
       setImgV(Date.now());
@@ -1885,7 +1979,7 @@ export default function PageEditor({
           { x: bx, y: by }, { x: bx + bw, y: by },
           { x: bx + bw, y: by + bh }, { x: bx, y: by + bh },
         ]],
-        text: 'teks baru',
+        text: t('editor.newText'),
         font_size: 20,
       },
     ]);
@@ -1925,16 +2019,12 @@ export default function PageEditor({
   const blocksVersion = useRef('');
   function stageLabel(s?: string): string {
     switch (s) {
-      case 'preprocess': return 'persiapan';
-      case 'detect': return 'deteksi teks';
-      case 'ocr': return 'OCR';
-      case 'upscale': return 'upscale';
-      case 'translate': return 'terjemahan';
-      case 'decensor': return 'decensor';
-      case 'inpaint': return 'inpaint';
-      case 'render': return 'render';
-      case 'model_download': return 'unduh bobot model';
-      default: return s || 'berjalan';
+      case 'detect': return t('editor.stage.detect');
+      case 'ocr': return t('editor.stage.ocr');
+      case 'inpaint': return t('editor.stage.inpaint');
+      case 'translate': return t('editor.stage.translate');
+      case 'render': return t('editor.stage.render');
+      default: return s || t('editor.run'); // raw engine stage names pass through
     }
   }
   function fmtBytes(n?: number): string {
@@ -1992,7 +2082,7 @@ export default function PageEditor({
       dlSpeed.current = { t: now, c: s.cur, r: rate };
       return {
         pct: Math.min(99, Math.max(1, Math.round((s.cur / s.tot) * 100))),
-        barL: `${fmtBytes(s.cur)} dari ${fmtBytes(s.tot)}${s.detail ? ` · ${s.detail}` : ''}`,
+        barL: `${fmtBytes(s.cur)} ${t('editor.ofWord')} ${fmtBytes(s.tot)}${s.detail ? ` · ${s.detail}` : ''}`,
         barR: rate ? `${rate} · ${elapsed}s` : right,
       };
     }
@@ -2015,7 +2105,7 @@ export default function PageEditor({
     try {
       const res = await fetch(`${apiUrl}/pages`);
       const d = await res.json().catch(() => null);
-      const stem = page.replace(/\.[^.]+$/, '');
+      const stem = stemOf(String(page));
       let best: { name: string; t: number } | null = null;
       for (const p of d?.pages || []) {
         const n: string = p.name;
@@ -2023,9 +2113,9 @@ export default function PageEditor({
         const parts = n.split('/');
         let s: string;
         if (parts.length === 2 && parts[0] === 'translated') {
-          s = parts[1].replace(/\.[^.]+$/, '');
+          s = stemOf(parts[1]);
         } else if (parts.length === 1) {
-          const bn = parts[0].replace(/\.[^.]+$/, '');
+          const bn = stemOf(parts[0]);
           // flat single root: translated.png / input.png belong to the page
           s = bn === 'translated' || bn === 'input' ? stem : bn;
         } else {
@@ -2084,7 +2174,7 @@ export default function PageEditor({
         for (let i = 0; i < targets.length; i++) {
           setToast({
             text: `${pass.map(stageLabel).join(' → ')}`,
-            barL: `halaman ${i + 1}/${targets.length}`,
+            barL: t('editor.pageCount').replace('{i}', String(i + 1)).replace('{n}', String(targets.length)),
             ...stepPct(),
           });
           if (stagePoll) clearInterval(stagePoll);
@@ -2098,7 +2188,7 @@ export default function PageEditor({
                 const el = Math.round((Date.now() - t0) / 1000);
                 if (st === 'model_download') {
                   setToast({
-                    text: 'Menyiapkan model…',
+                    text: t('editor.stagePrep'),
                     ...liveBar(
                       { stage: st, detail: j.progressDetail, cur: j.currentStep, tot: j.currentTotalSteps },
                       el,
@@ -2107,8 +2197,8 @@ export default function PageEditor({
                 } else if (st) {
                   setToast({
                     text: `${pass.map(stageLabel).join(' → ')}`,
-                    barL: `${stageLabel(st)} · halaman ${i + 1}/${targets.length}`,
-                    barR: `berjalan ${el}s`,
+                    barL: `${stageLabel(st)} · ` + t('editor.pageCount').replace('{i}', String(i + 1)).replace('{n}', String(targets.length)),
+                    barR: t('editor.runningFor').replace('{n}', String(el)),
                     ...stepPct(),
                   });
                 }
@@ -2148,13 +2238,13 @@ export default function PageEditor({
             if (!res.ok) {
               const msg = data?.error || res.status;
               failed = typeof msg === 'string' && msg.includes('aborted')
-                ? 'dihentikan user'
+                ? t('editor.stoppedByUser')
                 : `${targets[i]}: ${msg}`;
               if (snap?.bg) URL.revokeObjectURL(snap.bg);
               break;
             }
           } catch {
-            failed = `${targets[i]}: jaringan terputus`;
+            failed = `${targets[i]}: ${t('editor.netLost')}`;
             if (snap?.bg) URL.revokeObjectURL(snap.bg);
             break;
           }
@@ -2177,11 +2267,11 @@ export default function PageEditor({
       onSaved();
     }
     if (failed) {
-      setError('Tahap gagal di halaman ' + failed);
+      setError(t('editor.stageFailAt') + failed);
     } else {
       setToast({
-        text: 'Tahap selesai',
-        sub: `${stages.map(stageLabel).join(' → ')} · ${targets.length} halaman`,
+        text: t('editor.stageDone'),
+        sub: `${stages.map(stageLabel).join(' → ')} · ${targets.length} ${t('editor.pagesWord')}`,
       });
       setTimeout(() => setToast(null), 6000);
     }
@@ -2221,14 +2311,14 @@ export default function PageEditor({
         await loadBases();
         await load();
         setToast({
-          text: 'Blocks di server sudah baru',
-          sub: 'render dibatalkan — muat ulang halaman, lalu render lagi',
+          text: t('editor.blocksNew'),
+          sub: t('editor.blocksNewRenderSub'),
         });
         setTimeout(() => setToast(null), 6000);
         return;
       }
       if (!res.ok) {
-        setError('Render gagal: ' + (data?.error || res.status));
+        setError(t('editor.renderFail') + (data?.error || res.status));
         return;
       }
       // the engine rewrites blocks/background artifacts on render — anchor
@@ -2322,7 +2412,7 @@ export default function PageEditor({
       const { buildPsd } = await import('@/lib/psd');
       const base = bgBmp.current ?? transBmp.current;
       if (!base) {
-        setError('Background belum termuat untuk export');
+        setError(t('editor.psdNoBg'));
         return;
       }
       const layers: { name: string; left: number; top: number; canvas: HTMLCanvasElement }[] = [];
@@ -2360,7 +2450,7 @@ export default function PageEditor({
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
     } catch (e) {
-      setError('Export PSD gagal: ' + String(e));
+      setError(t('editor.psdFail') + String(e));
     } finally {
       setBusy(false);
     }
@@ -2592,12 +2682,12 @@ export default function PageEditor({
       paintComposite();
       const cv = compositeRef.current;
       if (!cv || !cv.width) {
-        setError('Kanvas belum siap — muat ulang halaman');
+        setError(t('editor.canvasNotReady'));
         return false;
       }
       const out = await new Promise<Blob | null>((res) => cv.toBlob(res, 'image/png'));
       if (!out) {
-        setError('Gagal membuat PNG dari kanvas');
+        setError(t('editor.canvasPngFail'));
         return false;
       }
       // Write blocks FIRST with the version token we loaded. If the engine
@@ -2618,8 +2708,8 @@ export default function PageEditor({
           await loadBases();
           await load();
           setToast({
-            text: 'Blocks di server sudah baru',
-            sub: 'hasil translate/retry terbaru dimuat ulang — ulangi editan bila perlu',
+            text: t('editor.blocksNew'),
+            sub: t('editor.blocksNewSaveSub'),
           });
           setTimeout(() => setToast(null), 6000);
         }
@@ -2627,7 +2717,7 @@ export default function PageEditor({
       }
       if (!bres.ok) {
         const data = await bres.json().catch(() => null);
-        setError('Blocks gagal: ' + (data?.error || bres.status));
+        setError(t('editor.blocksFail') + (data?.error || bres.status));
         failedFor(jobId).set(pageSnap, blocksSnap);
         return false;
       }
@@ -2640,7 +2730,7 @@ export default function PageEditor({
       });
       if (!res.ok) {
         const data = await res.json().catch(() => null);
-        setError('Simpan gagal: ' + (data?.error || res.status));
+        setError(t('editor.saveFail') + (data?.error || res.status));
         return false;
       }
       // persist the manual pixel layer alongside the flattened composite —
@@ -2666,7 +2756,7 @@ export default function PageEditor({
       onSaved();
       return true;
     } catch (e) {
-      setError('Simpan gagal: ' + String(e));
+      setError(t('editor.saveFail') + String(e));
       failedFor(jobId).set(pageSnap, blocksSnap);
       return false;
     } finally {
@@ -2680,8 +2770,11 @@ export default function PageEditor({
   async function saveAll() {
     if (busy) return;
     const failed = failedFor(jobId);
-    if (!dirty && failed.size === 0) {
-      setToast({ text: 'Tidak ada perubahan', sub: 'semua halaman sudah tersimpan' });
+    // manualDirty counts as an edit too: a brush stroke on the manual layer is
+    // unsaved work, and gating on `dirty` alone made the save button claim
+    // "nothing changed" and silently drop the painting.
+    if (!dirty && !manualDirty && failed.size === 0) {
+      setToast({ text: t('editor.toast.noChange'), sub: t('editor.toast.noChangeSub') });
       setTimeout(() => setToast(null), 3000);
       return;
     }
@@ -2706,9 +2799,9 @@ export default function PageEditor({
     }
     const left = failed.size + (dirty && !savedNow ? 1 : 0);
     if (left > 0) {
-      setToast({ text: `${left} halaman gagal tersimpan`, sub: 'coba Simpan lagi' });
+      setToast({ text: t('editor.toast.saveFailN').replace('{n}', String(left)), sub: t('editor.toast.saveRetry') });
     } else {
-      setToast({ text: `Selesai — ${Math.max(ok, 1)} halaman tersimpan` });
+      setToast({ text: t('editor.toast.saveDone').replace('{n}', String(Math.max(ok, 1))) });
     }
     setTimeout(() => setToast(null), 5000);
   }
@@ -2717,7 +2810,9 @@ export default function PageEditor({
   // + composite) to the page being left, otherwise coming back shows the
   // pre-edit state and the work is silently lost.
   function switchPage(item: { key: string; name: string }) {
-    if (dirty && !busy && blocks.length) void save().catch(() => undefined);
+    // manualDirty counts: brush strokes on the manual layer are unsaved work
+    // even when no block/text edit happened.
+    if ((dirty || manualDirty) && !busy && blocks.length) void save().catch(() => undefined);
     onSwitch?.(item);
   }
 
@@ -2737,17 +2832,29 @@ export default function PageEditor({
     >
         {/* editor toolbar, same shell as the rest of the app */}
         <div className="min-h-12 shrink-0 py-1.5 border-b bg-card/50 px-3 flex items-center gap-2 flex-wrap">
-          <Button size="icon-sm" variant="ghost" aria-label="Kembali" title="kembali ke daftar job" onClick={onClose}>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={t('editor.back')}
+            title={t('editor.backTitle')}
+            onClick={() => {
+              // same rule as switchPage: flush unsaved lettering AND manual-layer
+              // paint before the route changes, otherwise going back shows the
+              // pre-edit page
+              if ((dirty || manualDirty) && !busy && blocks.length) void save().catch(() => undefined);
+              onClose();
+            }}
+          >
             <ArrowLeft className="size-4" />
           </Button>
-          <div className="text-sm font-medium truncate">Editor — halaman {page}</div>
+          <div className="text-sm font-medium truncate">{t('editor.title').replace('{page}', String(page))}</div>
           {/* zoom readout + slider (% + fit) */}
           <div className="shrink-0 hidden sm:flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-200">
             <button
               type="button"
               className="px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
               onClick={() => setZoom((z) => clampZoom((z || 1) / 1.25))}
-              title="perkecil (Ctrl+scroll juga bisa)"
+              title={t('editor.zoomOut')}
             >
               −
             </button>
@@ -2764,6 +2871,7 @@ export default function PageEditor({
               type="button"
               className="px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
               onClick={() => setZoom((z) => clampZoom((z || 1) * 1.25))}
+              title={t('editor.zoomIn')}
             >
               +
             </button>
@@ -2772,7 +2880,7 @@ export default function PageEditor({
               type="button"
               className="ml-1 px-1.5 py-0.5 border rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
               onClick={fitWidth}
-              title="sesuaikan lebar (0)"
+              title={t('editor.fitWidth')}
             >
               fit
             </button>
@@ -2780,7 +2888,7 @@ export default function PageEditor({
             {mode === 'picker' && (
               <span
                 className="ml-2 flex items-center gap-1.5 px-1.5 py-0.5 border rounded text-[11px] tabular-nums"
-                title="warna aktif hasil eyedropper — akan dipakai kuas manual; klik piksel gambar untuk mengganti"
+                title={t('editor.activeColor')}
               >
                 <span className="size-3.5 rounded border border-black/30" style={{ background: brushColor }} />
                 {brushColor}
@@ -2791,21 +2899,24 @@ export default function PageEditor({
               [download] · [save] — icon-only where the icon is unambiguous
               (ZIP/CBZ/PNG stay text: no icon distinguishes them) */}
           <div className="ml-auto flex items-center gap-1.5 flex-wrap">
-            <Button size="icon-sm" variant="outline" onClick={addBlock} title="tambah kotak teks baru">
+            <Button size="icon-sm" variant="outline" onClick={addBlock} title={t('editor.addBox')}>
               <Plus className="size-3.5" />
             </Button>
-            <Button size="icon-sm" variant="outline" onClick={undo} disabled={undoN === 0} title="undo (Ctrl+Z)">
+            <Button size="icon-sm" variant="outline" onClick={undo} disabled={undoN === 0} title={t('editor.undo')}>
               <Undo2 className="size-3.5" />
             </Button>
-            <Button size="icon-sm" variant="outline" onClick={redo} disabled={redoN === 0} title="redo (Ctrl+Shift+Z)">
+            <Button size="icon-sm" variant="outline" onClick={redo} disabled={redoN === 0} title={t('editor.redo')}>
               <Redo2 className="size-3.5" />
             </Button>
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
             <Button
               size="icon-sm"
               variant="outline"
-              title="buang perubahan belum disimpan & muat ulang halaman dari server"
-              onClick={() => {
+              title={t('editor.reload')}
+              onClick={async () => {
+                // reload drops the live canvas: confirm before throwing away
+                // unsaved lettering or manual-layer paint
+                if ((dirty || manualDirty) && !(await confirmAction(t('editor.reloadConfirm')))) return;
                 manualPageRef.current = '\u0000';
                 setRendered([]);
                 setDirty(false);
@@ -2813,16 +2924,16 @@ export default function PageEditor({
                 void load();
               }}
             >
-              <RotateCcw className="size-3.5" />
+              <History className="size-3.5" />
             </Button>
             <Button
               size="icon-sm"
               variant="secondary"
               onClick={saveEngine}
               disabled={busy}
-              title="render presisi oleh engine (shaping + balanced wrap) — hasil bisa sedikit beda dari preview"
+              title={t('editor.renderEngine')}
             >
-              <Wand2 className="size-3.5" />
+              <ScanText className="size-3.5" />
             </Button>
             <div className="relative" ref={stageMenuRef}>
               {/* ▶ runs immediately: checked stages if any, otherwise the
@@ -2836,8 +2947,8 @@ export default function PageEditor({
                 disabled={stageBusy || busy}
                 title={
                   STAGES.some((s) => stageSel[s])
-                    ? 'Jalankan tahap terpilih: ' + STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
-                    : 'Jalankan pipeline job dengan setting tersimpan (semua tahap) — buka menu Tahap untuk menjalankan sebagian tahap saja'
+                    ? t('editor.runSelected') + STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
+                    : t('editor.runPipelineTitle')
                 }
               >
                 <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
@@ -2848,7 +2959,7 @@ export default function PageEditor({
                 className="ml-1"
                 onClick={() => setStagePanel((v) => !v)}
                 disabled={busy || stageBusy}
-                title="pengaturan tahap (deteksi/OCR/terjemah/inpaint), per halaman atau semua halaman"
+                title={t('editor.stageSettings')}
               >
                 <ListChecks className="size-3.5" />
               </Button>
@@ -2860,9 +2971,9 @@ export default function PageEditor({
                   onClick={() => {
                     void fetch(`${apiUrl}/abort`, { method: 'POST' }).catch(() => {});
                   }}
-                  title="hentikan run tahap: halaman berjalan diputus, halaman berikutnya dilewati"
+                  title={t('editor.abort')}
                 >
-                  <Square className="size-3.5" />
+                  <Octagon className="size-3.5" />
                 </Button>
               )}
               {stagePanel && createPortal(
@@ -2872,16 +2983,16 @@ export default function PageEditor({
                     top: stageMenuRef.current ? Math.min(stageMenuRef.current.getBoundingClientRect().bottom + 6, window.innerHeight - 68) : 8,
                   }}>
                   <div className="font-semibold text-[11px] uppercase tracking-wide text-muted-foreground">
-                    Jalankan tahap saja
+                    {t('editor.stageTitle')}
                   </div>
                   {(
-                    [
-                      ['detect', 'Deteksi teks', 'kotak teks dari scan asli'],
-                      ['ocr', 'OCR', 'baca teks dari scan asli'],
-                      ['inpaint', 'Inpaint (hapus teks)', 'auto-deteksi kalau belum ada kotak; halaman tanpa teks dilewati'],
-                      ['translate', 'Terjemahkan', 'perlu OCR; halaman tanpa teks dilewati'],
-                      ['render', 'Render hasil (gambar)', 'cetak balon ke gambar hasil — wajib untuk ZIP/CBZ; perlu terjemahan'],
-                    ] as const
+                    ([
+                      ['detect', t('editor.stage.detect'), t('editor.stage.detectHint')],
+                      ['ocr', t('editor.stage.ocr'), t('editor.stage.ocrHint')],
+                      ['inpaint', t('editor.stage.inpaint'), t('editor.stage.inpaintHint')],
+                      ['translate', t('editor.stage.translate'), t('editor.stage.translateHint')],
+                      ['render', t('editor.stage.render'), t('editor.stage.renderHint')],
+                    ] as const)
                   ).map(([k, lbl, hint]) => (
                     <label key={k} className="flex items-center gap-2 cursor-pointer py-0.5" title={hint}>
                       <input
@@ -2902,7 +3013,7 @@ export default function PageEditor({
                         disabled={stageBusy}
                         onChange={() => setStageScope('page')}
                       />
-                      halaman ini
+                      {t('editor.scopeThis')}
                     </label>
                     <label className="flex items-center gap-1.5 cursor-pointer">
                       <input
@@ -2912,35 +3023,35 @@ export default function PageEditor({
                         disabled={stageBusy || !pageList || pageList.length < 2}
                         onChange={() => setStageScope('all')}
                       />
-                      semua halaman ({pageList?.length || 1})
+                      {t('editor.scopeAll').replace('{n}', String(pageList?.length || 1))}
                     </label>
                   </div>
                   {stageSel.translate && (
                     <label className="flex flex-col gap-1">
-                      <span className="text-muted-foreground">Model translate:</span>
+                      <span className="text-muted-foreground">{t('editor.translatorModel')}</span>
                       <select
                         value={stageTranslator}
                         disabled={stageBusy}
                         onChange={(e) => setStageTranslator(e.target.value)}
                         className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
                       >
-                        <option value="">default job</option>
+                        <option value="">{t('editor.defaultJob')}</option>
                         <option value="local_llama">Hy-MT3 (in-engine)</option>
                         <option value="custom_openai">Hy-MT3 (llama-server)</option>
-                        <option value="offline">Offline (model lama)</option>
+                        <option value="offline">Offline (legacy model)</option>
                       </select>
                     </label>
                   )}
                   {stageSel.translate && (
                     <label className="flex flex-col gap-1">
-                      <span className="text-muted-foreground">Bahasa target:</span>
+                      <span className="text-muted-foreground">{t('editor.targetLang')}</span>
                       <select
                         value={stageLang}
                         disabled={stageBusy}
                         onChange={(e) => setStageLang(e.target.value)}
                         className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
                       >
-                        <option value="">default job</option>
+                        <option value="">{t('editor.defaultJob')}</option>
                         <option value="id">Indonesia</option>
                         <option value="en">Inggris</option>
                         <option value="ja">Jepang</option>
@@ -2955,41 +3066,41 @@ export default function PageEditor({
                         disabled={stageBusy}
                         onChange={(e) => setStageProofread(e.target.checked)}
                       />
-                      <span>Koreksi otomatis (proofread) — ±2x lebih lambat</span>
+                      <span>{t('editor.proofreadSlow')}</span>
                     </label>
                   )}
                   {stageSel.translate && (
                     <label className="flex flex-col gap-1">
-                      <span className="text-muted-foreground">Kebijakan SFX:</span>
+                      <span className="text-muted-foreground">{t('editor.sfxPolicy')}</span>
                       <select
                         value={stageSfxMode}
                         disabled={stageBusy}
                         onChange={(e) => setStageSfxMode(e.target.value)}
                         className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
                       >
-                        <option value="auto">Auto — jadi romaji bila tak diterjemah</option>
-                        <option value="keep">Pertahankan teks Jepang (font stylized)</option>
-                        <option value="off">Mentah — apa adanya model</option>
+                        <option value="auto">{t('editor.sfxAuto')}</option>
+                        <option value="keep">{t('editor.sfxKeep')}</option>
+                        <option value="off">{t('editor.sfxOff')}</option>
                       </select>
                     </label>
                   )}
                   {stageSel.inpaint && (
                     <div className="flex flex-col gap-1">
                       <label className="flex flex-col gap-1">
-                        <span className="text-muted-foreground">Model inpaint:</span>
+                        <span className="text-muted-foreground">{t('editor.inpaintModel')}</span>
                         <select
                           value={stageInpaintModel}
                           disabled={stageBusy}
                           onChange={(e) => setStageInpaintModel(e.target.value)}
                           className="rounded-md border border-border bg-transparent px-2 py-1 text-[11px] text-foreground"
                         >
-                          <option value="">default job</option>
-                          <option value="lama">LaMa (cepat)</option>
-                          <option value="lama_large">LaMa Large</option>
-                          <option value="qwen_edit">Qwen Edit</option>
-                          <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
-                          <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
-                          <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
+                          <option value="">{t('editor.defaultJob')}</option>
+                          <option value="lama">{t('editor.lamaFast')}</option>
+                          <option value="lama_large">{t('editor.lamaLarge')}</option>
+                          <option value="qwen_edit">{t('editor.qwenEdit')}</option>
+                          <option value="qwen_edit_uncensored">{t('editor.qwenUncensored')}</option>
+                          <option value="flux2_klein">{t('editor.flux2')}</option>
+                          <option value="flux3_klein">{t('editor.flux3')}</option>
                         </select>
                       </label>
                       {stageInpaintModel === '' && (
@@ -2999,16 +3110,16 @@ export default function PageEditor({
                               ? 'text-[10px] font-medium text-red-600 dark:text-red-400'
                               : 'text-[10px] text-muted-foreground'
                           }
-                          title="Model inpaint yang tersimpan di project (snapshot saat impor), dipakai kalau pilih 'default job'. Ganti permanen: Settings → inpaint → impor ulang project, atau pilih model eksplisit di sini."
+                          title={t('editor.savedInpaintTitle')}
                         >
-                          run Tahap ⇒ {jobInpainter ?? '…'}
+                          {t('editor.runStagePrefix')}{jobInpainter ?? '…'}
                           {/qwen|flux|diffusion/i.test(jobInpainter || '')
-                            ? ' — LAMBAT (±1 mnt/hal), pilih LaMa di sini!'
+                            ? t('editor.slowWarn')
                             : ''}
                         </span>
                       )}
                       {fillPrompt.trim() && (
-                        <span className="text-muted-foreground">· prompt: &quot;{fillPrompt.trim().slice(0, 40)}&quot;</span>
+                        <span className="text-muted-foreground">{t('editor.promptPrefix')}&quot;{fillPrompt.trim().slice(0, 40)}&quot;</span>
                       )}
                     </div>
                   )}
@@ -3020,12 +3131,12 @@ export default function PageEditor({
                       disabled={stageBusy || busy}
                     >
                       <Play className={`size-3.5 ${stageBusy ? 'animate-pulse' : ''}`} />
-                      Jalankan {STAGES.some((s) => stageSel[s])
+                      {t('editor.run')} {STAGES.some((s) => stageSel[s])
                         ? STAGES.filter((s) => stageSel[s]).map(stageLabel).join(' → ')
-                        : 'pipeline job (semua tahap, setting job)'}
+                        : t('editor.runAllPipeline')}
                     </Button>
                     <div className="text-[10px] text-muted-foreground">
-                      Tanpa centang = pipeline job dengan setting tersimpan. Menu ini tertutup otomatis saat tahap mulai jalan.
+                      {t('editor.noCheckNote')}
                     </div>
                   </div>
                 </div>, document.body
@@ -3037,9 +3148,9 @@ export default function PageEditor({
               variant="outline"
               onClick={exportPsd}
               disabled={busy}
-              title="unduh PSD berlapis: background + 1 layer per teks + composite"
+              title={t('editor.psd')}
             >
-              <Download className="size-3.5" />
+              <Layers className="size-3.5" />
             </Button>
             {onDownload && kind === 'batch' && (
               <>
@@ -3047,7 +3158,7 @@ export default function PageEditor({
                   size="sm"
                   variant="outline"
                   onClick={() => onDownload(`/translations/batch/${jobId}/result`, `translated-${jobId.slice(0, 8)}.zip`)}
-                  title="unduh semua halaman hasil (ZIP)"
+                  title={t('editor.downloadAll') + ' (ZIP)'}
                 >
                   ZIP
                 </Button>
@@ -3055,7 +3166,7 @@ export default function PageEditor({
                   size="sm"
                   variant="outline"
                   onClick={() => onDownload(`/translations/batch/${jobId}/result.cbz`, `translated-${jobId.slice(0, 8)}.cbz`)}
-                  title="unduh semua halaman hasil (CBZ)"
+                  title={t('editor.downloadAll') + ' (CBZ)'}
                 >
                   CBZ
                 </Button>
@@ -3075,17 +3186,38 @@ export default function PageEditor({
                     `${page}-translated.png`,
                   );
                 }}
-                title="unduh halaman hasil (PNG)"
+                title={t('editor.downloadPage')}
               >
                 PNG
               </Button>
             )}
             <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+            {!expHidden && (
+              // ONE button for the whole experimental workspace: references,
+              // characters/outfits and colouring are tabs inside the overlay
+              // (the per-page quick colourize button was dropped 2026-12-29 —
+              // colouring is driven from the workspace, not the canvas).
+              <Button
+                size="icon-sm"
+                variant="outline"
+                onClick={openVisual}
+                title={`${t('ws.title')} · ${t('exp.badge')}`}
+                aria-label={`${t('ws.title')} · ${t('exp.badge')}`}
+              >
+                <span className="relative">
+                  <Sparkles className="size-3.5 text-fuchsia-500" />
+                  <span
+                    className="absolute -right-1 -top-1 size-1.5 rounded-full bg-amber-500"
+                    aria-hidden
+                  />
+                </span>
+              </Button>
+            )}
             <Button
               size="icon-sm"
               onClick={saveAll}
               disabled={busy}
-              title={busy ? 'menyimpan…' : 'simpan SEMUA halaman yang diedit — halaman yang ditinggalkan juga tersimpan otomatis saat pindah'}
+              title={busy ? t('editor.saving') : t('editor.saveAll')}
             >
               <Save className={`size-3.5 ${busy ? 'animate-pulse' : ''}`} />
             </Button>
@@ -3180,9 +3312,16 @@ export default function PageEditor({
               </div>
             )}
             {toast.sub && <div className="mt-1 text-xs text-muted-foreground">{toast.sub}</div>}
-            {toast.pct === undefined && (
+            {toast.pct !== undefined && (
               <div className="mt-2 h-1 w-full overflow-hidden rounded bg-muted">
-                <div className="h-full rounded bg-primary transition-[width] duration-700" style={{ width: `${toast.pct}%` }} />
+                <div className="h-full rounded bg-primary transition-[width] duration-700" style={{ width: `${Math.max(0, Math.min(100, toast.pct))}%` }} />
+              </div>
+            )}
+            {toast.pct === undefined && (
+              // no percentage known (colouring / inpaint / download): show an
+              // indeterminate stripe instead of a bar that reads as 100%
+              <div className="mt-2 h-1 w-full overflow-hidden rounded bg-muted">
+                <div className="h-full w-1/3 animate-pulse rounded bg-primary/60" />
               </div>
             )}
           </div>, document.body
@@ -3216,22 +3355,22 @@ export default function PageEditor({
               >
                 <option value="lama_large">LaMa Large</option>
                 <option value="auto">Auto (router)</option>
-                <option value="lama">LaMa (cepat)</option>
+                <option value="lama">{t('editor.lamaFast')}</option>
                 <option value="lama_mpe">LaMa MPE</option>
-                <option value="qwen_edit">Qwen Edit</option>
+                <option value="qwen_edit">{t('editor.qwenEdit')}</option>
                 <option value="flux2_klein">FLUX.2 klein</option>
               </select>
               <Button size="sm" disabled={busy} onClick={() => void reinpaintRegion(routeSel)}>
-                {busy ? 'memproses…' : 'Re-inpaint region'}
+                {busy ? t('editor.processing') : t('editor.reinpaintBtn')}
               </Button>
             </div>
             <p className="text-[10px] text-muted-foreground mt-1.5">
-              mask = persis kotak region (tanpa pelebaran); pilihan manual selalu menang atas router
+              {t('editor.reinpaintHint')}
             </p>
           </div>, document.body
         )}
         {dirty && !busy && (
-          <p className="text-xs text-amber-600">ada perubahan belum dirender</p>
+          <p className="text-xs text-amber-600">{t('editor.unsaved')}</p>
         )}
         {/* right-click menu: the browser/webview menu is suppressed on the
             canvas, so every canvas-relevant action lives here too */}
@@ -3245,9 +3384,9 @@ export default function PageEditor({
             }}
           >
             {[
-              { label: 'Urungkan', key: 'Ctrl+Z', dis: undoN === 0, fn: () => { void undo(); } },
-              { label: 'Ulangi', key: 'Ctrl+Shift+Z', dis: redoN === 0, fn: () => { void redo(); } },
-              { label: 'Jalankan sebagian tahap…', key: '', fn: () => setStagePanel(true) },
+              { label: t('editor.ctx.undo'), key: 'Ctrl+Z', dis: undoN === 0, fn: () => { void undo(); } },
+              { label: t('editor.ctx.redo'), key: 'Ctrl+Shift+Z', dis: redoN === 0, fn: () => { void redo(); } },
+              { label: t('editor.ctx.runSome'), key: '', fn: () => setStagePanel(true) },
             ].map((it) => (
               <button
                 key={it.label}
@@ -3266,13 +3405,13 @@ export default function PageEditor({
             {hasSel && (
               <>
                 {[
-                  { label: 'Salin seleksi', key: 'Ctrl+C', icon: <Copy className="size-3.5 text-sky-500" />, fn: () => void copySelection() },
-                  { label: 'Potong seleksi', key: 'Ctrl+X', icon: <Scissors className="size-3.5 text-sky-500" />, fn: () => void cutSelection() },
-                  { label: 'Hapus isi seleksi', key: 'Del', icon: <CircleOff className="size-3.5 text-rose-500" />, fn: deleteSelected },
-                  { label: 'Isi warna seleksi', key: '', icon: <PaintBucket className="size-3.5 text-amber-500" />, fn: fillSelectionColor },
-                  { label: 'Balik seleksi', key: '', icon: <RotateCcw className="size-3.5 text-neutral-400" />, fn: invertSel },
-                  { label: 'Simpan mask seleksi', key: '', icon: <Download className="size-3.5 text-neutral-400" />, fn: exportSelMask },
-                  { label: 'Generative Fill…', key: '', icon: <Wand2 className="size-3.5 text-violet-500" />, fn: () => setGenPanelOpen(true) },
+                  { label: t('editor.ctx.copy'), key: 'Ctrl+C', icon: <Copy className="size-3.5 text-sky-500" />, fn: () => void copySelection() },
+                  { label: t('editor.ctx.cut'), key: 'Ctrl+X', icon: <Scissors className="size-3.5 text-sky-500" />, fn: () => void cutSelection() },
+                  { label: t('editor.ctx.delete'), key: 'Del', icon: <CircleOff className="size-3.5 text-rose-500" />, fn: deleteSelected },
+                  { label: t('editor.ctx.fillColor'), key: '', icon: <PaintBucket className="size-3.5 text-amber-500" />, fn: fillSelectionColor },
+                  { label: t('editor.ctx.invert'), key: '', icon: <RotateCcw className="size-3.5 text-neutral-400" />, fn: invertSel },
+                  { label: t('editor.ctx.saveMask'), key: '', icon: <FileImage className="size-3.5 text-neutral-400" />, fn: exportSelMask },
+                  { label: t('editor.ctx.genFill'), key: '', icon: <Sparkles className="size-3.5 text-violet-500" />, fn: () => setGenPanelOpen(true) },
                 ].map((it) => (
                   <button
                     key={it.label}
@@ -3293,7 +3432,7 @@ export default function PageEditor({
               className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
               <ClipboardPaste className="size-3.5 text-sky-500" />
-              Tempel ke kanvas
+              {t('editor.ctx.paste')}
               <span className="ml-auto text-[10px] text-neutral-400">Ctrl+V</span>
             </button>
             {mode === 'brush' && hasSel && (
@@ -3303,7 +3442,7 @@ export default function PageEditor({
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
                 <Check className="size-3.5 text-emerald-500" />
-                Terapkan coretan (tambal LaMa)
+                {t('editor.ctx.applyBrush')}
               </button>
             )}
             {(hasSel || fillRects.length > 0) && (
@@ -3313,26 +3452,26 @@ export default function PageEditor({
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
                 <X className="size-3.5 text-neutral-400" />
-                Bersihkan seleksi
+                {t('editor.ctx.clearSel')}
                 <span className="ml-auto text-[10px] text-neutral-400">Ctrl+D</span>
               </button>
             )}
             <div className="my-1 border-t" />
             {[
-              { label: 'Mode edit teks', m: 'edit' as const, key: 'V', fn: () => setMode('edit') },
-              { label: 'Coretan inpaint', m: 'brush' as const, key: 'B', fn: () => setMode('brush') },
-              { label: 'Kuas manual (layer)', m: 'paint' as const, key: 'J', fn: () => setMode('paint') },
-              { label: 'Penghapus manual', m: 'eraser' as const, key: 'E', fn: () => setMode('eraser') },
-              { label: 'Ambil warna', m: 'picker' as const, key: 'I', fn: () => setMode('picker') },
-              { label: 'Seleksi kotak', m: 'rect' as const, key: 'R', fn: () => setMode('rect') },
-              { label: 'Seleksi elips', m: 'ellipse' as const, key: 'U', fn: () => setMode('ellipse') },
-              { label: 'Sihir seleksi warna', m: 'wand' as const, key: 'W', fn: () => setMode('wand') },
-              { label: 'Lasso bebas', m: 'lasso' as const, key: 'L', fn: () => setMode('lasso') },
-              { label: 'Lasso poligonal', m: 'poly' as const, key: 'P', fn: () => { setMode('poly'); setPolyPts([]); } },
-              { label: 'Seleksi cepat', m: 'quick' as const, key: 'Q', fn: () => setMode('quick') },
-              { label: 'Seleksi teks/gelembung', m: 'tsel' as const, key: 'T', fn: () => setMode('tsel') },
-              { label: 'Kotak generative fill', m: 'fill' as const, key: '', fn: () => setMode('fill') },
-              { label: 'Kotak teks baru', m: 'marquee' as const, key: 'M', fn: () => setMode('marquee') },
+              { label: t('editor.ctx.mode.edit'), m: 'edit' as const, key: 'V', fn: () => setMode('edit') },
+              { label: t('editor.ctx.mode.brush'), m: 'brush' as const, key: 'B', fn: () => setMode('brush') },
+              { label: t('editor.ctx.mode.paint'), m: 'paint' as const, key: 'J', fn: () => setMode('paint') },
+              { label: t('editor.ctx.mode.eraser'), m: 'eraser' as const, key: 'E', fn: () => setMode('eraser') },
+              { label: t('editor.ctx.mode.picker'), m: 'picker' as const, key: 'I', fn: () => setMode('picker') },
+              { label: t('editor.ctx.mode.rect'), m: 'rect' as const, key: 'R', fn: () => setMode('rect') },
+              { label: t('editor.ctx.mode.ellipse'), m: 'ellipse' as const, key: 'U', fn: () => setMode('ellipse') },
+              { label: t('editor.ctx.mode.wand'), m: 'wand' as const, key: 'W', fn: () => setMode('wand') },
+              { label: t('editor.ctx.mode.lasso'), m: 'lasso' as const, key: 'L', fn: () => setMode('lasso') },
+              { label: t('editor.ctx.mode.poly'), m: 'poly' as const, key: 'P', fn: () => { setMode('poly'); setPolyPts([]); } },
+              { label: t('editor.ctx.mode.quick'), m: 'quick' as const, key: 'Q', fn: () => setMode('quick') },
+              { label: t('editor.ctx.mode.tsel'), m: 'tsel' as const, key: 'T', fn: () => setMode('tsel') },
+              { label: t('editor.ctx.mode.fill'), m: 'fill' as const, key: '', fn: () => setMode('fill') },
+              { label: t('editor.ctx.mode.marquee'), m: 'marquee' as const, key: 'M', fn: () => setMode('marquee') },
             ].map((it) => (
               <button
                 key={it.label}
@@ -3352,7 +3491,7 @@ export default function PageEditor({
                 className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
                 {showOrig ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                {showOrig ? 'Sembunyikan scan asli' : 'Tampilkan scan asli'}
+                {showOrig ? t('editor.ctx.hideOrig') : t('editor.ctx.showOrig')}
               </button>
             )}
             <button
@@ -3360,7 +3499,7 @@ export default function PageEditor({
               onClick={() => { fitWidth(); setCtxMenu(null); }}
               className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
-              Pas lebar
+              {t('editor.ctx.fitWidth')}
               <span className="text-[10px] text-neutral-400">0</span>
             </button>
             <div className="my-1 border-t" />
@@ -3369,7 +3508,7 @@ export default function PageEditor({
               onClick={() => { setCtxMenu(null); void saveAll(); }}
               className="w-full flex items-center justify-between gap-4 px-3 py-1.5 text-left hover:bg-neutral-100 dark:hover:bg-neutral-800"
             >
-              Simpan
+              {t('editor.ctx.save')}
               <span className="text-[10px] text-neutral-400">Ctrl+S</span>
             </button>
           </div>, document.body
@@ -3429,7 +3568,7 @@ export default function PageEditor({
                   const b = blockHitPoint(pt);
                   if (b) selectBlocks([b], e.altKey ? 'sub' : e.shiftKey ? 'add' : selOp);
                   else {
-                    setToast({ text: 'Tidak ada teks di titik itu', sub: 'klik kotak teks, atau tombol "Semua teks" di panel' });
+                    setToast({ text: t('editor.toast.noTextHere'), sub: t('editor.toast.noTextHereSub') });
                     setTimeout(() => setToast(null), 2200);
                   }
                 }
@@ -3577,7 +3716,7 @@ export default function PageEditor({
                   onPointerDown={(e) => startRectDrag(e, ri, c)}
                   onPointerMove={moveRectDrag}
                   onPointerUp={endRectDrag}
-                  title="tarik untuk ubah ukuran kotak"
+                  title={t('editor.fill.handle')}
                   className={`absolute size-3.5 border-violet-500 ${
                     c === 'nw' ? 'top-[-3px] left-[-3px] border-t-2 border-l-2 cursor-nw-resize'
                     : c === 'ne' ? 'top-[-3px] right-[-3px] border-t-2 border-r-2 cursor-ne-resize'
@@ -3590,7 +3729,7 @@ export default function PageEditor({
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => { e.stopPropagation(); setFillRects((rs) => rs.filter((_, j) => j !== ri)); }}
-                title="hapus kotak ini"
+                title={t('editor.fill.delRect')}
                 className="absolute -top-6 right-0 rounded bg-violet-600 text-white p-0.5"
               >
                 <X className="size-3" />
@@ -3661,7 +3800,7 @@ export default function PageEditor({
                 key={'r' + i}
                 className="absolute border border-dashed border-amber-500 pointer-events-none"
                 style={{ left: r.x * scale, top: r.y * scale, width: r.w * scale, height: r.h * scale }}
-                title="area yang benar-benar dirender engine"
+                title={t('editor.route.renderArea')}
               />
             ))}
           {/* P5 route overlay: per-region escalation records from the engine's
@@ -3698,7 +3837,7 @@ export default function PageEditor({
               </div>
               {route.tiered && (
                 <div className="text-neutral-400">
-                  model-free: {route.tiered.filled} region terisi, {route.tiered.left} ke model
+                  {t('editor.route.tiered').replace('{filled}', String(route.tiered.filled)).replace('{left}', String(route.tiered.left))}
                 </div>
               )}
               {route.evaluation ? (
@@ -3723,7 +3862,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode('edit'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'edit' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="mode pilih/geser teks (V)"
+            title={t('editor.tool.edit')}
           >
             <MousePointer2 className="size-4" />
           </button>
@@ -3731,7 +3870,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'brush' ? 'edit' : 'brush'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'brush' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="lukis coretan untuk tambal cepat (LaMa)"
+            title={t('editor.tool.brush')}
           >
             <Paintbrush className="size-4" />
           </button>
@@ -3739,15 +3878,15 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'fill' ? 'edit' : 'fill'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'fill' ? 'bg-violet-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="generative fill: tarik kotak pada area yang mau digambar ulang model"
+            title={t('editor.tool.fill')}
           >
-            <Wand2 className="size-4" />
+            <Sparkles className="size-4" />
           </button>
           <button
             type="button"
             onClick={() => { setMode(mode === 'paint' ? 'edit' : 'paint'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'paint' ? 'bg-amber-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="kuas manual: cat di layer manual non-destruktif, di bawah teks (J)"
+            title={t('editor.tool.paint')}
           >
             <Brush className="size-4" />
           </button>
@@ -3755,7 +3894,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'eraser' ? 'edit' : 'eraser'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'eraser' ? 'bg-pink-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="penghapus manual: hapus coretan layer manual, piksel di bawahnya muncul lagi (E)"
+            title={t('editor.tool.eraser')}
           >
             <Eraser className="size-4" />
           </button>
@@ -3763,7 +3902,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'picker' ? 'edit' : 'picker'); dragPt.current = null; }}
             className={`relative w-8 h-8 rounded-md flex items-center justify-center ${mode === 'picker' ? 'bg-cyan-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title={`eyedropper: ambil warna piksel gambar sebagai warna kuas (I) — warna aktif: ${brushColor}`}
+            title={t('editor.tool.picker').replace('{color}', brushColor)}
           >
             <Pipette className="size-4" />
             {/* live swatch: the color the eyedropper last picked */}
@@ -3779,7 +3918,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'rect' ? 'edit' : 'rect'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'rect' ? 'bg-indigo-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi kotak (marquee): tarik area; hanya menyeleksi (R)"
+            title={t('editor.tool.rect')}
           >
             <Square className="size-4" />
           </button>
@@ -3787,7 +3926,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'ellipse' ? 'edit' : 'ellipse'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'ellipse' ? 'bg-indigo-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi elips: tarik area; hanya menyeleksi (U)"
+            title={t('editor.tool.ellipse')}
           >
             <Circle className="size-4" />
           </button>
@@ -3795,7 +3934,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'marquee' ? 'edit' : 'marquee'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'marquee' ? 'bg-sky-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="tarik kotak untuk membuat kotak teks baru (M)"
+            title={t('editor.tool.marquee')}
           >
             <SquareDashed className="size-4" />
           </button>
@@ -3803,7 +3942,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'lasso' ? 'edit' : 'lasso'); dragPt.current = null; setLassoPath(null); lassoRef.current = []; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'lasso' ? 'bg-violet-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="lasso bebas: gambar bentuk mengelilingi area seleksi (L)"
+            title={t('editor.tool.lasso')}
           >
             <Lasso className="size-4" />
           </button>
@@ -3811,7 +3950,7 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'poly' ? 'edit' : 'poly'); dragPt.current = null; setPolyPts([]); setCursorPt(null); }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'poly' ? 'bg-violet-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="lasso poligonal: klik titik kelilingi area; Enter atau klik titik pertama menutup (P)"
+            title={t('editor.tool.poly')}
           >
             <Pentagon className="size-4" />
           </button>
@@ -3819,23 +3958,23 @@ export default function PageEditor({
             type="button"
             onClick={() => { setMode(mode === 'quick' ? 'edit' : 'quick'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'quick' ? 'bg-fuchsia-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi cepat: tekan lalu geser di atas area; seleksi tumbuh berhenti di tepi kontras (Q)"
+            title={t('editor.tool.quick')}
           >
-            <WandSparkles className="size-4" />
+            <MousePointerClick className="size-4" />
           </button>
           <button
             type="button"
             onClick={() => { setMode(mode === 'wand' ? 'edit' : 'wand'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'wand' ? 'bg-rose-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="tongkat sihir: klik warna untuk menyeleksi area sewarna (tekan Shift untuk menambah)"
+            title={t('editor.tool.wand')}
           >
-            <Sparkles className="size-4" />
+            <Wand2 className="size-4" />
           </button>
           <button
             type="button"
             onClick={() => { setMode(mode === 'tsel' ? 'edit' : 'tsel'); dragPt.current = null; }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${mode === 'tsel' ? 'bg-teal-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="seleksi teks: klik kotak/gelembung teks untuk menyeleksi areanya (T)"
+            title={t('editor.tool.tsel')}
           >
             <TextSelect className="size-4" />
           </button>
@@ -3844,25 +3983,16 @@ export default function PageEditor({
             type="button"
             onClick={() => { setRouteOn((v) => !v); setRouteSel(null); }}
             className={`w-8 h-8 rounded-md flex items-center justify-center ${routeOn ? 'bg-amber-600 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="tampilkan overlay keputusan routing inpaint (wilayah yang di-escalate/diperbaiki router)"
+            title={t('editor.tool.route')}
           >
             <RouteIcon className="size-4" />
-          </button>
-          <button
-            type="button"
-            onClick={undo}
-            disabled={undoN === 0}
-            className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
-            title="undo"
-          >
-            <Undo2 className="size-4" />
           </button>
           <button
             type="button"
             onClick={() => setShowOrig((v) => !v)}
             disabled={!origName}
             className={`w-8 h-8 rounded-md flex items-center justify-center disabled:opacity-30 ${showOrig ? 'bg-amber-500 text-white' : 'text-neutral-200 hover:bg-neutral-700'}`}
-            title="bandingkan dengan scan asli (tanpa inpaint/teks)"
+            title={t('editor.tool.showOrig')}
           >
             <Eye className="size-4" />
           </button>
@@ -3878,7 +4008,7 @@ export default function PageEditor({
                 onClick={mode === 'fill' ? generativeFill : applyBrush}
                 disabled={busy || (mode === 'fill' ? !hasSel && !fillRects.length : !hasSel)}
                 className="w-8 h-8 rounded-md flex items-center justify-center bg-emerald-600 text-white disabled:opacity-30"
-                title={mode === 'fill' ? 'jalankan generative fill pada kotak/seleksi' : 'tambal coretan dengan LaMa'}
+                title={mode === 'fill' ? t('editor.tool.apply') : t('editor.tool.applyBrush')}
               >
                 {busy ? '…' : <Check className="size-4" />}
               </button>
@@ -3887,7 +4017,7 @@ export default function PageEditor({
                 onClick={clearBrush}
                 disabled={!hasSel && !fillRects.length}
                 className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
-                title="bersihkan coretan/kotak"
+                title={t('editor.tool.clear')}
               >
                 <X className="size-4" />
               </button>
@@ -3900,7 +4030,7 @@ export default function PageEditor({
                 type="button"
                 onClick={clearBrush}
                 className="w-8 h-8 rounded-md flex items-center justify-center text-neutral-200 hover:bg-neutral-700"
-                title="bersihkan seleksi (Ctrl+D)"
+                title={t('editor.tool.clearSel')}
               >
                 <X className="size-4" />
               </button>
@@ -3918,29 +4048,29 @@ export default function PageEditor({
             style={{ left: 56, bottom: 12 }}
           >
             <div className="flex items-baseline justify-between">
-              <span className="font-semibold text-[12px]">Seleksi</span>
+              <span className="font-semibold text-[12px]">{t('editor.selPanel')}</span>
               <span className={hasSel ? 'text-indigo-600 dark:text-indigo-400' : 'text-neutral-500'}>
-                {hasSel ? 'area terpilih aktif' : 'belum ada seleksi'}
+                {hasSel ? t('editor.selActive') : t('editor.selNone')}
               </span>
             </div>
             <span className="text-neutral-500">
               {mode === 'rect'
-                ? 'Tarik kotak untuk menyeleksi; Shift/Alt saat lepas = tambah/kurangi. Seleksi bisa dipakai untuk banyak operasi — bukan hanya fill.'
+                ? t('editor.hint.rect')
                 : mode === 'ellipse'
-                ? 'Tarik elips untuk menyeleksi; Shift/Alt saat lepas = tambah/kurangi.'
+                ? t('editor.hint.ellipse')
                 : mode === 'wand'
-                ? 'Klik area untuk menyeleksi warna serupa; Shift/Alt+klik menambah/mengurangi.'
+                ? t('editor.hint.wand')
                 : mode === 'lasso'
-                ? 'Gambar bentuk bebas mengelilingi area; lepas pen untuk menutup bentuk.'
+                ? t('editor.hint.lasso')
                 : mode === 'poly'
-                ? 'Klik titik-titik mengelilingi area. Enter atau klik titik pertama menutup bentuk; Escape membatalkan.'
+                ? t('editor.hint.poly')
                 : mode === 'quick'
-                ? 'Tekan lalu geser kuas di atas area — seleksi tumbuh otomatis sampai tepi kontras. Alt = kurangi.'
-                : 'Klik kotak atau gelembung teks untuk menyeleksi areanya; tombol "Semua teks" memilih seluruh lettering halaman.'}
+                ? t('editor.hint.quick')
+                : t('editor.hint.tsel')}
             </span>
             {(mode === 'wand' || mode === 'quick') && (
               <label className="flex items-center gap-2">
-                <span className="text-neutral-500 shrink-0">Toleransi {wandTol}</span>
+                <span className="text-neutral-500 shrink-0">{t('editor.tolerance')} {wandTol}</span>
                 <input
                   type="range" min={5} max={90} value={wandTol}
                   onChange={(e) => setWandTol(Number(e.target.value))}
@@ -3949,7 +4079,7 @@ export default function PageEditor({
               </label>
             )}
             <div className="flex gap-1">
-              {([['replace', 'Ganti'], ['add', 'Tambah'], ['sub', 'Kurangi'], ['int', 'Iris']] as [SelOp, string][]).map(([k, l]) => (
+              {([['replace', t('editor.selop.replace')], ['add', t('editor.selop.add')], ['sub', t('editor.selop.sub')], ['int', t('editor.selop.int')]] as [SelOp, string][]).map(([k, l]) => (
                 <button
                   key={k}
                   type="button"
@@ -3961,7 +4091,7 @@ export default function PageEditor({
               ))}
             </div>
             <label className="flex items-center gap-2">
-              <span className="text-neutral-500 shrink-0 w-32">Pertumbuhan {selGrow > 0 ? '+' : ''}{selGrow}px</span>
+              <span className="text-neutral-500 shrink-0 w-32">{t('editor.selGrowWord')} {selGrow > 0 ? '+' : ''}{selGrow}px</span>
               <input
                 type="range" min={-16} max={16} value={selGrow}
                 onChange={(e) => setSelGrow(Number(e.target.value))}
@@ -3969,7 +4099,7 @@ export default function PageEditor({
               />
             </label>
             <label className="flex items-center gap-2">
-              <span className="text-neutral-500 shrink-0 w-32">Tepi {selFeather === 0 ? 'keras' : `lunak ${selFeather}px`}</span>
+              <span className="text-neutral-500 shrink-0 w-32">{t('editor.selFeatherWord')} {selFeather === 0 ? t('editor.edgeHard') : `${t('editor.edgeSoft')} ${selFeather}px`}</span>
               <input
                 type="range" min={0} max={16} value={selFeather}
                 onChange={(e) => setSelFeather(Number(e.target.value))}
@@ -3983,7 +4113,7 @@ export default function PageEditor({
                 disabled={!hasSel}
                 className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
-                Balik seleksi
+                {t('editor.selInvert')}
               </button>
               <button
                 type="button"
@@ -3991,7 +4121,7 @@ export default function PageEditor({
                 disabled={!hasSel && !fillRects.length}
                 className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
-                Bersihkan
+                {t('editor.selClearBtn')}
               </button>
               {mode === 'tsel' && (
                 <button
@@ -4000,19 +4130,19 @@ export default function PageEditor({
                   disabled={!blocks.length}
                   className="flex-1 rounded border px-1 py-1 disabled:opacity-30 hover:bg-neutral-100 dark:hover:bg-neutral-800"
                 >
-                  Semua teks
+                {t('editor.selAllText')}
                 </button>
               )}
             </div>
             <div className="border-t my-0.5" />
-            <span className="text-neutral-500">Operasi pada seleksi:</span>
+            <span className="text-neutral-500">{t('editor.selOpsTitle')}</span>
             <div className="flex flex-wrap gap-1">
               {[
-                ['Salin', () => void copySelection(), !hasSel],
-                ['Potong', () => void cutSelection(), !hasSel],
-                ['Tempel', () => void pasteToCanvas(), false],
-                ['Hapus isi', deleteSelected, !hasSel || busy],
-                ['Isi warna', fillSelectionColor, !hasSel],
+                [t('editor.op.copy'), () => void copySelection(), !hasSel],
+                [t('editor.op.cut'), () => void cutSelection(), !hasSel],
+                [t('editor.op.paste'), () => void pasteToCanvas(), false],
+                [t('editor.op.erase'), deleteSelected, !hasSel || busy],
+                [t('editor.op.fill'), fillSelectionColor, !hasSel],
               ].map(([l, fn, dis]) => (
                 <button
                   key={l as string}
@@ -4031,9 +4161,9 @@ export default function PageEditor({
               disabled={(!hasSel && !fillRects.length) || busy}
               className="rounded-md border border-violet-500 text-violet-600 dark:text-violet-400 px-2 py-1.5 font-medium disabled:opacity-30"
             >
-              Generative Fill…
+              {t('editor.ctx.genFill')}
             </button>
-            <span className="text-neutral-500">Shift = tambah, Alt = kurangi, Ctrl+D kosongkan, Ctrl+A semua. Pertumbuhan & tepi baked saat operasi dijalankan.</span>
+            <span className="text-neutral-500">{t('editor.stripNote')}</span>
           </div>
         )}
         {/* ---- Generative Fill: operation panel ------------------------------
@@ -4048,7 +4178,7 @@ export default function PageEditor({
           >
             <div
               className="flex items-center justify-between gap-2 cursor-move select-none"
-              title="tarik untuk memindah panel"
+              title={t('editor.fill.dragPanel')}
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 const ox = panelPos?.x ?? 56;
@@ -4069,17 +4199,17 @@ export default function PageEditor({
               }}
               onPointerUp={() => { panelDrag.current = null; }}
             >
-              <span className="font-semibold text-[12px]">Generative fill</span>
+              <span className="font-semibold text-[12px]">{t('editor.fill.title')}</span>
               <span className="flex items-center gap-1.5">
                 <span className={hasSel || fillRects.length ? 'text-violet-600 dark:text-violet-400' : 'text-neutral-500'}>
-                  {fillRects.length ? `${fillRects.length} kotak` : ''}
+                  {fillRects.length ? t('editor.fill.rects').replace('{n}', String(fillRects.length)) : ''}
                   {fillRects.length && hasSel ? ' + ' : ''}
-                  {hasSel ? 'seleksi aktif' : ''}
-                  {!fillRects.length && !hasSel ? 'belum ada seleksi' : ''}
+                  {hasSel ? t('editor.selActive') : ''}
+                  {!fillRects.length && !hasSel ? t('editor.selNone') : ''}
                 </span>
                 <button
                   type="button"
-                  title="tutup panel"
+                  title={t('editor.fill.close')}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => { if (mode === 'fill') setMode('edit'); setGenPanelOpen(false); }}
                   className="text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200"
@@ -4090,8 +4220,8 @@ export default function PageEditor({
             </div>
             <span className="text-neutral-500">
               {mode === 'fill'
-                ? 'Tarik kotak pada area yang mau digambar ulang. Kotak bisa digeser, dipoles lewat siku di tiap sudut, atau dihapus satu-satu. Seleksi dari alat seleksi mana pun ikut dipakai sebagai mask.'
-                : 'Model generatif menggambar ulang AREA SELEKSI AKTIF — mask dari alat seleksi mana pun. Seleksi tetap bisa dipakai untuk operasi lain; fill tidak memilikinya.'}
+                ? t('editor.fill.hintRect')
+                : t('editor.fill.hintSel')}
             </span>
             <label className="flex flex-col gap-1">
               <span className="text-neutral-500">Model</span>
@@ -4100,43 +4230,31 @@ export default function PageEditor({
                 onChange={(e) => setFillModel(e.target.value)}
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 text-[11px]"
               >
-                <option value="flux2_klein">FLUX.2-klein (terbaik, ~1 mnt)</option>
-                <option value="flux3_klein">FLUX.3-klein (edit model, belum di-A/B)</option>
-                <option value="qwen_edit_uncensored">Qwen Edit Uncensored</option>
-                <option value="qwen_edit">Qwen Edit</option>
-                <option value="lama">LaMa (cepat)</option>
-                <option value="lama_large">LaMa Large (lebih rapi, masih cepat)</option>
+                <option value="flux2_klein">{t('editor.flux2')}</option>
+                <option value="flux3_klein">{t('editor.flux3')}</option>
+                <option value="qwen_edit_uncensored">{t('editor.qwenUncensored')}</option>
+                <option value="qwen_edit">{t('editor.qwenEdit')}</option>
+                <option value="lama">{t('editor.lamaFast')}</option>
+                <option value="lama_large">{t('editor.fill.lamaLarge')}</option>
                 <option value="lama_mpe">LaMa MPE</option>
               </select>
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-neutral-500">Prompt (opsional)</span>
+              <span className="text-neutral-500">{t('editor.fill.prompt')}</span>
               <textarea
                 value={fillPrompt}
                 onChange={(e) => setFillPrompt(e.target.value)}
                 rows={2}
-                placeholder="kosong = default: hapus sensor, isi background"
+                placeholder={t('editor.fill.promptPh')}
                 className="border rounded px-1.5 py-1 bg-white text-neutral-900 placeholder:text-neutral-500 text-[11px] resize-none"
               />
               {fillModel.startsWith('flux2') && (
                 <div className="flex flex-col gap-0.5 text-[10px] text-neutral-500">
-                  <span>
-                    Untuk Flux2-klein sebaiknya dikosongkan — prompt bebas bisa
-                    melemahkan LoRA penghapus bar.
-                  </span>
+                  <span>{t('editor.fill.flux2Note')}</span>
                   <span
-                    title={
-                      'Folder data Suiren:\n' +
-                      'Linux: ~/.local/share/id.shemhazai.suiren-translate/models/inpainter/flux2_klein/\n' +
-                      'Windows: %APPDATA%\\id.shemhazai.suiren-translate\\models\\inpainter\\flux2_klein\\\n' +
-                      'Nama file harus diawali "flux_klein_nsfw" dan berakhiran .safetensors (contoh: flux_klein_nsfw_v2.safetensors). LoRA harus yang dilatih untuk Flux.2-Klein 9B.'
-                    }
+                    title={t('editor.fill.loraPath')}
                   >
-                    LoRA anatomi (opsional, untuk menggambar ulang bagian yang
-                    tersensor): taruh file flux_klein_nsfw*.safetensors di
-                    folder data Suiren → models/inpainter/flux2_klein/. Jika
-                    ada, otomatis dipakai; tanpa file ini Suiren hanya
-                    menghapus bar.
+                    {t('editor.fill.loraNote')}
                   </span>
                 </div>
               )}
@@ -4148,23 +4266,23 @@ export default function PageEditor({
                 disabled={(!hasSel && !fillRects.length) || busy}
                 className="flex-1 rounded-md bg-emerald-600 text-white px-2 py-1.5 font-medium disabled:opacity-30"
               >
-                {busy ? 'Memproses…' : 'Terapkan fill'}
+                {busy ? t('editor.stageBusy') : t('editor.fill.apply')}
               </button>
               <button
                 type="button"
                 onClick={() => setFillRects([])}
                 disabled={!fillRects.length}
-                title="hapus kotak fill saja — seleksi dari alat seleksi tetap utuh (Ctrl+D untuk kosongkan)"
+                title={t('editor.fill.clearRects')}
                 className="rounded-md border px-2 py-1.5 disabled:opacity-30"
               >
-                Hapus kotak
+                {t('editor.fill.delRects')}
               </button>
             </div>
           </div>
         )}
         {mode === 'brush' && (
           <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500 flex flex-col gap-2">
-            <span>Lukis coreng pada area yang mau ditambal cepat (LaMa), lalu tombol centang hijau di strip kiri.</span>
+            <span>{t('editor.brush.hint')}</span>
             <div className="flex items-center gap-1">
               {['#ff3c3c', '#ff9f1c', '#ffd93b', '#4ade80', '#38bdf8', '#a78bfa', '#f472b6', '#ffffff'].map((c) => (
                 <button
@@ -4180,12 +4298,12 @@ export default function PageEditor({
                 type="color"
                 value={brushColor}
                 onChange={(e) => setBrushColor(e.target.value)}
-                title="warna bebas"
+                title={t('editor.brush.anyColor')}
                 className="size-6 p-0 border border-neutral-400 rounded cursor-pointer"
               />
             </div>
             <label className="flex items-center gap-2">
-              <span className="shrink-0">Ukuran {brushSize}px</span>
+              <span className="shrink-0">{t('editor.sizeWord')} {brushSize}px</span>
               <input
                 type="range" min={6} max={80} value={brushSize}
                 onChange={(e) => setBrushSize(Number(e.target.value))}
@@ -4198,8 +4316,8 @@ export default function PageEditor({
           <div className="absolute left-14 bottom-3 z-40 text-[11px] bg-white/90 dark:bg-neutral-900/90 border rounded-md p-2 w-64 shadow text-neutral-500 flex flex-col gap-2">
             <span>
               {mode === 'paint'
-                ? 'Kuas manual: coretan masuk ke LAYER MANUAL di atas background, di bawah teks. Scan asli & background tidak tersentuh sampai kamu Simpan.'
-                : 'Penghapus manual: mengangkat coretan layer manual — piksel di bawahnya muncul lagi, bukan dicat putih.'}
+                ? t('editor.paint.hint')
+                : t('editor.eraser.hint')}
             </span>
             {mode === 'paint' && (
               <div className="flex items-center gap-1">
@@ -4216,17 +4334,17 @@ export default function PageEditor({
                 <input
                   type="color" value={brushColor} onChange={(e) => setBrushColor(e.target.value)}
                   className="size-6 rounded cursor-pointer border-0 bg-transparent"
-                  title="warna kuas"
+                  title={t('editor.paint.brushColor')}
                 />
                 <span
                   className="size-5 rounded border ml-auto"
                   style={{ background: brushColor }}
-                  title="warna aktif — klik gambar dengan I (eyedropper) untuk mengambil dari piksel"
+                  title={t('editor.paint.activeColor')}
                 />
               </div>
             )}
             <label className="flex items-center gap-2">
-              <span className="shrink-0">Ukuran {brushSize}</span>
+              <span className="shrink-0">{t('editor.sizeWord')} {brushSize}</span>
               <input
                 type="range" min={2} max={160} value={Math.min(160, brushSize)}
                 onChange={(e) => setBrushSize(Number(e.target.value))}
@@ -4235,7 +4353,7 @@ export default function PageEditor({
               <span className="text-[10px] shrink-0">[ / ]</span>
             </label>
             <label className="flex items-center gap-2">
-              <span className="shrink-0">Opasitas {Math.round(strokeOpacity * 100)}%</span>
+              <span className="shrink-0">{t('editor.paint.opacity')} {Math.round(strokeOpacity * 100)}%</span>
               <input
                 type="range" min={5} max={100} value={Math.round(strokeOpacity * 100)}
                 onChange={(e) => setStrokeOpacity(Number(e.target.value) / 100)}
@@ -4243,7 +4361,7 @@ export default function PageEditor({
               />
             </label>
             <span className="text-[10px] text-neutral-400">
-              Ctrl+Z / Ctrl+Shift+Z membatalkan per coretan. Coretan ikut tersimpan saat Simpan (Ctrl+S) dan saat pindah halaman.
+              {t('editor.paint.undoNote')}
             </span>
           </div>
         )}
@@ -4252,7 +4370,7 @@ export default function PageEditor({
         <div className="w-72 shrink-0 border-l flex flex-col bg-neutral-50/70 dark:bg-neutral-950/70">
           <div className="p-2.5 border-b text-xs flex flex-col gap-1.5">
             <div className="flex items-center gap-1.5 font-semibold text-[11px] text-neutral-500 uppercase tracking-wide">
-              Gaya teks global
+              {t('editor.gStyle')}
             </div>
             <label className="flex items-center gap-2">
               <span className="w-16 shrink-0 text-neutral-500">Font</span>
@@ -4262,8 +4380,8 @@ export default function PageEditor({
                 className="flex-1 min-w-0 border rounded px-1 py-0.5 bg-white"
               >
                 <option value="">Default</option>
-                <option value="Anime Ace v05">Manga (Anime Ace)</option>
-                <option value="Comic Shanns">Barat (Comic Shanns)</option>
+                <option value="Anime Ace v05">{t('editor.fontManga')}</option>
+                <option value="Comic Shanns">{t('editor.fontWestern')}</option>
                 {EXTRA_FONTS.map((f) => (
                   <option key={f.code} value={f.code}>{f.label ?? f.code}</option>
                 ))}
@@ -4271,13 +4389,13 @@ export default function PageEditor({
             </label>
             <div className="flex items-center gap-2">
               <label className="flex items-center gap-1 flex-1 min-w-0">
-                <span className="w-16 shrink-0 text-neutral-500">Ukuran</span>
+                <span className="w-16 shrink-0 text-neutral-500">{t('editor.sizeWord')}</span>
                 <input
                   type="number" min={0} max={200} placeholder="auto"
                   value={opts.size || ''}
                   onChange={(e) => updateOpts({ ...opts, size: Number(e.target.value) || 0 })}
                   className="w-full min-w-0 border rounded px-1 py-0.5 bg-white"
-                  title="ukuran font px global (kosong = auto-fit; bisa di-override per box)"
+                  title={t('editor.gSizeTitle')}
                 />
               </label>
               <label className="flex items-center gap-1 shrink-0">
@@ -4285,7 +4403,7 @@ export default function PageEditor({
                   type="checkbox" checked={opts.fgOn}
                   onChange={(e) => updateOpts({ ...opts, fgOn: e.target.checked })}
                 />
-                <span className="text-neutral-500">Warna</span>
+                <span className="text-neutral-500">{t('editor.colorWord')}</span>
                 <input
                   type="color" value={opts.fg}
                   onChange={(e) => updateOpts({ ...opts, fg: e.target.value })}
@@ -4311,7 +4429,7 @@ export default function PageEditor({
                 value={opts.outW || ''}
                 onChange={(e) => updateOpts({ ...opts, outW: Number(e.target.value) || 0 })}
                 className="w-14 border rounded px-1 py-0.5 bg-white"
-                title="lebar outline px (kosong = otomatis)"
+                title={t('editor.gOutlineTitle')}
               />
             </label>
           </div>
@@ -4326,14 +4444,14 @@ export default function PageEditor({
             return (
               <div className="p-2.5 border-b text-xs flex flex-col gap-2 bg-rose-500/5">
                 <div className="font-semibold text-rose-600 flex items-center justify-between">
-                  <span>Style blok #{selected + 1}</span>
+                  <span>{t('editor.blockStyle')}{selected + 1}</span>
                   <button
                     type="button"
                     className="text-[10px] underline text-neutral-500 hover:text-neutral-800"
                     onClick={() =>
                       st({ family: null, italic: null, weight: null, letter_spacing: null, line_height: null, align: null, fg_color: null })
                     }
-                    title="hapus semua override per-blok; kembali ikut opsi global"
+                    title={t('editor.blockResetTitle')}
                   >
                     reset
                   </button>
@@ -4345,9 +4463,9 @@ export default function PageEditor({
                     onChange={(e) => st({ family: e.target.value || null })}
                     className="flex-1 border rounded px-1 py-0.5 bg-white"
                   >
-                    <option value="">Ikut global</option>
-                    <option value="Anime Ace v05">Manga (Anime Ace)</option>
-                    <option value="Comic Shanns">Barat (Comic Shanns)</option>
+                    <option value="">{t('editor.followGlobal')}</option>
+                    <option value="Anime Ace v05">{t('editor.fontManga')}</option>
+                    <option value="Comic Shanns">{t('editor.fontWestern')}</option>
                     {EXTRA_FONTS.map((f) => (
                       <option key={f.code} value={f.code}>{f.label ?? f.code}</option>
                     ))}
@@ -4374,13 +4492,13 @@ export default function PageEditor({
                     value={alignOf(b)}
                     onChange={(e) => st({ align: e.target.value })}
                     className="border rounded px-1 py-0.5 bg-white"
-                    title="perataan baris teks"
+                    title={t('editor.alignTitle')}
                   >
-                    <option value="left">Kiri</option>
-                    <option value="center">Tengah</option>
-                    <option value="right">Kanan</option>
+                    <option value="left">{t('editor.alignLeft')}</option>
+                    <option value="center">{t('editor.alignCenter')}</option>
+                    <option value="right">{t('editor.alignRight')}</option>
                   </select>
-                  <span className="ml-auto text-neutral-500">Warna</span>
+                  <span className="ml-auto text-neutral-500">{t('editor.colorWord')}</span>
                   <input
                     type="color"
                     value={Array.isArray(b.fg_color) ? '#' + (b.fg_color as [number, number, number]).map((v) => v.toString(16).padStart(2, '0')).join('') : (opts.fgOn ? opts.fg : '#111111')}
@@ -4394,58 +4512,58 @@ export default function PageEditor({
                       st({ fg_color: rgb });
                     }}
                     className="w-7 h-6 border rounded"
-                    title="warna teks blok ini"
+                    title={t('editor.blockTextColor')}
                   />
                 </div>
                 <div className="flex items-center gap-2 text-[11px]">
-                  <span className="text-neutral-500">Ukuran</span>
+                  <span className="text-neutral-500">{t('editor.sizeWord')}</span>
                   <input
                     type="number" min={0} max={200} placeholder="auto"
                     value={b.fixed_size ?? ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ fixed_size: v > 0 ? v : null }); }}
                     className="w-12 border rounded px-1 py-0.5 bg-white"
-                    title="ukuran px tetap untuk blok ini (kosong = auto-fit)"
+                    title={t('editor.blockSizeTitle')}
                   />
-                  <span className="text-neutral-500">Regang</span>
+                  <span className="text-neutral-500">{t('editor.blockTracking')}</span>
                   <input
                     type="number" step={0.5} placeholder="0"
                     value={typeof b.letter_spacing === 'number' ? b.letter_spacing : ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ letter_spacing: Number.isFinite(v) && v !== 0 ? v : null }); }}
                     className="w-11 border rounded px-1 py-0.5 bg-white"
-                    title="jarak antar huruf (px)"
+                    title={t('editor.blockTrackingTitle')}
                   />
-                  <span className="text-neutral-500">Baris</span>
+                  <span className="text-neutral-500">{t('editor.blockLine')}</span>
                   <input
                     type="number" step={0.05} min={0} placeholder="1.2"
                     value={typeof b.line_height === 'number' ? b.line_height : ''}
                     onChange={(e) => { const v = Number(e.target.value); st({ line_height: v > 0 ? v : null }); }}
                     className="w-11 border rounded px-1 py-0.5 bg-white"
-                    title="tinggi baris (rasio thd ukuran font)"
+                    title={t('editor.blockLineTitle')}
                   />
                 </div>
                 <div className="flex items-center gap-1.5 text-[11px]">
-                  <span className="text-neutral-500">Putar</span>
+                  <span className="text-neutral-500">{t('editor.blockRotate')}</span>
                   <input
                     type="range" min={-60} max={60} step={1}
                     value={Math.round(Number(b.angle) || 0)}
                     onChange={(e) => st({ angle: Number(e.target.value) })}
                     className="flex-1 min-w-0"
-                    title="rotasi teks (mengikuti kemiringan aslinya; geser untuk koreksi manual)"
+                    title={t('editor.blockRotateTitle')}
                   />
                   <span className="w-8 text-right tabular-nums">{Math.round(Number(b.angle) || 0)}°</span>
-                  <span className="text-neutral-500">Miring</span>
+                  <span className="text-neutral-500">{t('editor.blockSkew')}</span>
                   <input
                     type="range" min={-35} max={35} step={1}
                     value={Math.round(Number(b.skew_x) || 0)}
                     onChange={(e) => { const v = Number(e.target.value); st({ skew_x: v !== 0 ? v : null }); }}
                     className="flex-1 min-w-0"
-                    title="shear horizontal — penambah efek miring/morph pada teks"
+                    title={t('editor.blockSkewTitle')}
                   />
                   <button
                     type="button"
                     onClick={() => st({ angle: 0, skew_x: null })}
                     className="text-[10px] underline text-neutral-500 hover:text-neutral-800"
-                    title="reset rotasi & miring"
+                    title={t('editor.blockTiltReset')}
                   >
                     0°
                   </button>
@@ -4462,7 +4580,7 @@ export default function PageEditor({
             </div>
             {blocks.length === 0 && (
               <p className="text-xs text-neutral-400 text-center mt-8">
-                Tidak ada layer di halaman ini.
+                {t('editor.noLayers')}
                 <br />
                 pakai tool &quot;kotak teks&quot; (kotak putus-putus) di palet kiri untuk menambah kotak teks.
               </p>
@@ -4492,7 +4610,7 @@ export default function PageEditor({
                       }}
                       onClick={(e) => e.stopPropagation()}
                       placeholder="(kosong)"
-                      title="edit teks langsung dari Layers"
+                      title={t('editor.layerEditTitle')}
                       className={`w-full min-h-8 rounded-md border border-transparent bg-neutral-100 dark:bg-neutral-900 px-1.5 py-1 text-[13px] leading-snug outline-none ${
                         hidden.has(i)
                           ? 'text-neutral-400 dark:text-neutral-600'
@@ -4503,16 +4621,16 @@ export default function PageEditor({
                       && b.source_text.replace(/\s+/g, ' ').trim() !== (b.text ?? '').replace(/\s+/g, ' ').trim() && (
                       <span
                         className="block truncate text-[10px] text-neutral-400"
-                        title={'teks asli hasil OCR scan:\n' + b.source_text}
+                        title={t('editor.origOcrTitle') + '\n' + b.source_text}
                       >
-                        asli: {b.source_text.replace(/\s+/g, ' ').trim()}
+                        {t('editor.origWord')} {b.source_text.replace(/\s+/g, ' ').trim()}
                       </span>
                     )}
                   </span>
                   <button
                     type="button"
                     onClick={(e) => { e.stopPropagation(); toggleHidden(i); }}
-                    title={hidden.has(i) ? 'tampilkan layer' : 'sembunyikan layer'}
+                    title={hidden.has(i) ? t('editor.layerShow') : t('editor.layerHide')}
                     className="shrink-0 hover:text-sky-600"
                   >
                     {hidden.has(i) ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
@@ -4521,7 +4639,7 @@ export default function PageEditor({
                     type="button"
                     onClick={(e) => { e.stopPropagation(); moveLayer(i, -1); }}
                     disabled={i === 0}
-                    title="naik (urutan render)"
+                    title={t('editor.layerUp')}
                     className="shrink-0 hover:text-sky-600 disabled:opacity-30"
                   >
                     <ChevronUp className="size-3.5" />
@@ -4530,7 +4648,7 @@ export default function PageEditor({
                     type="button"
                     onClick={(e) => { e.stopPropagation(); moveLayer(i, 1); }}
                     disabled={i === blocks.length - 1}
-                    title="turun"
+                    title={t('editor.layerDown')}
                     className="shrink-0 hover:text-sky-600 disabled:opacity-30"
                   >
                     <ChevronDown className="size-3.5" />
@@ -4544,7 +4662,7 @@ export default function PageEditor({
                       setDirty(true);
                       setRendered([]);
                     }}
-                    title="hapus layer"
+                    title={t('editor.layerDel')}
                     className="shrink-0 hover:text-red-500"
                   >
                     <Trash2 className="size-3.5" />
@@ -4555,7 +4673,7 @@ export default function PageEditor({
             {blocks.some((b) => !b.onomatopoeia && Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3) && (
               <>
                 <div className="flex items-center gap-1.5 text-xs font-semibold mt-3 mb-1.5">
-                  Balon
+                  {t('editor.balloons')}
                   <span className="px-1.5 rounded-full bg-neutral-200 dark:bg-neutral-800 text-[10px] tabular-nums">
                     {blocks.filter((b) => !b.onomatopoeia && Array.isArray(b.bubble_polygon) && (b.bubble_polygon as unknown[]).length >= 3).length}
                   </span>
@@ -4563,23 +4681,23 @@ export default function PageEditor({
                     type="button"
                     onClick={() => setSelDashed((v) => !v)}
                     title={selDashed
-                      ? 'outline seleksi pakai garis putus-putus — klik untuk kembali ke garis utuh'
-                      : 'outline seleksi pakai garis utuh — klik untuk mode putus-putus'}
+                      ? t('editor.balloon.dashedOn')
+                      : t('editor.balloon.dashedOff')}
                     className={`ml-auto text-[10px] rounded border px-1.5 py-0.5 ${
                       selDashed ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
                     }`}
                   >
-                    putus-putus
+                    {t('editor.balloon.dashed')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowBubbles((v) => !v)}
-                    title="tampilkan semua outline balon di kanvas"
+                    title={t('editor.balloon.showAll')}
                     className={`text-[10px] rounded border px-1.5 py-0.5 flex items-center gap-1 ${
                       showBubbles ? 'border-sky-500 bg-sky-500/10 text-sky-600' : 'border-neutral-300 dark:border-neutral-700'
                     }`}
                   >
-                    {showBubbles ? <><Eye className="size-3" /> semua</> : 'outline'}
+                    {showBubbles ? <><Eye className="size-3" /> {t('editor.allWord')}</> : t('editor.outlineWord')}
                   </button>
                 </div>
                 <div className="flex flex-col gap-1">
@@ -4600,12 +4718,12 @@ export default function PageEditor({
                       >
                         <span className="w-4 shrink-0 text-neutral-400 tabular-nums">{i + 1}</span>
                         <span className="flex-1 truncate text-neutral-500">
-                          Balon — {(b.text ?? '').replace(/\s+/g, ' ').trim() || '(kosong)'}
+                          {t('editor.balloons')} — {(b.text ?? '').replace(/\s+/g, ' ').trim() || t('editor.emptyParen')}
                         </span>
                         <button
                           type="button"
                           onClick={(e) => { e.stopPropagation(); toggleBubbleOn(i); }}
-                          title={bubblesOn.has(i) ? 'sembunyikan outline' : 'pin outline di kanvas'}
+                          title={bubblesOn.has(i) ? t('editor.balloon.unpin') : t('editor.balloon.pin')}
                           className={`shrink-0 hover:text-sky-600 ${bubblesOn.has(i) ? 'text-sky-600' : ''}`}
                         >
                           {bubblesOn.has(i) ? <Eye className="size-3" /> : <CircleOff className="size-3" />}
@@ -4625,28 +4743,103 @@ export default function PageEditor({
                 }`}
               />
               <span className="text-neutral-500">
-                {busy ? 'Memproses…' : error ? error : dirty ? 'perubahan belum dirender' : 'siap'}
+                {busy ? t('editor.stageBusy') : error ? error : dirty ? t('editor.dirtyStatus') : t('editor.readyStatus')}
               </span>
             </div>
             <details className="text-[11px] text-neutral-500">
-              <summary className="cursor-pointer select-none">ⓘ cara pakai Text Placement</summary>
+              <summary className="cursor-pointer select-none">ⓘ {t('editor.helpSummary')}</summary>
               <p className="mt-1">
-                Kotak garis putus-putus = area penempatan teks; klik untuk memilih, kurung biru +
-                8 handle resize muncul hanya saat blok terpilih (tarik bar kecil di atas untuk
-                memindah). Teks bisa langsung diedit di tempatnya, bar kecil melayang di atas teks
-                membuka font/bold/warna per blok (panel &quot;Style blok&quot; di kanan juga lengkap),
-                dan outline balon aslinya ikut di-highlight — blok SFX/onomatope memang tidak
-                punya balon, jadi outline-nya dilewati. Panel <b>Balon</b> di Layers menampilkan
-                tiap balon sebagai layer — klik barisnya untuk pin highlight, ikon mata untuk pin outline.
-                Ctrl+scroll = zoom; drag tombol tengah atau Space+drag = geser kanvas (di mode
-                edit, drag di area kosong juga menggeser; kursor jadi tangan saat pan). Pintasan:
-                Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+S simpan, Delete hapus layer terpilih, V/B/M/O
-                ganti tool, + / − / 0 zoom, Esc tutup kartu OCR / batal pilih.
+                {t('editor.helpText')}
               </p>
             </details>
           </div>
         </div>
         </div>
+        {visualMode &&
+          createPortal(
+          // The desktop window runs decorations-off, so the in-window
+          // TitleBar strip (minimize / maximize / close) is the ONLY way to
+          // control the window. A full-screen portal must stop below it, or
+          // opening this workspace silently removes the window controls.
+          <div
+            style={{ top: isDesktop ? TITLEBAR_H : 0 }}
+            className="fixed inset-0 z-[95] bg-background text-foreground flex flex-col"
+          >
+            <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 border-b shrink-0">
+              <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setVisualMode(null)}>
+                <X className="size-3.5" />
+                {t('common.close')}
+              </Button>
+              <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+              {/* ONE title + ONE experimental badge for the whole surface; the
+                  tabs below are sections of it, not separate features */}
+              <span className="flex items-center gap-1.5 text-sm font-medium">
+                {t('ws.title')}
+                <ExperimentalBadge />
+              </span>
+              <span className="w-px h-5 bg-neutral-200 dark:bg-neutral-800" />
+              {(['library', 'studio', 'color'] as const)
+                .filter((m) => m !== 'color' || !expHidden)
+                .map((m) => (
+                  <Button
+                    key={m}
+                    size="sm"
+                    variant={visualMode === m ? 'default' : 'ghost'}
+                    className="h-7 text-xs"
+                    onClick={() => selectVisualTab(m)}
+                  >
+                    {m === 'library' ? t('visual.title') : m === 'studio' ? t('visual.studioTitle') : t('color.title')}
+                  </Button>
+                ))}
+              <span className="ml-auto text-[10px] text-muted-foreground">
+                {t('editor.page')} {page}
+              </span>
+            </div>
+            <div className="flex-1 min-h-0 p-3">
+              {!ws ? (
+                <p className="text-xs text-muted-foreground">{t('visual.loading')}</p>
+              ) : visualMode === 'library' ? (
+                <VisualLibrary
+                  jobId={jobId}
+                  refs={ws.refs}
+                  characters={ws.characters}
+                  outfits={ws.outfits}
+                  onChanged={() => void refreshWs()}
+                  onError={(m) => setError(m)}
+                />
+              ) : visualMode === 'studio' ? (
+                <CharacterStudio
+                  jobId={jobId}
+                  refs={ws.refs}
+                  characters={ws.characters}
+                  outfits={ws.outfits}
+                  conflicts={ws.conflicts}
+                  canonicalLatest={ws.canonicalLatest}
+                  onChanged={() => void refreshWs()}
+                  onError={(m) => setError(m)}
+                />
+              ) : (
+                <ColorWorkspace
+                  jobId={jobId}
+                  page={String(page)}
+                  bgSrc={`${apiUrl}/background/${encodeURIComponent(page)}?v=${imgV}`}
+                  refs={ws.refs}
+                  characters={ws.characters}
+                  outfits={ws.outfits}
+                  canonicalLatest={ws.canonicalLatest}
+                  colorJobs={ws.colorJobs}
+                  onApplied={() => {
+                    setImgV(Date.now());
+                    void loadBases();
+                    void refreshWs();
+                  }}
+                  onError={(m) => setError(m)}
+                />
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
       </div>
   );
 }
@@ -4680,6 +4873,7 @@ function BlockBox({
   dashed: boolean; // dashed selection outlines (opt-in preference)
   clickToEdit: boolean; // full-block click target for the inline editor
 }) {
+  const { t } = useI18n();
   const left = box.x * scale;
   const top = box.y * scale;
   const width = Math.max(24, box.w * scale);
@@ -4882,7 +5076,7 @@ function BlockBox({
               onPointerDown={onPointerDown('movebr')}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
-              title="geser area penempatan teks"
+              title={t('editor.br.move')}
             />
           </>
         )}
@@ -4899,9 +5093,9 @@ function BlockBox({
               value={typeof block.family === 'string' ? block.family : ''}
               onChange={(e) => onStyle({ family: e.target.value || null })}
               className="h-5 w-auto min-w-[92px] max-w-[180px] rounded border border-neutral-300 bg-white text-[10px] px-0.5"
-              title="font blok ini"
+              title={t('editor.type.font')}
             >
-              <option value="">Ikut global</option>
+              <option value="">{t('editor.followGlobal')}</option>
               <option value="Anime Ace v05">Manga</option>
               <option value="Comic Shanns">Barat</option>
               {EXTRA_FONTS.map((f) => (
@@ -4942,7 +5136,7 @@ function BlockBox({
                 onStyle({ fg_color: [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)] });
               }}
               className="w-5 h-5 border rounded p-0"
-              title="warna teks blok ini"
+              title={t('editor.blockTextColor')}
             />
             <input
               type="number"
@@ -4958,13 +5152,13 @@ function BlockBox({
                 const v = Number(e.target.value);
                 onChange({ ...block, fixed_size: v > 0 ? v : null });
               }}
-              title="ukuran font px untuk blok ini (kosong = auto / ikut Ukuran global)"
+              title={t('editor.type.sizeTitle')}
             />
             <button
               type="button"
               onClick={onDelete}
               className="h-5 w-5 flex items-center justify-center rounded border border-neutral-300 bg-white text-red-600 hover:bg-red-50"
-              title="hapus blok"
+              title={t('editor.type.del')}
             >
               <Trash2 className="size-3" />
             </button>
@@ -4972,7 +5166,7 @@ function BlockBox({
               type="button"
               onClick={() => onStyle({ family: null, italic: null, weight: null, letter_spacing: null, line_height: null, align: null, fg_color: null })}
               className="w-5 h-5 border rounded text-[10px] bg-white hover:text-rose-600"
-              title="reset override ke opsi global"
+              title={t('editor.type.reset')}
             >
               ↺
             </button>
@@ -4985,7 +5179,7 @@ function BlockBox({
         {!selected && clickToEdit && (
           <div
             className="absolute inset-0 pointer-events-auto cursor-text"
-            title="klik untuk edit teks blok ini"
+            title={t('editor.type.clickToEdit')}
             onPointerDown={(e) => { e.stopPropagation(); onSelect(); }}
           />
         )}
@@ -4996,7 +5190,7 @@ function BlockBox({
             (selected ? '' : 'pointer-events-auto cursor-text')
           }
           style={{ left: insetPx, top: insetPx, right: insetPx, bottom: insetPx }}
-          title="area teks aman (inset engine) — klik untuk edit langsung di tempat"
+          title={t('editor.type.safeArea')}
           onPointerDown={selected ? undefined : (e) => { e.stopPropagation(); onSelect(); }}
         />
         {/* inline text editor — sits exactly on the bracket and REPLACES the
@@ -5014,12 +5208,12 @@ function BlockBox({
             }}
             className="absolute inset-0 w-full h-full bg-transparent border-0 outline-none resize-none"
             style={{ ...editStyle, pointerEvents: 'auto', zIndex: 3 }}
-            title="edit teks langsung — canvas WYSIWYG ikut ter-update"
+            title={t('editor.type.inline')}
           />
         )}
         {active && (
           <span className="absolute -bottom-5 left-0 text-[9px] leading-none px-1 py-0.5 rounded bg-sky-600/90 text-white whitespace-nowrap">
-            area penempatan teks
+            {t('editor.br.areaLabel')}
           </span>
         )}
         {/* rotate knob under the block (same `angle` field as the style-panel
@@ -5030,7 +5224,7 @@ function BlockBox({
             <div
               className="absolute left-1/2 w-3.5 h-3.5 rounded-full border-2 border-rose-500 bg-white hover:bg-rose-200 pointer-events-auto"
               style={{ top: 'calc(100% + 12px)', transform: 'translateX(-50%)', cursor: 'grab', zIndex: 4 }}
-              title="putar teks blok (Shift = snap 15°)"
+              title={t('editor.br.rotate')}
               onPointerDown={onPointerDown('rot')}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}

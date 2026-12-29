@@ -312,6 +312,37 @@ async fn save_passthrough_artifacts(out_dir: &std::path::Path, stem: &str, src: 
     }
 }
 
+/// Resolve a page's OCR-blocks + background files INDEPENDENTLY of each other.
+///
+/// The two layouts (results/<job>/… and results/<job>/translated/…) get mixed
+/// by different flows: the editor's composite upload creates
+/// translated/blocks/ without translated/backgrounds/, while the colouring
+/// flow lands a pre-snapshot background in translated/backgrounds/ and leaves
+/// the blocks at the root. A single directory probe then finds one file and
+/// misses the other — which shows up as "no saved blocks: No such file" or, in
+/// stage jobs, as an empty block list that silently skips the translate stage.
+/// Reads must therefore look in both layouts; writes keep using `out_dir`.
+fn page_inputs(results_root: &std::path::Path, page: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let png = format!("{page}.png");
+    let js = format!("{page}.json");
+    let bg = [
+        results_root.join("translated").join("backgrounds").join(&png),
+        results_root.join("backgrounds").join(&png),
+    ];
+    let blocks = [
+        results_root.join("translated").join("blocks").join(&js),
+        results_root.join("blocks").join(&js),
+    ];
+    let pick = |c: [std::path::PathBuf; 2]| -> std::path::PathBuf {
+        c.iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .unwrap_or_else(move || c[0].clone())
+    };
+    // Prefer translated/ (the batch layout) when the file exists in both.
+    (pick(bg), pick(blocks))
+}
+
 async fn run_render_page(cmd: &Value) {
     let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
     let page = cmd["page"].as_str().unwrap_or("").to_string();
@@ -353,8 +384,8 @@ async fn run_render_page(cmd: &Value) {
             d
         }
     };
-    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
-    let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
+    // Reads resolve across both layouts; `out_dir` stays the write target.
+    let (bg_path, blocks_path) = page_inputs(&results_root, &page);
 
     let result: Result<(u32, u32, Vec<(u16, u16, u16, u16)>), String> = async {
         let blocks: Vec<textline_merge::TextBlock> = if let Some(arr) = cmd.get("blocks") {
@@ -513,16 +544,10 @@ async fn run_extract_bubbles(cmd: &Value) {
         return;
     }
     let results_root = root().join("files").join("results").join(&job_id);
-    let mut out_dir = results_root.join("translated");
-    // probe the background FILE, not the directories: the editor's composite
-    // upload creates translated/blocks/ without ever writing
-    // translated/backgrounds/, and a directory probe then strands follow-up
-    // inpaint/export requests on a background path that never exists
-    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
-        out_dir = results_root.clone();
-    }
-    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
-    let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
+    // Read-side resolution across both layouts (see page_inputs): blocks may
+    // live at the job root while a later flow landed the background under
+    // translated/backgrounds/.
+    let (bg_path, blocks_path) = page_inputs(&results_root, &page);
     let result: Result<usize, String> = async {
         let raw = tokio::fs::read(&blocks_path)
             .await
@@ -820,15 +845,8 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
     emit_status_busy(&job_id, "inpaint", &page, "inpaint");
 
     let results_root = root().join("files").join("results").join(&job_id);
-    let mut out_dir = results_root.join("translated");
-    // probe the background FILE, not the directories: the editor's composite
-    // upload creates translated/blocks/ without ever writing
-    // translated/backgrounds/, and a directory probe then strands follow-up
-    // inpaint/export requests on a background path that never exists
-    if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
-        out_dir = results_root.clone();
-    }
-    let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+    // Read-side resolution across both layouts (see page_inputs).
+    let (bg_path, _) = page_inputs(&results_root, &page);
 
     let result: Result<(), String> = async {
         let b64 = cmd["mask"].as_str().ok_or("missing mask")?;
@@ -928,6 +946,557 @@ async fn run_inpaint_region(models: &Models, cmd: &Value) {
     emit_status_idle();
 }
 
+/// Editor "Colorize page": paint the current lettering-free background in
+/// place with the Manga Light colorizer. Pages that already carry color are
+/// a no-op (status "already_color"); the client refetches the background.
+///
+/// `colorizer: "flux2_klein"` switches to the reference-conditioned pass
+/// (project reference library path): per-panel chain-ref generations
+/// against one composed board, written to a SEPARATE `out` file — the
+/// background is never touched; accepting a result is an explicit call on
+/// the service side. The two modes share validation, progress and the
+/// done/error event shape.
+async fn run_colorize_page(models: &Models, cmd: &Value) {
+    let job_id = cmd["job_id"].as_str().unwrap_or("").to_string();
+    let page = cmd["page"].as_str().unwrap_or("").to_string();
+    let page_ok = !page.is_empty()
+        && page != "."
+        && page != ".."
+        && page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if job_id.is_empty() || !page_ok {
+        emit(&json!({
+            "type": "colorize_page_error", "job_id": job_id, "page": page,
+            "error": "bad job_id or page name",
+        }));
+        emit_status_idle();
+        return;
+    }
+    if cmd.get("colorizer").and_then(Value::as_str) == Some("flux2_klein") {
+        run_flux_colorize_page(models, cmd, &job_id, &page).await;
+        return;
+    }
+    info!("colorize_page job start: {job_id} page={page}");
+    emit_status_busy(&job_id, "colorize", &page, "colorize");
+
+    // Read-side resolution across both layouts (see page_inputs), preferring
+    // the editor's translated/backgrounds copy.
+    let results_root = root().join("files").join("results").join(&job_id);
+    let (bg_path, _) = page_inputs(&results_root, &page);
+
+    let result: Result<&'static str, String> = async {
+        let bg_img = image::open(&bg_path).map_err(|e| format!("open background: {e}"))?;
+        let (w, h) = (bg_img.width(), bg_img.height());
+        let rgb = bg_img.to_rgb8();
+        let raw = interface_image::RawImage {
+            data: rgb.into_raw(),
+            width: w as u16,
+            height: h as u16,
+            channels: 3,
+        };
+        let cfg = crate::settings::ColorizationSettings {
+            colorizer: Some(crate::settings::Colorizer::MangaLight),
+            size: cmd.get("size").and_then(Value::as_u64).map(|v| v as u32),
+            keep_ink: cmd.get("keep_ink").and_then(Value::as_bool),
+            use_reference: cmd.get("use_reference").and_then(Value::as_bool),
+            ..Default::default()
+        };
+        // Reference palette: nearest already-colored original of this job,
+        // so painting a page from the editor keeps the chapter's colors.
+        let reference = if cfg.use_reference.unwrap_or(true) {
+            let mut pages: Vec<std::path::PathBuf> = std::fs::read_dir(results_root.join("originals"))
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|x| x.to_str())
+                                .map(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            pages.sort();
+            pages
+                .iter()
+                .position(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()) == Some(page.clone()))
+                .and_then(|i| crate::execute::colorizer::find_color_reference(&pages, i))
+        } else {
+            None
+        };
+        let ip: crate::execute::ImageProcessor =
+            std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+        // run_colorizer reports Ok(None) for pages that already have color.
+        let Some(out) = models
+            .run_colorizer(&raw, &cfg, &ip, reference.as_ref())
+            .await
+            .map_err(|e| format!("colorize: {e}"))?
+        else {
+            return Ok("already_color");
+        };
+        let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+            .ok_or("output buffer")?;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| format!("encode: {e}"))?;
+        tokio::fs::write(&bg_path, buf.into_inner())
+            .await
+            .map_err(|e| format!("save background: {e}"))?;
+        Ok("colored")
+    }
+    .await;
+
+    match result {
+        Ok(status) => {
+            info!("colorize_page done: {job_id} page={page} status={status}");
+            emit(&json!({
+                "type": "colorize_page_done", "job_id": job_id, "page": page,
+                "status": status,
+            }));
+        }
+        Err(e) => {
+            warn!("colorize_page failed: {job_id} page={page}: {e}");
+            emit(&json!({
+                "type": "colorize_page_error", "job_id": job_id, "page": page, "error": e,
+            }));
+        }
+    }
+    emit_status_idle();
+}
+
+/// Resolve engine-relative paths ("files/...") under the engine root,
+/// rejecting traversal. Used for color reference boards handed in by the
+/// service's project reference library.
+fn resolve_engine_rel(rel: &str) -> Result<std::path::PathBuf, String> {
+    if !rel.starts_with("files/") || rel.contains("..") {
+        return Err(format!("unsafe path {rel}"));
+    }
+    Ok(root().join(rel))
+}
+
+fn open_raw(path: &std::path::Path) -> Result<interface_image::RawImage, String> {
+    let img = image::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?
+        .into_rgb8();
+    Ok(interface_image::RawImage {
+        data: img.clone().into_raw(),
+        width: img.width() as u16,
+        height: img.height() as u16,
+        channels: 3,
+    })
+}
+
+/// Compose multiple reference crops into ONE color board (the LoRA's
+/// second input — it consumes exactly two images, so several profiles
+/// never go in as several inputs). Deterministic 2-column grid, white
+/// gutters, capped long side; verified-hex swatches ride as a strip at
+/// the bottom. Deliberately sparse: <= 6 items, no overlap, identities
+/// stay distinguishable (reference board quality beats reference count).
+fn compose_board(items: &[Value], swatches: &[Value], out_rel: &str) -> Result<usize, String> {
+    if items.is_empty() || items.len() > 6 {
+        return Err("compose takes 1..=6 items".into());
+    }
+    const CELL_W: u32 = 448;
+    const CELL_MAX_H: u32 = 640;
+    const GAP: u32 = 16;
+    let mut cells: Vec<image::RgbImage> = Vec::new();
+    for it in items {
+        let rel = it
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("item needs a path")?;
+        let raw = open_raw(&resolve_engine_rel(rel)?)?;
+        let mut img =
+            image::RgbImage::from_raw(raw.width as u32, raw.height as u32, raw.data)
+                .ok_or("image buffer")?;
+        if let Some(r) = it.get("rect") {
+            let (x, y) = (
+                r.get("x").and_then(Value::as_u64).unwrap_or(0) as u32,
+                r.get("y").and_then(Value::as_u64).unwrap_or(0) as u32,
+            );
+            let (w, h) = (
+                r.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
+                r.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
+            );
+            if w == 0 || h == 0 || x + w > img.width() || y + h > img.height() {
+                return Err("crop rect outside the image".into());
+            }
+            let mut cropped = image::RgbImage::new(w, h);
+            for dy in 0..h {
+                for dx in 0..w {
+                    cropped.put_pixel(dx, dy, *img.get_pixel(x + dx, y + dy));
+                }
+            }
+            img = cropped;
+        }
+        let scale = (CELL_W as f64 / img.width() as f64)
+            .min(CELL_MAX_H as f64 / img.height() as f64)
+            .min(1.0f64).max(0.0);
+        let (tw, th) = (
+            ((img.width() as f64 * scale).round().max(1.0)) as u32,
+            ((img.height() as f64 * scale).round().max(1.0)) as u32,
+        );
+        cells.push(image::imageops::resize(
+            &img,
+            tw.max(16),
+            th.max(16),
+            image::imageops::FilterType::Lanczos3,
+        ));
+    }
+    let cols = 2usize;
+    let rows = cells.len().div_ceil(cols);
+    let row_h: Vec<u32> = (0..rows)
+        .map(|r| {
+            cells[r * cols..(r * cols + cols).min(cells.len())]
+                .iter()
+                .map(|c| c.height())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let swatch_h = if swatches.is_empty() { 0 } else { 56 };
+    let board_w = cols as u32 * CELL_W + GAP * 3;
+    let board_h: u32 = row_h.iter().sum::<u32>() + GAP * (rows as u32 + 1) + swatch_h;
+    let mut board = image::RgbImage::from_pixel(board_w, board_h, image::Rgb([255, 255, 255]));
+    for (i, cell) in cells.iter().enumerate() {
+        let (r, c) = (i / cols, i % cols);
+        let x = GAP + (c as u32) * (CELL_W + GAP) + (CELL_W - cell.width()) / 2;
+        let y = GAP + (0..r).map(|k| row_h[k] + GAP).sum::<u32>();
+        for dy in 0..cell.height() {
+            for dx in 0..cell.width() {
+                board.put_pixel(x + dx, y + dy, *cell.get_pixel(dx, dy));
+            }
+        }
+    }
+    if !swatches.is_empty() {
+        let hexes: Vec<(u8, u8, u8)> = swatches
+            .iter()
+            .filter_map(|v| v.as_str().and_then(parse_hex_color))
+            .collect();
+        if !hexes.is_empty() {
+            let seg = board_w / hexes.len() as u32;
+            let y0 = board_h - swatch_h + GAP / 2;
+            for (i, (r, g, b)) in hexes.iter().enumerate() {
+                for dx in 0..seg {
+                    let x = i as u32 * seg + dx;
+                    if x >= board_w {
+                        break;
+                    }
+                    for dy in 0..(swatch_h - GAP) {
+                        board.put_pixel(x, y0 + dy, image::Rgb([*r, *g, *b]));
+                    }
+                }
+            }
+        }
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(board)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("encode: {e}"))?;
+    let dest = resolve_engine_rel(out_rel)?;
+    // the caller (service color workspace) may name a board inside a folder
+    // that does not exist yet — the engine owns creating it
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("board dir: {e}"))?;
+    }
+    std::fs::write(&dest, buf.into_inner()).map_err(|e| format!("save: {e}"))?;
+    Ok(items.len())
+}
+
+/// Reference-library tools the service cannot do offline (image ops in
+/// the engine's Python-free domain): crop-with-lineage, palette analysis
+/// (same k-means as the harmonizer) and board composition. Responds
+/// `ref_tool_result {req_id, ok, ...}`.
+async fn run_ref_tool(cmd: &Value) {
+    let req_id = cmd.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();
+    let op = cmd.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+    let respond = |payload: Value| {
+        let mut obj = payload.as_object().cloned().unwrap_or_default();
+        obj.insert("type".into(), json!("ref_tool_result"));
+        obj.insert("req_id".into(), json!(req_id));
+        emit(&Value::Object(obj));
+    };
+    match op.as_str() {
+        "crop" => {
+            let out = match (
+                cmd.get("path").and_then(Value::as_str),
+                cmd.get("out").and_then(Value::as_str),
+            ) {
+                (Some(src), Some(out)) => {
+                    let (x, y) = (
+                        cmd.get("x").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        cmd.get("y").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    );
+                    let (w, h) = (
+                        cmd.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        cmd.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    );
+                    (|| -> Result<(), String> {
+                        let raw = open_raw(&resolve_engine_rel(src)?)?;
+                        let img = image::RgbImage::from_raw(
+                            raw.width as u32,
+                            raw.height as u32,
+                            raw.data,
+                        )
+                        .ok_or("image buffer")?;
+                        if w == 0 || h == 0 || x + w > img.width() || y + h > img.height() {
+                            return Err("crop rect outside the image".into());
+                        }
+                        let cropped = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        image::DynamicImage::ImageRgb8(cropped)
+                            .write_to(&mut buf, image::ImageFormat::Png)
+                            .map_err(|e| format!("encode: {e}"))?;
+                        std::fs::write(resolve_engine_rel(out)?, buf.into_inner())
+                            .map_err(|e| format!("save: {e}"))?;
+                        Ok(())
+                    })()
+                }
+                _ => Err("crop needs path and out".into()),
+            };
+            match out {
+                Ok(()) => respond(json!({"ok": true})),
+                Err(e) => respond(json!({"ok": false, "error": e})),
+            }
+        }
+        "palette" => match cmd.get("path").and_then(Value::as_str) {
+            Some(src) => match resolve_engine_rel(src).and_then(|p| open_raw(&p)) {
+                Ok(raw) => {
+                    let pal = crate::execute::colorizer::palette_clusters(&raw);
+                    respond(json!({
+                        "ok": true,
+                        "palette": pal
+                            .iter()
+                            .map(|(hex, share)| json!({"hex": hex, "share": share}))
+                            .collect::<Vec<_>>(),
+                    }))
+                }
+                Err(e) => respond(json!({"ok": false, "error": e})),
+            },
+            None => respond(json!({"ok": false, "error": "palette needs path"})),
+        },
+        "compose" => {
+            let items = cmd
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let swatches = cmd
+                .get("swatches")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            match cmd.get("out").and_then(Value::as_str) {
+                Some(out) => match compose_board(&items, &swatches, out) {
+                    Ok(n) => respond(json!({"ok": true, "items": n})),
+                    Err(e) => respond(json!({"ok": false, "error": e})),
+                },
+                None => respond(json!({"ok": false, "error": "compose needs out"})),
+            }
+        }
+        "faces" => match cmd.get("path").and_then(Value::as_str) {
+            Some(src) => match resolve_engine_rel(src) {
+                Ok(p) => {
+                    let min = cmd.get("min_score").and_then(Value::as_f64).map(|v| v as f32);
+                    match crate::execute::faces::detect_faces(&p, min).await {
+                        Ok(faces) => respond(json!({ "ok": true, "faces": faces })),
+                        Err(e) => respond(json!({ "ok": false, "error": format!("{e}") })),
+                    }
+                }
+                Err(e) => respond(json!({ "ok": false, "error": e })),
+            },
+            None => respond(json!({ "ok": false, "error": "faces needs path" })),
+        },
+        "garments" => match cmd.get("path").and_then(Value::as_str) {
+            Some(src) => match resolve_engine_rel(src) {
+                Ok(p) => {
+                    let min = cmd.get("min_score").and_then(Value::as_f64).map(|v| v as f32);
+                    match crate::execute::garments::detect_garments(&p, min).await {
+                        Ok(garments) => respond(json!({ "ok": true, "garments": garments })),
+                        Err(e) => respond(json!({ "ok": false, "error": format!("{e}") })),
+                    }
+                }
+                Err(e) => respond(json!({ "ok": false, "error": e })),
+            },
+            None => respond(json!({ "ok": false, "error": "garments needs path" })),
+        },
+        other => respond(json!({ "ok": false, "error": format!("unknown ref_tool op {other}") })),
+    }
+}
+
+/// The FLUX.2-klein-base-9B + mngclranm reference-conditioned pass for
+/// one editor page. Writes an independent generation; the lettering-free
+/// background is never overwritten (Part 10.2 of the feature spec).
+async fn run_flux_colorize_page(models: &Models, cmd: &Value, job_id: &str, page: &str) {
+    info!("flux colorize_page job start: {job_id} page={page}");
+    emit_status_busy(&job_id, "colorize", page, "colorize");
+
+    // Same background probe as the manga-light path: color the cleaned,
+    // lettering-free background, not the raw scan.
+    let results_root = root().join("files").join("results").join(job_id);
+    let mut bg_dir = results_root.join("translated");
+    if !bg_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
+        bg_dir = results_root.clone();
+    }
+    let bg_path = bg_dir.join("backgrounds").join(format!("{page}.png"));
+
+    // Output default: an independent colorout file; the service passes a
+    // concrete out when it tracks the generation in colorjobs.json.
+    let out_rel = match cmd.get("out").and_then(Value::as_str) {
+        Some(o) => resolve_engine_rel(o),
+        None => Err("flux coloring needs an explicit out path".to_string()),
+    };
+
+    let refs: Vec<String> = cmd
+        .get("reference_paths")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Deterministic seeds are recorded in the job metadata; random ones
+    // are picked here so the done event can report what was used.
+    let seed = cmd.get("seed").and_then(Value::as_i64).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as i64 ^ (d.as_secs() as i64 * 1000))
+            .unwrap_or(42)
+    });
+    let prompt = cmd
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or("mngclranm")
+        .to_string();
+
+    let result: Result<Value, String> = async {
+        let out_rel = out_rel?;
+        if refs.is_empty() || refs.len() > 6 {
+            return Err("flux coloring needs 1..=6 reference paths".into());
+        }
+        let raw = open_raw(&bg_path)?;
+        let mut reference_paths = Vec::new();
+        for r in &refs {
+            reference_paths.push(resolve_engine_rel(r)?);
+        }
+        // Board = the single reference when there is one; otherwise the
+        // engine composes the several profiles into ONE board first (the
+        // model consumes two images, never N).
+        let board_rel = if reference_paths.len() == 1 {
+            refs[0].clone()
+        } else {
+            let board_path = out_rel.with_file_name("board.png");
+            let rel = board_path
+                .strip_prefix(root())
+                .map_err(|_| "board path escaped the engine root".to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = format!("files/{}", rel.trim_start_matches('/'));
+            let items: Vec<Value> = refs
+                .iter()
+                .map(|p| json!({"path": p}))
+                .collect();
+            compose_board(&items, &[], &rel).map_err(|e| format!("board compose: {e}"))?;
+            rel
+        };
+
+        // One sd.cpp context at a time: hand back anything the diffusion
+        // inpainters might still hold before the coloring context loads.
+        for id in [
+            crate::settings::Inpainter::QwenEdit,
+            crate::settings::Inpainter::Flux2Klein,
+            crate::settings::Inpainter::Flux3Klein,
+        ] {
+            models.get_inpainter(id).release_weights().await;
+        }
+
+        let cfg = crate::settings::ColorizationSettings {
+            colorizer: Some(crate::settings::Colorizer::Flux2Klein),
+            size: cmd.get("size").and_then(Value::as_u64).map(|v| v as u32),
+            keep_ink: cmd.get("keep_ink").and_then(Value::as_bool),
+            use_reference: Some(false),
+            lora_weight: cmd.get("lora_weight").and_then(Value::as_f64),
+            steps: cmd.get("steps").and_then(Value::as_u64).map(|v| v as u32),
+            cfg: cmd.get("cfg").and_then(Value::as_f64),
+            seed: Some(seed),
+            panels: cmd.get("panels").and_then(Value::as_bool),
+            chain_ref: cmd.get("chain_ref").and_then(Value::as_bool),
+            reference_paths: vec![board_rel.clone()],
+            prompt: Some(prompt.clone()),
+        };
+        let board = open_raw(&resolve_engine_rel(&board_rel)?)?;
+        let ip: crate::execute::ImageProcessor =
+            std::sync::Arc::new(interface_image::CpuImageProcessor::default());
+        let started = std::time::Instant::now();
+        let out = models
+            .flux_colorize(
+                &raw,
+                &cfg,
+                &board,
+                &crate::settings::DetectorSettings::default(),
+                &ip,
+                |n, total| {
+                    emit(&json!({
+                        "type": "colorize_progress",
+                        "job_id": job_id, "page": page,
+                        "current": n, "total": total,
+                    }));
+                },
+            )
+            .await
+            .map_err(|e| format!("colorize: {e}"))?;
+        // Hand the multi-GB context back before returning to the editor.
+        models.get_colorizer(crate::settings::Colorizer::Flux2Klein).unload().await;
+        let img = image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data)
+            .ok_or("output buffer")?;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| format!("encode: {e}"))?;
+        if let Some(parent) = out_rel.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        tokio::fs::write(&out_rel, buf.into_inner())
+            .await
+            .map_err(|e| format!("save: {e}"))?;
+        Ok(json!({
+            "out": out_rel,
+            "seed": seed,
+            "prompt": prompt,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+    }
+    .await;
+
+    // Belt for the error path too: never leave the context held.
+    models.get_colorizer(crate::settings::Colorizer::Flux2Klein).unload().await;
+
+    match result {
+        Ok(extra) => {
+            info!("flux colorize_page done: {job_id} page={page}");
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("colorize_page_done"));
+            obj.insert("job_id".into(), json!(job_id));
+            obj.insert("page".into(), json!(page));
+            obj.insert("status".into(), json!("colored"));
+            for (k, v) in extra.as_object().expect("object") {
+                obj.insert(k.clone(), v.clone());
+            }
+            emit(&Value::Object(obj));
+        }
+        Err(e) => {
+            warn!("flux colorize_page failed: {job_id} page={page}: {e}");
+            emit(&json!({
+                "type": "colorize_page_error", "job_id": job_id, "page": page, "error": e,
+            }));
+        }
+    }
+    emit_status_idle();
+}
+
 fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     let s = s.trim().trim_start_matches('#');
     if s.len() != 6 {
@@ -955,7 +1524,7 @@ fn emit_progress(job_id: &str, stage: &str) {
     }));
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     std::env::var("ENGINE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
@@ -1420,8 +1989,11 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
         if !out_dir.join("backgrounds").join(format!("{page}.png")).is_file() {
             out_dir = results_root.clone();
         }
-        let blocks_path = out_dir.join("blocks").join(format!("{page}.json"));
-        let bg_path = out_dir.join("backgrounds").join(format!("{page}.png"));
+        // Writes stay in the probed layout (masks/routes beside it), but the
+        // two inputs resolve independently: a colour/pre-snapshot background
+        // under translated/ must not strand blocks that live at the job root —
+        // an empty block list silently SKIPS the translate stage.
+        let (bg_path, blocks_path) = page_inputs(&results_root, &page);
         let orig_path = [
             results_root.join("translated").join("originals"),
             results_root.join("originals"),
@@ -1818,9 +2390,14 @@ async fn run_stage_page(models: &mut Models, cmd: &Value) {
                 return Err("aborted by user".into());
             }
             if blocks.is_empty() {
-                // Nothing was detected/OCR'd — Koharu-style skip, not a
-                // run-breaking error.
-                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate", "skipped": true}));
+                // Nothing was detected/OCR'd — a silent skip, not a
+                // run-breaking error. Name the file we looked at: this is the
+                // single most confusing silent no-op in the stage flow.
+                warn!(
+                    "stage_page {job_id} page={page}: translate skipped, no blocks loaded from {}",
+                    blocks_path.display()
+                );
+                emit(&json!({"type": "manga_stage_progress", "job_id": job_id, "page": page, "stage": "translate", "skipped": true, "reason": "no text blocks on disk — run detect+ocr for this page first"}));
                 return Ok(());
             }
             apply_custom_openai(models, cmd).await?;
@@ -2220,6 +2797,32 @@ fn build_settings(cmd: &Value) -> Result<Settings, String> {
             "seg_model": cmd.get("decensor_seg").and_then(|v| v.as_bool()).unwrap_or(dfl.seg_model),
             "seg_threshold": cmd.get("decensor_seg_threshold").and_then(|v| v.as_f64()).unwrap_or(dfl.seg_threshold),
             "seg_mosaic": cmd.get("decensor_mosaic").and_then(|v| v.as_bool()).unwrap_or(dfl.seg_mosaic)
+        },
+        "colorization": {
+            // paints black-and-white pages after the inpainter; the model
+            // download is lazy, so enabling it costs nothing when off
+            "colorizer": match (
+                cmd.get("colorize").and_then(|v| v.as_bool()).unwrap_or(false),
+                cmd.get("colorize_model").and_then(|v| v.as_str()),
+            ) {
+                (true, Some("flux2_klein")) | (_, Some("flux2_klein")) => json!("Flux2Klein"),
+                (true, _) => json!("MangaLight"),
+                (false, _) => serde_json::Value::Null,
+            },
+            "size": null,
+            "keep_ink": null,
+            "use_reference": cmd.get("color_use_reference").and_then(|v| v.as_bool()),
+            "lora_weight": cmd.get("color_lora_weight").and_then(|v| v.as_f64()),
+            "steps": cmd.get("color_steps").and_then(|v| v.as_u64()).map(|v| v as u32),
+            "cfg": cmd.get("color_cfg").and_then(|v| v.as_f64()),
+            "seed": cmd.get("color_seed").and_then(|v| v.as_i64()),
+            "panels": cmd.get("color_panels").and_then(|v| v.as_bool()),
+            "chain_ref": cmd.get("color_chain_ref").and_then(|v| v.as_bool()),
+            "reference_paths": cmd
+                .get("color_reference_paths")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            "prompt": cmd.get("color_prompt").and_then(|v| v.as_str()),
         },
         "translator": {
             "target": {
@@ -2757,6 +3360,18 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
             let stem = &stems[idx];
             let dest = out_dir.join(format!("{stem}.png"));
 
+            // Reference palette for the colorizer: the nearest already-colored
+            // original page (a colored cover anchors the whole chapter).
+            // Gated on the colorizer actually running, so plain jobs pay
+            // nothing for the scan.
+            let color_ref = if settings.colorization.colorizer.is_some()
+                && settings.colorization.use_reference.unwrap_or(true)
+            {
+                crate::execute::colorizer::find_color_reference(&entries, idx)
+            } else {
+                None
+            };
+
             let outcome: Result<(), String> = async {
                 let mut exp = models
                     .execute_post(
@@ -2766,6 +3381,7 @@ async fn run_folder(models: &mut Models, cmd: &Value) {
                         // P5 editor overlay: batch jobs have no debug dir, so
                         // persist the route report per page for GET /routes.
                         Some(out_dir.join("routes").join(format!("{stem}.json"))),
+                        color_ref.as_ref(),
                     )
                     .await
                     .map_err(|e| format!("{e}"))?;
@@ -2829,6 +3445,8 @@ enum Job {
     Folder(Value),
     Render(Value),
     InpaintRegion(Value),
+    Colorize(Value),
+    RefTool(Value),
     Bubbles(Value),
     OcrRegion(Value),
     Stage(Value),
@@ -2932,6 +3550,12 @@ async fn handle_command(job_tx: &mpsc::UnboundedSender<Job>, msg: &Value) {
         }
         "inpaint_region" => {
             let _ = job_tx.send(Job::InpaintRegion(msg.clone()));
+        }
+        "colorize_page" => {
+            let _ = job_tx.send(Job::Colorize(msg.clone()));
+        }
+        "ref_tool" => {
+            let _ = job_tx.send(Job::RefTool(msg.clone()));
         }
         "extract_bubbles" => {
             let _ = job_tx.send(Job::Bubbles(msg.clone()));
@@ -3098,6 +3722,8 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 | Job::Folder(c)
                 | Job::Render(c)
                 | Job::InpaintRegion(c)
+                | Job::Colorize(c)
+                | Job::RefTool(c)
                 | Job::Bubbles(c)
                 | Job::OcrRegion(c)
                 | Job::Stage(c) => c,
@@ -3110,6 +3736,8 @@ pub async fn main(port: u16, mut models: Models) -> anyhow::Result<()> {
                 Job::Folder(cmd) => run_folder(&mut models, &cmd).await,
                 Job::Render(cmd) => run_render_page(&cmd).await,
                 Job::InpaintRegion(cmd) => run_inpaint_region(&models, &cmd).await,
+                Job::Colorize(cmd) => run_colorize_page(&models, &cmd).await,
+                Job::RefTool(cmd) => run_ref_tool(&cmd).await,
                 Job::Bubbles(cmd) => run_extract_bubbles(&cmd).await,
                 Job::OcrRegion(cmd) => run_ocr_region(&mut models, &cmd).await,
                 Job::Stage(cmd) => run_stage_page(&mut models, &cmd).await,

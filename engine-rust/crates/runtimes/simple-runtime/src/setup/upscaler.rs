@@ -13,6 +13,9 @@ impl Upscalers {
     pub fn get(&self, upscaler: Upscaler) -> &UpscalerType {
         self.0.get(&upscaler).expect("Upscaler not registered")
     }
+    pub fn all(&self) -> impl Iterator<Item = &UpscalerType> {
+        self.0.values()
+    }
     pub fn new(max_batch_size: usize, fast: bool) -> Self {
         let mut items = HashMap::new();
         let providers = Arc::new(all_providers());

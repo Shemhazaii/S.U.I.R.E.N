@@ -66,12 +66,14 @@ export function TagsEditDialog({
   const [kind, setKind] = useState<(typeof KINDS)[number]>('general');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [saved, setSaved] = useState(false);
 
   const tagsJson = useMemo(() => JSON.stringify((doc?.tags ?? []).map((x) => x.tag)), [doc]);
 
   useEffect(() => {
     setRows(doc?.tags ?? []);
     setErr('');
+    setSaved(false);
     const names = (doc?.tags ?? []).map((x) => x.tag);
     if (!cfg.libraryUrl) {
       setConnected(false);
@@ -88,6 +90,17 @@ export function TagsEditDialog({
       .finally(() => setComparing(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job.jobId, tagsJson]);
+
+  // Escape closes the dialog: Radix only does this when the webview delivers
+  // the keydown, which the packaged WebKitGTK build sometimes doesn't — and
+  // not at all while a save is in flight (Cancel/Save are disabled then too).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onOpenChange(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onOpenChange]);
 
   const cmpOf = (tag: string) => cmp?.find((c) => c.tag === tag);
 
@@ -141,18 +154,24 @@ export function TagsEditDialog({
   async function save() {
     setBusy(true);
     setErr('');
+    setSaved(false);
     const r = await editTags(job, rows, cfg);
-    setBusy(false);
     if (!r.ok || !r.tags) {
-      setErr(`${t('jobs.tagSaveFail')}${r.error ? `: ${r.error}` : ''}`);
+      setBusy(false);
+      // tags.failed already ends in ": " — the raw reason follows directly
+      setErr(r.error ? `${t('tags.failed')}${r.error}` : t('jobs.tagSaveFail'));
       return;
     }
+    // hold the "saved" confirmation on screen for a beat before closing
+    setSaved(true);
+    await new Promise((res) => setTimeout(res, 900));
+    setBusy(false);
     onSaved(r.tags);
     onOpenChange(false);
   }
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onOpenChange(false)}>
+    <Dialog open onOpenChange={(o) => { if (!o && !busy) onOpenChange(false); }}>
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle className="text-base">{t('jobs.tagEditTitle')}</DialogTitle>
@@ -221,6 +240,7 @@ export function TagsEditDialog({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={t('jobs.tagAddPlaceholder')}
+            aria-label={t('tags.aria')}
             className="h-8 flex-1 text-xs"
           />
           {suggestions.length > 0 && (
@@ -261,15 +281,16 @@ export function TagsEditDialog({
             {t('jobs.tagAdd')}
           </Button>
         </form>
-        {err && <p className="text-xs text-red-500">{err}</p>}
+        {err && <p className="text-xs text-destructive">{err}</p>}
+        {saved && <p className="text-xs text-emerald-500">{t('tags.saved')}</p>}
         {connected && <p className="text-[11px] text-muted-foreground">{t('jobs.tagResync')}</p>}
         <div className="flex justify-end gap-2">
-          <Button size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+          <Button size="sm" variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
             {t('jobs.tagCancel')}
           </Button>
           <Button size="sm" onClick={save} disabled={busy}>
             {busy && <Loader2 className="size-3.5 animate-spin" />}
-            {t('jobs.tagSave')}
+            {busy ? t('tags.saving') : t('jobs.tagSave')}
           </Button>
         </div>
       </DialogContent>

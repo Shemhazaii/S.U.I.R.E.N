@@ -24,6 +24,7 @@ import {
   Type,
   UploadCloud,
   XCircle,
+  CircleSlash,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -37,7 +38,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isIdle, jobAction, listJobs, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
+import { autoTag, externalTags, fetchStatus, fetchTags, fmtAge, isIdle, jobAction, listJobs, stageLabelKey, LANGS, TARGETS, TRANSLATORS } from '@/lib/jobs';
 import { TagsEditDialog } from '@/components/TagsEditDialog';
 import { apiUrl, isDesktop } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
@@ -46,7 +47,7 @@ import { LangToggle } from '@/components/LangToggle';
 import { ConnectionStatus } from '@/components/ConnectionStatus';
 import { SetupWizard } from '@/components/SetupWizard';
 import { ModelInfo, startModelDownload, useModels } from '@/lib/models';
-import { onNativeDrop, onNativeOpen, pickNativeFile } from '@/lib/native';
+import { confirmAction, onNativeDrop, onNativeOpen, pickNativeFile } from '@/lib/native';
 import { FONTS, loadFontDefault } from '@/lib/fonts';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { loadPipeline, type Pipeline } from '@/lib/pipeline';
@@ -62,6 +63,7 @@ const OCR_KEYS: Record<string, TKey> = {
   tesseract: 'form.ocr.tesseract',
   master: 'form.ocr.master',
 };
+
 
 export default function Dashboard() {
   const { t, lang } = useI18n();
@@ -110,6 +112,12 @@ export default function Dashboard() {
   const [extJob, setExtJob] = useState<string | null>(null);
   const [extUrl, setExtUrl] = useState('');
   const [extBusy, setExtBusy] = useState<Record<string, boolean>>({});
+  // run/retry/continue/delete are network calls that take seconds on a big
+  // project; without a flag the row looked free to re-click the whole time.
+  const [actBusy, setActBusy] = useState<Record<string, boolean>>({});
+  // The confirm is awaited (see lib/native confirmAction), which opens a gap
+  // where a second click could otherwise start a second delete.
+  const actPending = useRef<Set<string>>(new Set());
   const fileInput = useRef<HTMLInputElement>(null);
 
   const loadJobs = useCallback(async () => {
@@ -131,18 +139,39 @@ export default function Dashboard() {
   // project-level actions: run = start a DRAFT pipeline, continue = resume
   // failed/missing pages, retry = re-run everything, delete = remove it all.
   async function actOnJob(j: JobRecord, action: 'run' | 'retry' | 'continue' | 'delete') {
-    if (action === 'delete' && !window.confirm(t('jobs.deleteConfirm'))) return;
-    setError('');
-    const r = await jobAction(j, action);
-    if (!r.ok) setError(`${t('jobs.errAct')}: ${r.error}`);
-    if (action === 'delete') {
-      setTagsMap((m) => {
+    // Synchronous check-and-claim: the awaited confirm below yields to the
+    // event loop, and a second click during that gap must not start a second
+    // run of the same action on the same project.
+    const key = `${j.jobId}:${action}`;
+    if (actPending.current.has(key)) return;
+    actPending.current.add(key);
+    try {
+      // Awaiting is the point: window.confirm() in the Tauri webview showed the
+      // popup after the delete had already gone through (2026-12-29).
+      if (action === 'delete' && !(await confirmAction(t('jobs.deleteConfirm')))) return;
+      // retry re-dispatches the folder pass and overwrites detect/OCR/inpaint/
+      // translation/coloring already on disk for this project.
+      if (action === 'retry' && !(await confirmAction(t('jobs.retryWarn')))) return;
+      setError('');
+      setActBusy((m) => ({ ...m, [j.jobId]: true }));
+      const r = await jobAction(j, action);
+      setActBusy((m) => {
         const n = { ...m };
         delete n[j.jobId];
         return n;
       });
+      if (!r.ok) setError(`${t('jobs.errAct')}: ${r.error}`);
+      if (action === 'delete') {
+        setTagsMap((m) => {
+          const n = { ...m };
+          delete n[j.jobId];
+          return n;
+        });
+      }
+      loadJobs();
+    } finally {
+      actPending.current.delete(key);
     }
-    loadJobs();
   }
 
   // optional content tags: parse the archive's own metadata first, else run
@@ -283,6 +312,7 @@ export default function Dashboard() {
     }
     if (font && font !== 'none') form.append('fontFamily', font);
     if (pipe.proofread) form.append('proofread', 'true');
+    if (pipe.colorize) form.append('colorize', '1');
     if (pipe.ocr !== 'auto') form.append('ocr', pipe.ocr);
     if (pipe.detector !== 'auto') form.append('detector', pipe.detector);
     if (!pipe.onomatopoeia) form.append('onomatopoeia', '0');
@@ -343,12 +373,17 @@ export default function Dashboard() {
 
   const runningCount = jobs.filter((j) => {
     const st = statuses[j.jobId];
-    return st ? !isIdle(st.status) : true;
+    // unknown status (service unreachable) is NOT running — counting it made
+    // the header claim "N berjalan" while everything was actually offline
+    return st ? !isIdle(st.status) : false;
   }).length;
   const visibleJobs = jobs.filter((j) => {
     if (filter === 'all') return true;
     const st = statuses[j.jobId];
-    if (filter === 'running') return st ? !isIdle(st.status) : true;
+    if (filter === 'running') return st ? !isIdle(st.status) : false;
+    // an unknown status (service unreachable) belongs to neither bucket: the
+    // row shows under "all" with an explicit unknown badge rather than
+    // pretending to run and hiding from "done"
     // "done" = run finished (COMPLETED/FAILED). DRAFT projects are idle
     // but not done — they only appear under "all" until they run.
     return st ? isIdle(st.status) && st.status !== 'DRAFT' : false;
@@ -464,13 +499,15 @@ export default function Dashboard() {
                 setDragOver(false);
                 pickFile(e.dataTransfer.files?.[0] || null);
               }}
+              aria-disabled={busy}
+              title={busy ? t('jobs.importBlocked') : undefined}
               className={`rounded-lg border-2 border-dashed p-3 text-center cursor-pointer transition-colors ${
                 dragOver
                   ? 'border-primary bg-primary/5'
                   : file
                     ? 'border-green-600/60'
                     : 'hover:border-primary/60'
-              }`}
+              } ${busy ? 'opacity-60' : ''}`}
             >
               <input
                 ref={fileInput}
@@ -572,6 +609,19 @@ export default function Dashboard() {
                   <ScanText className="size-3 mr-1" />
                   {t(OCR_KEYS[pipe.ocr] ?? 'form.ocr.auto')}
                 </Badge>
+                {pipe.colorize && (
+                  // colouring rides on every submit when switched on, and it is
+                  // the one stage that can cost minutes per page — show it here
+                  // rather than leaving it buried in Settings.
+                  <Badge
+                    variant="secondary"
+                    className="text-[11px] font-normal text-amber-700 dark:text-amber-400"
+                    title={`${t('settings.colorizeCard')} — ${t('settings.colorizeHint')}`}
+                  >
+                    <Sparkles className="size-3 mr-1" />
+                    {t('settings.colorize')} · {t('exp.badge')}
+                  </Badge>
+                )}
                 <Badge variant="secondary" className="text-[11px] font-normal">
                   <Sparkles className="size-3 mr-1" />
                   {pipe.inpainter === 'diffusion_uncensored'
@@ -586,7 +636,11 @@ export default function Dashboard() {
 
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <Button type="submit" disabled={busy || !file}>
+                <Button
+                  type="submit"
+                  disabled={busy || !file}
+                  title={!file ? t('form.needFile') : busy ? t('jobs.importBlocked') : undefined}
+                >
                   {busy ? (
                     <><Loader2 className="size-4 animate-spin" /> {t('form.sending')}</>
                   ) : (
@@ -615,15 +669,16 @@ export default function Dashboard() {
             <h2 className="text-sm font-semibold flex items-center gap-2">
               {t('jobs.title')}
               <span className="text-xs font-normal text-muted-foreground">
-                {runningCount > 0 ? `${runningCount} ${t('jobs.running')}` : t('jobs.allDone')}
+                {runningCount > 0 ? `${runningCount} ${t('jobs.runningProjects')}` : t('jobs.allDone')}
               </span>
             </h2>
-            <div className="flex gap-0.5 rounded-md border p-0.5">
+            <div className="flex gap-0.5 rounded-md border p-0.5" role="group" aria-label={t('jobs.filterAria')}>
               {(['all', 'running', 'done'] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
                   onClick={() => setFilter(f)}
+                  aria-pressed={filter === f}
                   className={`px-2.5 py-1 rounded text-xs transition-colors ${
                     filter === f ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'
                   }`}
@@ -633,8 +688,14 @@ export default function Dashboard() {
               ))}
             </div>
           </div>
+          {error && (
+            <p role="alert" className="text-xs text-destructive min-w-0 break-words">{error}</p>
+          )}
           {jobs.length === 0 && (
-            <p className="text-sm text-muted-foreground">{t("jobs.empty")}</p>
+            <div className="grid gap-1 text-muted-foreground">
+              <p className="text-sm font-medium">{t('jobs.emptyTitle')}</p>
+              <p className="text-xs">{t('jobs.emptyBody')}</p>
+            </div>
           )}
           {jobs.length > 0 && visibleJobs.length === 0 && (
             <p className="text-sm text-muted-foreground">{t("jobs.emptyFilter")}</p>
@@ -645,12 +706,15 @@ export default function Dashboard() {
               st && st.totalImages > 0
                 ? Math.round(((st.completedImages + st.failedImages) / st.totalImages) * 100)
                 : 0;
-            const idle = st ? isIdle(st.status) : false;
+            // unknown (no status because the service is unreachable) is NOT a
+            // live run: no progress bar, and the row keeps its action buttons
+            const idle = st ? isIdle(st.status) : true;
             const draft = st?.status === 'DRAFT';
             // Lazy weight downloads surface as stage 'model_download' with
             // currentStep/total as BYTES (see service suiren.rs); show a
             // byte bar + filename instead of a frozen 0% page counter.
             const downloading = !idle && st?.currentStage === 'model_download';
+            const stageKey = stageLabelKey(st?.currentStage);
             const dlPct = downloading && st?.currentTotalSteps
               ? Math.min(99, Math.max(1, Math.round(((st.currentStep ?? 0) / st.currentTotalSteps) * 100)))
               : 0;
@@ -665,12 +729,16 @@ export default function Dashboard() {
                   </Link>
                   <div className="flex items-center gap-2 shrink-0">
                     {idle && (
-                      <div className="flex items-center gap-0.5">
+                      <div
+                        className={`flex items-center gap-0.5 ${actBusy[j.jobId] ? 'opacity-50 pointer-events-none' : ''}`}
+                        aria-busy={!!actBusy[j.jobId]}
+                      >
                         {draft && (
                           <button
                             type="button"
                             onClick={() => actOnJob(j, 'run')}
                             title={t('jobs.run')}
+                            aria-label={t('jobs.run')}
                             className="p-1.5 rounded-md text-muted-foreground hover:text-sky-400 hover:bg-accent transition-colors"
                           >
                             <Play className="size-4" />
@@ -683,6 +751,7 @@ export default function Dashboard() {
                               type="button"
                               onClick={() => actOnJob(j, 'continue')}
                               title={t('jobs.continue')}
+                              aria-label={t('jobs.continue')}
                               className="p-1.5 rounded-md text-muted-foreground hover:text-emerald-500 hover:bg-accent transition-colors"
                             >
                               <Play className="size-4" />
@@ -693,6 +762,7 @@ export default function Dashboard() {
                             type="button"
                             onClick={() => actOnJob(j, 'retry')}
                             title={t('jobs.retry')}
+                            aria-label={t('jobs.retry')}
                             className="p-1.5 rounded-md text-muted-foreground hover:text-amber-500 hover:bg-accent transition-colors"
                           >
                             <RotateCcw className="size-4" />
@@ -702,6 +772,7 @@ export default function Dashboard() {
                           type="button"
                           onClick={() => actOnJob(j, 'delete')}
                           title={t('jobs.delete')}
+                          aria-label={t('jobs.delete')}
                           className="p-1.5 rounded-md text-muted-foreground hover:text-red-500 hover:bg-accent transition-colors"
                         >
                           <Trash2 className="size-4" />
@@ -710,6 +781,7 @@ export default function Dashboard() {
                           type="button"
                           onClick={() => actTag(j)}
                           title={tagBusy[j.jobId] ? t('jobs.tagging') : t('jobs.autoTag')}
+                          aria-label={tagBusy[j.jobId] ? t('jobs.tagging') : t('jobs.autoTag')}
                           disabled={!!tagBusy[j.jobId]}
                           className="p-1.5 rounded-md text-muted-foreground hover:text-violet-400 hover:bg-accent transition-colors"
                         >
@@ -723,6 +795,7 @@ export default function Dashboard() {
                           type="button"
                           onClick={() => setTagEdit(j)}
                           title={t('jobs.editTags')}
+                          aria-label={t('jobs.editTags')}
                           className="p-1.5 rounded-md text-muted-foreground hover:text-violet-300 hover:bg-accent transition-colors"
                         >
                           <Pencil className="size-4" />
@@ -734,6 +807,7 @@ export default function Dashboard() {
                             setExtUrl('');
                           }}
                           title={t('jobs.extTip')}
+                          aria-label={t('jobs.extTip')}
                           className="p-1.5 rounded-md text-muted-foreground hover:text-sky-400 hover:bg-accent transition-colors"
                         >
                           {extBusy[j.jobId] ? (
@@ -745,7 +819,7 @@ export default function Dashboard() {
                       </div>
                     )}
                     <Badge variant="secondary">{j.sourceLang}→{j.targetLang}</Badge>
-                    <StatusBadge status={st?.status || 'QUEUED'} />
+                    <StatusBadge status={st?.status || 'UNKNOWN'} />
                   </div>
                 </div>
                 {!idle && <Progress value={downloading ? dlPct : donePct} />}
@@ -762,11 +836,21 @@ export default function Dashboard() {
                         ? `${st.completedImages}/${st.totalImages} ${t('jobs.pages')}` +
                           (st.failedImages ? ` (${st.failedImages} ${t('jobs.failed')})` : '')
                         : (st.status || t('jobs.waiting'))) +
-                      (st.currentStage && st.currentStage !== 'model_download' ? ` · ${st.currentStage}` : '')
+                      (stageKey
+                        ? ` · ${t(stageKey)}`
+                        : st?.currentStage && st.currentStage !== 'model_download'
+                          ? ` · ${st.currentStage}`
+                          : '')
                     : t('jobs.waiting')}
                   {' · '}
                   {fmtAge(j.createdAt, lang === 'id' ? 'id-ID' : 'en-US')}
                 </p>
+                {st?.status === 'FAILED' && st.errorMessage && (
+                  <p role="alert" className="text-xs text-destructive min-w-0 break-words">
+                    {t('jobs.failedLabel')}
+                    {st.errorMessage}
+                  </p>
+                )}
                 {extJob === j.jobId && (
                   <form
                     className="flex gap-1.5"
@@ -867,6 +951,7 @@ function fmtBytes(n?: number | null): string {
 }
 
 function StatusBadge({ status }: { status: string }) {
+  const { t } = useI18n();
   const map: Record<string, string> = {
     COMPLETED: 'bg-emerald-700 text-white',
     FAILED: 'bg-red-600 text-white',
@@ -874,20 +959,34 @@ function StatusBadge({ status }: { status: string }) {
     QUEUED: 'bg-neutral-500 text-white',
     PREPROCESS: 'bg-amber-700 text-white',
     DRAFT: 'bg-violet-700 text-white',
+    UNKNOWN: 'bg-neutral-600 text-white',
+  };
+  const labels: Record<string, TKey> = {
+    COMPLETED: 'jobs.stCompleted',
+    FAILED: 'jobs.stFailed',
+    TRANSLATING: 'jobs.stTranslating',
+    QUEUED: 'jobs.stQueued',
+    PREPROCESS: 'jobs.stPreprocess',
+    DRAFT: 'jobs.stProject',
+    UNKNOWN: 'jobs.stUnknown',
   };
   const Icon =
     status === 'COMPLETED' ? CheckCircle2
     : status === 'FAILED' ? XCircle
     : status === 'QUEUED' ? Clock
     : status === 'DRAFT' ? Pencil
+    : status === 'UNKNOWN' ? CircleSlash
     : Loader2;
   // DRAFT is the project-flow state: worked stage-by-stage from the
   // editor. "Draft" sounded unfinished / required a completion step —
   // label it Project, matching how it is actually used.
-  const label = status === 'DRAFT' ? 'Project' : status;
-  const spin = status !== 'COMPLETED' && status !== 'FAILED' && status !== 'QUEUED' && status !== 'DRAFT';
+  const label = t(labels[status] || 'jobs.stUnknown');
+  const spin = status !== 'COMPLETED' && status !== 'FAILED' && status !== 'QUEUED' && status !== 'DRAFT' && status !== 'UNKNOWN';
   return (
-    <span className={`text-xs px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${map[status] || 'bg-neutral-700 text-white'}`} title={status === 'DRAFT' ? 'dikerjakan manual per tahap dari editor' : undefined}>
+    <span
+      className={`text-xs px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${map[status] || 'bg-neutral-700 text-white'}`}
+      title={status === 'DRAFT' ? t('jobs.stProjectHint') : status === 'UNKNOWN' ? t('conn.offline') : undefined}
+    >
       <Icon className={`size-3 ${spin ? 'animate-spin' : ''}`} />
       {label}
     </span>

@@ -10,6 +10,7 @@
 //! SUIREN_NO_SIDECAR=1 skips the service, SUIREN_NO_ENGINE=1 the engine.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use base64::Engine as _;
@@ -31,7 +32,15 @@ fn sidecar_bin(name: &str) -> PathBuf {
 }
 
 struct Service(Mutex<Option<std::process::Child>>);
-struct Engine(Mutex<Option<std::process::Child>>);
+/// Engine sidecar handle plus what the supervisor needs to notice a death.
+struct Engine {
+    child: Mutex<Option<std::process::Child>>,
+    /// Set while quitting or while a deliberate restart is in flight, so the
+    /// supervisor does not stack another respawn on top of it.
+    paused: AtomicBool,
+    restarts: AtomicU32,
+    last_spawn: Mutex<Option<std::time::Instant>>,
+}
 /// Engine root, set once during setup so the EP toggle can respawn the engine.
 struct EngineCtx(std::sync::OnceLock<std::path::PathBuf>);
 
@@ -218,7 +227,7 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     // Replace any previous engine (EP/model toggle restart): kill the old
     // child and reap it BEFORE spawning the replacement, otherwise the new
     // engine races the dying one for port 30790 and dies on EADDRINUSE.
-    if let Some(mut old) = app.state::<Engine>().0.lock().unwrap().take() {
+    if let Some(mut old) = app.state::<Engine>().child.lock().unwrap().take() {
         let _ = old.kill();
         let _ = old.wait();
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -360,7 +369,8 @@ fn start_engine(app: &AppHandle, engine_root: &Path) {
     let spawned = cmd.spawn();
     match spawned {
         Ok(child) => {
-            *app.state::<Engine>().0.lock().unwrap() = Some(child);
+            *app.state::<Engine>().child.lock().unwrap() = Some(child);
+            *app.state::<Engine>().last_spawn.lock().unwrap() = Some(std::time::Instant::now());
             eprintln!(
                 "suiren: engine sidecar started (root {})",
                 engine_root.display()
@@ -409,14 +419,7 @@ fn set_llama_model(app: tauri::AppHandle, filename: String) -> Result<String, St
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::write(data_dir.join("llama-model"), filename.trim())
         .map_err(|e| e.to_string())?;
-    if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    if let Some(root) = app.state::<EngineCtx>().0.get() {
-        start_engine(&app, root);
-    }
+    restart_engine(&app);
     Ok(filename)
 }
 
@@ -440,7 +443,11 @@ fn set_engine_mode(app: tauri::AppHandle, gpu: bool) -> Result<bool, String> {
 
 /// Kill + respawn the engine sidecar (EP/model toggles, pack installs).
 fn restart_engine(app: &AppHandle) {
-    if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
+    // The supervisor polls the child slot; pause it so it cannot see the kill
+    // we are about to do and respawn a second engine on top of this one.
+    let st = app.state::<Engine>();
+    st.paused.store(true, Ordering::Relaxed);
+    if let Some(mut child) = st.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -448,6 +455,72 @@ fn restart_engine(app: &AppHandle) {
     if let Some(root) = app.state::<EngineCtx>().0.get() {
         start_engine(app, root);
     }
+    st.paused.store(false, Ordering::Relaxed);
+}
+
+/// How many times the engine may be respawned automatically per app session.
+/// A permanently broken engine (missing GPU libs, corrupt model) must not
+/// become a fork bomb.
+const MAX_ENGINE_RESTARTS: u32 = 3;
+
+/// Respawn the engine sidecar when it dies on its own.
+///
+/// sd.cpp/ggml does not always fail softly when the card runs out: with the
+/// free memory down to a few hundred MiB it aborts inside cublasCreate
+/// ("CUDA error: the resource allocation failed", ggml-cuda.cu:114) and the
+/// whole engine process goes with it. The service's WS client then retries
+/// against nothing forever (WARN "engine WebSocket connect failed: Connection
+/// refused" every 3 s), so the app looks alive while every stage fails, and
+/// only a relaunch used to recover. Watch the child, respawn with a backoff,
+/// stop after the budget; the budget resets once an engine has survived
+/// 10 minutes, so a long session with one bad job is not punished.
+fn supervise_engine(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let st = app.state::<Engine>();
+        if st.paused.load(Ordering::Relaxed) {
+            continue;
+        }
+        let exited = {
+            let mut slot = st.child.lock().unwrap();
+            match slot.as_mut() {
+                None => None,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *slot = None;
+                        Some(status)
+                    }
+                    _ => None,
+                },
+            }
+        };
+        let Some(status) = exited else { continue };
+        if st
+            .last_spawn
+            .lock()
+            .unwrap()
+            .map(|since| since.elapsed().as_secs() > 600)
+            .unwrap_or(false)
+        {
+            st.restarts.store(0, Ordering::Relaxed);
+        }
+        let n = st.restarts.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > MAX_ENGINE_RESTARTS {
+            eprintln!(
+                "suiren: engine sidecar exited ({status}); restart budget ({MAX_ENGINE_RESTARTS}) spent — relaunch the app"
+            );
+            st.paused.store(true, Ordering::Relaxed);
+            return;
+        }
+        eprintln!("suiren: engine sidecar exited ({status}); respawning ({n}/{MAX_ENGINE_RESTARTS})");
+        // Back off: the crash cause is usually transient memory pressure, and
+        // an immediate respawn can hit the same wall (and the same dying
+        // process still holding port 30790).
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Some(root) = app.state::<EngineCtx>().0.get() {
+            start_engine(&app, root);
+        }
+    });
 }
 
 /// Shared live state for the GPU-runtime pack download (polled by the UI).
@@ -678,7 +751,12 @@ pub fn run() {
             }
         })
         .manage(Service(Mutex::new(None)))
-        .manage(Engine(Mutex::new(None)))
+        .manage(Engine {
+            child: Mutex::new(None),
+            paused: AtomicBool::new(false),
+            restarts: AtomicU32::new(0),
+            last_spawn: Mutex::new(None),
+        })
         .manage(EngineCtx(std::sync::OnceLock::new()))
         .manage(GpuCtx(Mutex::new(serde_json::json!({"status": "idle"}))))
         .invoke_handler(tauri::generate_handler![
@@ -825,6 +903,13 @@ pub fn run() {
                 true
             };
 
+            // Watch the engine for unsolicited deaths (see supervise_engine).
+            // Started unconditionally: the slot may stay empty until the
+            // setup wizard finishes the model download.
+            if std::env::var_os("SUIREN_NO_ENGINE").is_none() {
+                supervise_engine(handle.clone());
+            }
+
             // watcher: start the engine once its model files show up
             if watch_engine {
                 std::thread::spawn(move || {
@@ -841,7 +926,8 @@ pub fn run() {
         .expect("error while building Suiren desktop")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(mut child) = app.state::<Engine>().0.lock().unwrap().take() {
+                app.state::<Engine>().paused.store(true, Ordering::Relaxed);
+                if let Some(mut child) = app.state::<Engine>().child.lock().unwrap().take() {
                     let _ = child.kill();
                 }
                 if let Some(mut child) = app.state::<Service>().0.lock().unwrap().take() {

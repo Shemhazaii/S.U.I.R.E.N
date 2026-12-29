@@ -24,6 +24,9 @@ pub struct Suiren {
     sink_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     render_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     retry_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    /// one-shot replies for job-less engine operations (reference library
+    /// crop/palette/compose), keyed by a request id the service chose
+    op_waiters: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     registry: Arc<Registry>,
     storage: Arc<Storage>,
     /// latest `manga_module_status` payload — powers the /v1/health endpoint
@@ -41,6 +44,7 @@ impl Suiren {
             sink_tx: Mutex::new(None),
             render_waiters: Mutex::new(HashMap::new()),
             retry_waiters: Mutex::new(HashMap::new()),
+            op_waiters: Mutex::new(HashMap::new()),
             registry,
             storage,
             last_module_status: Mutex::new(None),
@@ -86,6 +90,19 @@ impl Suiren {
             .lock()
             .unwrap()
             .remove(&format!("{job_id}@{page}"));
+    }
+
+    pub fn begin_op(&self, req_id: &str) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.op_waiters
+            .lock()
+            .unwrap()
+            .insert(req_id.to_string(), tx);
+        rx
+    }
+
+    pub fn abandon_op(&self, req_id: &str) {
+        self.op_waiters.lock().unwrap().remove(req_id);
     }
 
     pub fn begin_retry(&self, job_id: &str) -> oneshot::Receiver<Value> {
@@ -352,8 +369,8 @@ impl Suiren {
                     job.progress_detail = Some(file);
                 });
             }
-            "manga_render_result" | "inpaint_region_done" | "bubbles_done" | "ocr_region_done"
-            | "manga_stage_result" => {
+            "manga_render_result" | "inpaint_region_done" | "colorize_page_done" | "bubbles_done"
+            | "ocr_region_done" | "manga_stage_result" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 self.clear_model_download_stage(job_id);
                 if let Some(tx) = self
@@ -365,8 +382,8 @@ impl Suiren {
                     let _ = tx.send(msg.clone());
                 }
             }
-            "manga_render_error" | "inpaint_region_error" | "bubbles_error" | "ocr_region_error"
-            | "manga_stage_error" => {
+            "manga_render_error" | "inpaint_region_error" | "colorize_page_error" | "bubbles_error"
+            | "ocr_region_error" | "manga_stage_error" => {
                 let page = msg.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 let err = msg.get("error").and_then(|v| v.as_str()).unwrap_or("engine render failed");
                 self.clear_model_download_stage(job_id);
@@ -382,6 +399,12 @@ impl Suiren {
             "manga_page_retry_result" => {
                 self.clear_model_download_stage(job_id);
                 if let Some(tx) = self.retry_waiters.lock().unwrap().remove(job_id) {
+                    let _ = tx.send(msg.clone());
+                }
+            }
+            "ref_tool_result" => {
+                let req_id = msg.get("req_id").and_then(Value::as_str).unwrap_or("");
+                if let Some(tx) = self.op_waiters.lock().unwrap().remove(req_id) {
                     let _ = tx.send(msg.clone());
                 }
             }

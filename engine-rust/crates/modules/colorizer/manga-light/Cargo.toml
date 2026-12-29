@@ -1,0 +1,21 @@
+[package]
+name = "manga-light"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base-util = { workspace = true, features = ["onnx"] }
+image = { workspace = true }
+interface-colorizer = { workspace = true }
+interface-image = { workspace = true }
+interface-model = { workspace = true }
+maplit = { workspace = true }
+ndarray = { workspace = true }
+ort = { workspace = true }
+ort-parallel = { workspace = true }
+util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

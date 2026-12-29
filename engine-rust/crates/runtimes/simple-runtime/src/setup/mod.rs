@@ -1,4 +1,5 @@
 mod detector;
+mod colorizer;
 mod inpainter;
 mod ocr;
 mod translator;
@@ -14,6 +15,8 @@ use crate::settings::Inpainter;
 use crate::settings::Translator;
 use crate::settings::Upscaler;
 use crate::settings::OCR;
+use crate::setup::colorizer::{ColorizerType, Colorizers};
+use crate::settings::Colorizer;
 use crate::setup::inpainter::InpainterType;
 use crate::setup::inpainter::Inpainters;
 use crate::setup::ocr::OCRs;
@@ -27,6 +30,7 @@ pub struct Models {
     ocrs: OCRs,
     translators: Translators,
     inpainters: Inpainters,
+    colorizers: Colorizers,
     pub lang_detector: LangIdDetector,
     /// (source, translation) pairs from pages translated so far in the
     /// current job — the cross-page terminology reference.
@@ -37,6 +41,27 @@ pub struct Models {
 }
 
 impl Models {
+    /// Hand every GPU-resident stage session back to the driver. Stage loads
+    /// are lazy, so the next stage just pays a reload; this exists for the
+    /// diffusion passes that need the whole card — flux2-klein at page scale
+    /// measured 7197 MiB of an 8151 MiB RTX 5060 on this box, and the run
+    /// that failed asked ggml for a 5085 MiB graph buffer with only
+    /// 4010 MiB free because the pipeline's stages were still resident.
+    pub async fn release_stage_gpu(&self) {
+        for detector in self.detectors.all() {
+            detector.unload().await;
+        }
+        for ocr in self.ocrs.all() {
+            ocr.unload().await;
+        }
+        for inpainter in self.inpainters.all() {
+            inpainter.release_weights().await;
+        }
+        for upscaler in self.upscalers.all() {
+            upscaler.unload().await;
+        }
+    }
+
     /// Start the cross-page context fresh (per page-editor rerun, and at the
     /// start of every folder job).
     pub fn reset_translation_history(&mut self) {
@@ -76,6 +101,9 @@ impl Models {
     pub fn get_inpainter(&self, inpainter: Inpainter) -> &InpainterType {
         self.inpainters.get(inpainter)
     }
+    pub fn get_colorizer(&self, colorizer: Colorizer) -> &ColorizerType {
+        self.colorizers.get(colorizer)
+    }
     pub async fn new(
         max_batch_size_upscaler: usize,
         max_batch_size_ocr: usize,
@@ -88,6 +116,7 @@ impl Models {
             detectors: Detectors::new(),
             upscalers: Upscalers::new(max_batch_size_upscaler, fast),
             inpainters: Inpainters::new(),
+            colorizers: Colorizers::new(),
             ocrs: OCRs::new(max_batch_size_ocr),
             translators: Translators::new(cuda).await,
             translation_history: Vec::new(),

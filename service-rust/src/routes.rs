@@ -14,6 +14,7 @@ fn route_secs(n: u64) -> ExactDuration {
 
 use crate::handlers;
 use crate::models;
+use crate::visual_handlers;
 
 pub fn routes(route: &mut Router) {
     // CORS for the native desktop build (the Tauri webview calls this service
@@ -33,10 +34,12 @@ pub fn routes(route: &mut Router) {
         // background diffusion-weight prefetch (engine-side, fire-and-forget)
         route.post("/v1/models/prefetch-diffusion", handlers::prefetch_diffusion);
 
-        // project import (extract only, no pipeline dispatch)
+        // project import (extract only, no pipeline dispatch). Same upload
+        // cap as batch submit: full-volume archives routinely exceed 100 MB
+        // (a 139 MiB ZIP was 413'd at the old 50 MB cap).
         route
             .post("/v1/translations/projects", handlers::create_project)
-            .middleware(LimitUploads::megabytes(50));
+            .middleware(LimitUploads::megabytes(500));
 
         // single-image translation
         route
@@ -147,6 +150,13 @@ pub fn routes(route: &mut Router) {
             .middleware(Timeout::after(route_secs(1_900)));
         route
             .post(
+                "/v1/translations/batch/{jobId}/colorize/{page}",
+                handlers::colorize_page,
+            )
+            .middleware(LimitBody::bytes(64 * 1024))
+            .middleware(Timeout::after(route_secs(660)));
+        route
+            .post(
                 "/v1/translations/batch/{jobId}/stage/{page}",
                 handlers::stage_page,
             )
@@ -181,5 +191,106 @@ pub fn routes(route: &mut Router) {
         route
             .post("/v1/translations/{jobId}/tags", handlers::autotag)
             .middleware(Timeout::after(route_secs(1_200)));
+
+        // ---- project Visual Reference Library + coloring workspace ----
+        // (docs/color-reference-system.md). Files stay under
+        // <storage>/visual/<job>/ next to the job tree.
+        route.get("/v1/visual/{jobId}/workspace", visual_handlers::get_workspace);
+        route.get("/v1/visual/{jobId}/library", visual_handlers::get_library);
+        route
+            .post("/v1/visual/{jobId}/refs", visual_handlers::upload_ref)
+            .middleware(LimitUploads::megabytes(30));
+        route.get("/v1/visual/{jobId}/refs/{refId}/image", visual_handlers::get_ref_image);
+        route
+            .patch("/v1/visual/{jobId}/refs/{refId}", visual_handlers::update_ref)
+            .middleware(LimitBody::bytes(64 * 1024));
+        route.delete("/v1/visual/{jobId}/refs/{refId}", visual_handlers::delete_ref);
+        route
+            .post("/v1/visual/{jobId}/refs/{refId}/crop", visual_handlers::crop_ref)
+            .middleware(LimitBody::bytes(64 * 1024))
+            .middleware(Timeout::after(route_secs(120)));
+        route
+            .post("/v1/visual/{jobId}/refs/{refId}/palette", visual_handlers::palette_ref)
+            .middleware(Timeout::after(route_secs(120)));
+        route
+            .post("/v1/visual/{jobId}/scan/faces", visual_handlers::scan_faces)
+            .middleware(Timeout::after(route_secs(120)));
+        // first garments scan also lazy-downloads the 719MB GD ONNX
+        route
+            .post("/v1/visual/{jobId}/scan/garments", visual_handlers::scan_garments)
+            .middleware(Timeout::after(route_secs(600)));
+        // turning kept boxes into outfit slots + crop refs + per-garment
+        // colors (crop and palette are engine round-trips, one per box)
+        route
+            .post(
+                "/v1/visual/{jobId}/scan/garments/apply",
+                visual_handlers::apply_garment_scan,
+            )
+            .middleware(Timeout::after(route_secs(300)))
+            .middleware(LimitBody::bytes(64 * 1024));
+
+        route.get(
+            "/v1/visual/{jobId}/page-images",
+            visual_handlers::page_images,
+        );
+        route.get("/v1/visual/{jobId}/page-image", visual_handlers::page_image);
+        route
+            .post(
+                "/v1/visual/{jobId}/refs/from-page",
+                visual_handlers::ref_from_page,
+            )
+            .middleware(LimitBody::bytes(8 * 1024));
+        route.get("/v1/visual/{jobId}/characters", visual_handlers::get_characters);
+        route.post(
+            "/v1/visual/{jobId}/characters/suggest",
+            visual_handlers::suggest_characters,
+        );
+        route
+            .post("/v1/visual/{jobId}/refs/assign", visual_handlers::assign_refs)
+            .middleware(LimitBody::bytes(64 * 1024));
+        route
+            .post("/v1/visual/{jobId}/characters", visual_handlers::create_character)
+            .middleware(LimitBody::bytes(256 * 1024));
+        route
+            .patch("/v1/visual/{jobId}/characters/{chId}", visual_handlers::update_character)
+            .middleware(LimitBody::bytes(256 * 1024));
+        route.delete("/v1/visual/{jobId}/characters/{chId}", visual_handlers::delete_character);
+        route
+            .post("/v1/visual/{jobId}/conflicts/{cfId}/resolve", visual_handlers::resolve_conflict)
+            .middleware(LimitBody::bytes(64 * 1024));
+
+        route.get("/v1/visual/{jobId}/outfits", visual_handlers::get_outfits);
+        route
+            .post("/v1/visual/{jobId}/outfits", visual_handlers::create_outfit)
+            .middleware(LimitBody::bytes(256 * 1024));
+        route
+            .patch("/v1/visual/{jobId}/outfits/{ofId}", visual_handlers::update_outfit)
+            .middleware(LimitBody::bytes(256 * 1024));
+        route.delete("/v1/visual/{jobId}/outfits/{ofId}", visual_handlers::delete_outfit);
+
+        route.get("/v1/visual/{jobId}/canonical", visual_handlers::get_canonical);
+        route
+            .post("/v1/visual/{jobId}/canonical/build", visual_handlers::build_canonical)
+            .middleware(LimitBody::bytes(256 * 1024))
+            .middleware(Timeout::after(route_secs(240)));
+
+        route.get("/v1/visual/{jobId}/colorjobs", visual_handlers::get_color_jobs);
+        route.get("/v1/visual/{jobId}/colorout/{file}", visual_handlers::get_colorout_image);
+        // FLUX.2-klein per-panel coloring: minutes per page on an 8 GB card.
+        route
+            .post("/v1/visual/{jobId}/colorjobs", visual_handlers::create_color_job)
+            .middleware(LimitBody::bytes(256 * 1024))
+            .middleware(Timeout::after(route_secs(1_560)));
+        route
+            .post("/v1/visual/{jobId}/colorjobs/{cjId}/regenerate", visual_handlers::regenerate_color_job)
+            .middleware(LimitBody::bytes(256 * 1024))
+            .middleware(Timeout::after(route_secs(1_560)));
+        route
+            .post("/v1/visual/{jobId}/colorjobs/{cjId}/accept", visual_handlers::accept_color_output)
+            .middleware(LimitBody::bytes(64 * 1024));
+        route
+            .post("/v1/visual/{jobId}/colorjobs/{cjId}/reject", visual_handlers::reject_color_output)
+            .middleware(LimitBody::bytes(64 * 1024));
+        route.delete("/v1/visual/{jobId}/colorjobs/{cjId}", visual_handlers::delete_color_job);
     });
 }

@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-koharu-diffusion = { path = "../koharu-diffusion" }
-koharu-diffusion-sys = { path = "../koharu-diffusion-sys" }
+suiren-diffusion = { path = "../suiren-diffusion" }
+suiren-diffusion-sys = { path = "../suiren-diffusion-sys" }
 local-llama = { path = "../translator/local-llama", optional = true }
 interface-translator = { path = "../interface/translator", optional = true }
 image = "0.25"

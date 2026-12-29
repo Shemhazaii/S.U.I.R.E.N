@@ -18,6 +18,7 @@ serde = { workspace = true, features = ["derive"] }
 opencv = { workspace = true, features = ["imgproc", "photo"] }
 interface-detector.workspace = true
 interface-upscaler.workspace = true
+interface-colorizer.workspace = true
 interface-inpainter.workspace = true
 interface-image.workspace = true
 interface-model.workspace = true
@@ -38,6 +39,8 @@ schemars.workspace = true
 ocr-48px.workspace = true
 html.workspace = true
 ort = { workspace = true }
+ort-parallel.workspace = true
+async-trait.workspace = true
 async-scoped = { workspace = true, features = ["use-tokio"] }
 util.workspace = true
 
@@ -47,6 +50,8 @@ base-util.workspace = true
 regex.workspace = true
 waifu2x.workspace = true
 esrgan.workspace = true
+manga-light.workspace = true
+flux2_klein_colorizer.workspace = true
 anime4k.workspace = true
 dbnet.workspace = true
 ctd.workspace = true
