@@ -26,6 +26,7 @@ A self-hosted manga translation studio: detect → OCR → inpaint → LLM trans
 - **Batch pipeline** — drop a ZIP/CBZ (or one image): detection (ComicTextDetector/CRAFT), OCR, inpainting, translation, lettering re-render — per-page progress, live in the UI.
 - **Native desktop app (Tauri v2)** — no browser, no server install: the app spawns its own engine + API + llama.cpp sidecars, self-heals GPU→CPU fallback, tray-free single window with app-shell layout.
 - **Page editor** — full-page re-typeset view: edit any bubble's text (the source line is kept as `asli:` in each layer), drag/resize placement boxes, per-block font/size/outline, compare against the original scan, marquee a region of the scan to re-OCR + re-translate just that spot, full undo/redo with keyboard shortcuts, then "Render" redraws the page **without** re-running OCR/translation. Export a single page as PNG or layered PSD right from the header. Projects remember the page you were on: leave for the main menu or quit the app entirely, reopen the project, and the editor resumes on that page — thumbnail rail included.
+- **Experimental Coloring Workspace** (opt-in, labeled *Experimental*) — a per-project reference library beside the editor: face-scan a page into character references, clothing-scan into outfit garment slots with per-garment colors read from the crop, and page coloring that follows those references. Output is still developing and wants a large GPU.
 - **Local translation by default** — Hy-MT3 7B (GGUF) on llama.cpp with OpenAI-compatible endpoint; in-app model downloader included; optional cloud BYOK per job.
 - **Exports** — ZIP *and* CBZ (`application/vnd.comicbook+zip`) of re-rendered pages.
 - **i18n** — full Indonesian + English UI.
@@ -59,7 +60,7 @@ skills/suiren/ drop-in skill for coding agents
 ## Quick start
 
 1. Grab the **AppImage** from the [latest release](../../releases) (also ships a `.deb`):
-   `chmod +x Suiren\ Translate_0.5.9_amd64.AppImage && ./Suiren\ Translate_0.5.9_amd64.AppImage`
+   `chmod +x Suiren\ Translate_0.5.10_amd64.AppImage && ./Suiren\ Translate_0.5.10_amd64.AppImage`
 2. First run downloads nothing except optional models — the pipeline starts with the bundled defaults. Use the in-app **Unduh model** buttons to fetch Hy-MT3 (~4.4 GB GGUF).
 3. Drop a CBZ. Done. Download the translated CBZ.
 
